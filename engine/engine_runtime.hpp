@@ -78,6 +78,13 @@ public:
     static size_t scanStaticWeightBytes(const GgufModel & model,
                                        const ModelSpec * spec = nullptr);
 
+    // Derive worst-case and per-layer expert GGUF quant types for ExpertCache
+    // pool geometry.  Shared by standalone main and the Clevis plugin entry.
+    static void scanExpertQuantTypes(const GgufModel & model, int n_layers,
+                                     int * gate_type, int * down_type,
+                                     std::vector<int> * gate_by_layer,
+                                     std::vector<int> * down_by_layer);
+
     // C ABI backend metadata without including HIP headers.
     static std::string backendInfoJson();
 

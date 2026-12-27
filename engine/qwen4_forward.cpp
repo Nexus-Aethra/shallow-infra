@@ -18,6 +18,9 @@ namespace si {
             q.idx_queries = 0;
             q.idx_selected_cells_total = 0;
             q.idx_pools_total = 0;
+            q.idx_pools_available_total = 0;
+            q.idx_dense_fast_queries = 0;
+            q.idx_sparse_select_queries = 0;
         }
         ple_hist.assign((size_t)hc_dim * ple_hist_len(), 0.0f);
         mixed_.assign((size_t)hc_dim, 0.0f);

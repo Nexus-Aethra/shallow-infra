@@ -222,6 +222,50 @@ size_t EngineRuntime::scanStaticWeightBytes(const GgufModel & model, const Model
     return total;
 }
 
+void EngineRuntime::scanExpertQuantTypes(const GgufModel & model, int n_layers,
+                                         int * gate_type, int * down_type,
+                                         std::vector<int> * gate_by_layer,
+                                         std::vector<int> * down_by_layer) {
+    if (!gate_type || !down_type) return;
+    if (gate_by_layer)
+        gate_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
+    if (down_by_layer)
+        down_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
+
+    // Pool geometry must fit the worst layer.  Qwen4 uses Q4_K/Q5_K gate/up in
+    // early layers and Q5_K later, while down is Q5_K then Q6_K.  GGUF type
+    // enum values are ordered by increasing quant family for these K types.
+    for (const Tensor * t : model.all_tensors()) {
+        if (!t) continue;
+        const int ty = static_cast<int>(t->type);
+        int layer = -1;
+        if (const auto pos = t->name.find("blk."); pos != std::string::npos) {
+            try {
+                layer = std::stoi(t->name.substr(pos + 4));
+            } catch (...) {
+                layer = -1;
+            }
+        }
+        const bool gu =
+            t->name.find("ffn_gate_exps.weight") != std::string::npos ||
+            t->name.find("ffn_up_exps.weight") != std::string::npos;
+        const bool down =
+            t->name.find("ffn_down_exps.weight") != std::string::npos;
+        if (gu) {
+            *gate_type = std::max(*gate_type, ty);
+            if (gate_by_layer && layer >= 0 && layer < n_layers)
+                (*gate_by_layer)[static_cast<size_t>(layer)] =
+                    std::max((*gate_by_layer)[static_cast<size_t>(layer)], ty);
+        }
+        if (down) {
+            *down_type = std::max(*down_type, ty);
+            if (down_by_layer && layer >= 0 && layer < n_layers)
+                (*down_by_layer)[static_cast<size_t>(layer)] =
+                    std::max((*down_by_layer)[static_cast<size_t>(layer)], ty);
+        }
+    }
+}
+
 std::string EngineRuntime::backendInfoJson() {
     void * raw = si_hip_gfx906_memory_backend();
     if (!raw) return "{\"backend\":null,\"available\":false}";
@@ -340,10 +384,10 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
     params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
     params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
 
-    // Compatibility arena for the retained qwen4.cpp reference engine's
-    // gpu_alloc() expert/workspace buffers.  It is a real VramManager pool, not
-    // a direct HIP allocation.  Size only the remaining headroom after the
-    // ModelSpec-derived pools and reserve.
+    // Compatibility activation-workspace arena for transient qwen4 chain buffers.
+    // It uses the production WorkspaceActivations purpose; the separate
+    // memory-test purpose remains exclusive to test lanes.  Size only remaining headroom
+    // after ModelSpec-derived pools and reserve.
     size_t base_pool_bytes = 0;
     for (const auto & pool : plan_.plan.pools) base_pool_bytes += pool.bytes;
     const size_t reserved_total = plan_.plan.reserve_bytes;
@@ -352,7 +396,9 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                             : 0;
     size_t compat_bytes = options_.compat_scratch_bytes;
     if (compat_bytes == 0) {
-        if (const char * env = std::getenv("SI_W5_COMPAT_SCRATCH_MB")) {
+        const char * env = std::getenv("SI_W5_COMPAT_WORKSPACE_MB");
+        if (env == nullptr) env = std::getenv("SI_W5_COMPAT_SCRATCH_MB");
+        if (env != nullptr) {
             char * end = nullptr;
             const unsigned long long mb = std::strtoull(env, &end, 10);
             compat_bytes = (end != env && *end == '\0')
@@ -371,7 +417,7 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
     if (compat_bytes >= 4ULL * 1024ULL * 1024ULL) {
         mem::PoolSpec scratch;
         scratch.name = "w5_compat_scratch";
-        scratch.purpose = mem::Purpose::TestScratch;
+        scratch.purpose = mem::Purpose::WorkspaceActivations;
         scratch.kind = mem::PoolKind::Arena;
         scratch.bytes = compat_bytes;
         scratch.alignment = 256;
@@ -480,7 +526,13 @@ bool EngineRuntime::initW4Infra(std::string * err) {
 
         PredictorConfig pc;
         pc.max_experts = spec_.moe.n_experts;
-        pc.predict_k = std::max(1, spec_.moe.top_k);
+        // The router's current top_k set is already demand-resident after a
+        // token.  Keep a conservative wider candidate set (2*top_k, bounded by
+        // the expert count) so the sidecar can admit likely next-token experts
+        // before demand.  This is a model-derived prefetch width, not a fixed
+        // Qwen4 layer/expert constant.
+        pc.predict_k = std::min(spec_.moe.n_experts,
+                                std::max(1, spec_.moe.top_k * 2));
         predictor_ = std::make_unique<PredictorBridge>(pc, copy_backend_);
         if (options_.start_predictor) predictor_->start();
     }
@@ -587,6 +639,13 @@ std::string EngineRuntime::statsJson() const {
         << ",\"host_syncs\":" << gs.host_syncs
         << ",\"events_live\":" << gs.events_live
         << ",\"upload_count\":" << gs.upload_count << "}";
+    uint64_t expert_prefetch_hits = 0;
+    uint64_t expert_prefetch_loads = 0;
+    if (experts_) {
+        const auto es = experts_->globalStats();
+        expert_prefetch_hits = es.prefetch_hits;
+        expert_prefetch_loads = es.prefetch_loads;
+    }
     if (predictor_) {
         const auto ps = predictor_->stats();
         out << ",\"predictor\":{\"submitted\":" << ps.submitted
@@ -594,6 +653,8 @@ std::string EngineRuntime::statsJson() const {
             << ",\"published\":" << ps.published
             << ",\"hits\":" << ps.hits
             << ",\"compared\":" << ps.compared
+            << ",\"prefetch_hits\":" << expert_prefetch_hits
+            << ",\"prefetch_loads\":" << expert_prefetch_loads
             << ",\"thread_running\":" << (ps.thread_running ? "true" : "false") << "}";
     }
     if (experts_) {

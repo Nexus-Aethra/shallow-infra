@@ -343,6 +343,13 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
       si::EngineRuntimeOptions ropts;
       ropts.spec_path = spec_path;
       ropts.static_weights_bytes = si::EngineRuntime::scanStaticWeightBytes(*model_, &spec);
+      si::EngineRuntime::scanExpertQuantTypes(
+          *model_, spec.n_layers, &ropts.expert_w_type,
+          &ropts.expert_down_w_type, &ropts.expert_gate_types_by_layer,
+          &ropts.expert_down_types_by_layer);
+      if (ropts.expert_w_type > 0 && ropts.expert_down_w_type == 0)
+        ropts.expert_down_w_type = ropts.expert_w_type;
+      ropts.verbose = false;
       runtime_ = std::make_unique<si::EngineRuntime>();
       std::string runtime_err;
       if (!runtime_->initialize(spec, ropts, &runtime_err)) {
@@ -350,8 +357,9 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
       }
     }
 
-    engine_ = std::make_unique<si::Qwen4Engine>(*model_, *tok_, threads,
-                                                /*verbose=*/false, use_gpu);
+    engine_ = std::make_unique<si::Qwen4Engine>(
+        *model_, *tok_, threads, /*verbose=*/false, use_gpu,
+        use_gpu ? runtime_.get() : nullptr);
     load_ms_ = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - t0)
                    .count();
@@ -468,12 +476,17 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
     if (token_id < 0) throw rpc_fail("BAD_REQUEST", "invalid token_id");
     const std::vector<float>& logits = engine_->forward(token_id);
     const int next = argmax_logits(logits);
-    return "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" +
-           std::to_string(token_id) + ",\"next_token\":" + std::to_string(next) +
-           ",\"next_text\":\"" + json_escape(tok_->token_text(next)) +
-           "\",\"seq_len\":" + std::to_string(engine_->seq_len()) +
-           ",\"expert\":" + engine_->expert_stats_json() +
-           ",\"qsa\":" + engine_->qsa_stats_json() + "}";
+    std::ostringstream o;
+    o << "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" << token_id
+      << ",\"next_token\":" << next
+      << ",\"next_text\":\"" << json_escape(tok_->token_text(next)) << "\""
+      << ",\"seq_len\":" << engine_->seq_len()
+      << ",\"expert\":" << engine_->expert_stats_json()
+      << ",\"qsa\":" << engine_->qsa_stats_json()
+      << ",\"gpu_chain\":" << engine_->gpu_chain_stats_json();
+    if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
+    o << "}";
+    return o.str();
   }
 
   std::string generate_json(const std::string& payload) {
@@ -529,7 +542,10 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
       << ",\"elapsed_ms\":" << ms
       << ",\"ms_per_generated_token\":" << gen_ms
       << ",\"expert\":" << engine_->expert_stats_json()
-      << ",\"qsa\":" << engine_->qsa_stats_json() << "}";
+      << ",\"qsa\":" << engine_->qsa_stats_json()
+      << ",\"gpu_chain\":" << engine_->gpu_chain_stats_json();
+    if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
+    o << "}";
     return o.str();
   }
 

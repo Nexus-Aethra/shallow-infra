@@ -17,6 +17,8 @@ ROOT="$(cd "$ENGINE_DIR/.." && pwd)"
 PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-hip-gfx906"
 HELPER_DIR="$PLUGIN_DIR/build/hip-gfx906"
 HELPER="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
+QWEN_PLUGIN_DIR="$ROOT/plugins/shallow-infra-qwen4-core"
+QWEN_PLUGIN_SO="$QWEN_PLUGIN_DIR/build/clevis-plugin/libclevis_shallow_infra_qwen4_core.so"
 MEM_LIB="$ROOT/build/memory/libshallow_infra_memory.a"
 BUILD_DIR="$ROOT/build/w5"
 BIN_DIR="$BUILD_DIR/bin"
@@ -36,6 +38,24 @@ export PATH="$ROCM_PATH/bin:$PATH"
 
 mkdir -p "$BIN_DIR" "$LOG_DIR" "$(dirname "$LOCK")"
 cd "$ROOT"
+
+echo "== [static] W6 final-audit guards =="
+if grep -nE 'poll_reap\(nullptr\)' engine/gpu_hip.cpp; then
+  echo "FAIL: gpu_hip.cpp must not bypass fences with poll_reap(nullptr)"
+  exit 30
+fi
+if grep -RInE 'Purpose::TestScratch' engine/*.cpp engine/*.hpp \
+     "$QWEN_PLUGIN_DIR/cpp" "$QWEN_PLUGIN_DIR/tests" 2>/dev/null; then
+  echo "FAIL: production engine/plugin code must not use Purpose::TestScratch"
+  exit 31
+fi
+LEGACY_INCLUDES="$(grep -RIl 'gpu_legacy_compat.hpp' engine/qwen4_*.cpp | sort || true)"
+if printf '%s\n' "$LEGACY_INCLUDES" | grep -vE '^engine/qwen4_legacy_(matvec|expert)\.cpp$' | grep -q .; then
+  echo "FAIL: gpu_legacy_compat.hpp is only allowed in legacy compatibility TUs"
+  printf '%s\n' "$LEGACY_INCLUDES"
+  exit 32
+fi
+echo "OK: fence, TestScratch and legacy-header isolation guards"
 
 echo "== [build] memory + helper + engine =="
 bash "$ROOT/memory/build_memory.sh" "$ROOT/build/memory" >/dev/null
@@ -59,8 +79,23 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   -Wl,-rpath,"$HELPER_DIR" -Wl,-rpath,"$ROCM_PATH/lib" \
   -o "$BIN_DIR/test_w5_engine_runtime" 2>&1 | tee "$LOG_DIR/runtime_test_build.log"
 
+echo "== [build] Clevis qwen4-core plugin and host-free ABI harness =="
+bash "$QWEN_PLUGIN_DIR/build_clevis_plugin.sh" 2>&1 | tee "$LOG_DIR/plugin_build.log"
+PLUGIN_EXPORTS="$(nm -D --defined-only "$QWEN_PLUGIN_SO" | awk '$2=="T" {print $3}' | sort)"
+EXPECTED_EXPORTS="clevis_plugin_descriptor
+clevis_plugin_entry"
+if [[ "$PLUGIN_EXPORTS" != "$EXPECTED_EXPORTS" ]]; then
+  echo "FAIL: unexpected plugin exports:"
+  echo "$PLUGIN_EXPORTS"
+  exit 33
+fi
+g++ -O2 -std=c++17 -Wall -Wextra \
+  -I"$ROOT/plugins/common/cpp" \
+  "$QWEN_PLUGIN_DIR/tests/plugin_path_harness.cpp" -ldl \
+  -o "$BIN_DIR/plugin_path_harness" 2>&1 | tee "$LOG_DIR/plugin_harness_build.log"
+
 RUN_RC=0
-export ROOT LOG_DIR BIN_DIR QWEN_MODEL BASELINE_OUT EXPECTED_IDS
+export ROOT LOG_DIR BIN_DIR QWEN_MODEL QWEN_PLUGIN_SO BASELINE_OUT EXPECTED_IDS
 flock -w 3600 "$LOCK" bash -c '
 set -euo pipefail
 cd "$ROOT"
@@ -98,6 +133,10 @@ if [[ "${SI_W5_SKIP_QWEN:-0}" != "1" ]]; then
     fi
     echo "PASS: Qwen4 generated ids match baseline"
     python3 "$ROOT/engine/tests/check_w5_stats.py" "$LOG_DIR/qwen_gpu_stats.json"
+
+    echo "== [gpu] F-FINAL-01 host-free Clevis plugin path =="
+    "$BIN_DIR/plugin_path_harness" "$QWEN_PLUGIN_SO" "$QWEN_MODEL" \
+      2>&1 | tee "$LOG_DIR/plugin_path_harness.log"
 
     if [[ "${SI_W5_SKIP_MTP:-0}" != "1" ]]; then
       echo "== [gpu] Qwen4 MTP smoke =="
@@ -138,11 +177,24 @@ if [[ -n "$USED_AFTER" ]] && ! awk -v u="$USED_AFTER" 'BEGIN{exit !(u <= 8850636
   RUN_RC=1
 fi
 rocm-smi --showpids 2>&1 | tee "$LOG_DIR/rocm_pids_after.log" || true
-if pgrep -af '[s]hallow-infra-engine|[t]est_w5_engine_runtime'; then
-  echo "WARNING: residual W5 process"
+# Match executed processes owned by this worktree.  A compiler command line or
+# a parallel /home/wpp/si-wt/perf-act test process must not be mistaken for a
+# residual w5 process; other worktrees are outside this task's control.
+residual_found=0
+while IFS= read -r pid; do
+  [[ -z "$pid" ]] && continue
+  cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+  if [[ "$cwd" == "$ROOT" || "$exe" == "$ROOT"/* ]]; then
+    ps -p "$pid" -o pid=,args= || true
+    residual_found=1
+  fi
+done < <(ps -eo pid=,args= | awk '$2 ~ /(^|\/)(shallow-infra-engine|test_w5_engine_runtime)$/ {print $1}')
+if [[ "$residual_found" -ne 0 ]]; then
+  echo "WARNING: residual W5 process in $ROOT"
   RUN_RC=1
 else
-  echo "OK: no W5 engine/test process"
+  echo "OK: no W5 engine/test process in $ROOT"
 fi
 if ss -ltnp 2>/dev/null | grep -q ':8080'; then
   echo "WARNING: :8080 listening (llama-server must stay off)"
@@ -150,9 +202,28 @@ if ss -ltnp 2>/dev/null | grep -q ':8080'; then
 else
   echo "OK: :8080 not listening"
 fi
-if ! rocm-smi --showpids 2>/dev/null | grep -q 'No KFD PIDs'; then
-  echo "WARNING: KFD PIDs remain"
-  RUN_RC=1
+kfd_text="$(rocm-smi --showpids 2>/dev/null || true)"
+kfd_pids="$(printf '%s\n' "$kfd_text" | awk '/^[[:space:]]*[0-9]+[[:space:]]/ {print $1}')"
+if [[ -z "$kfd_pids" ]]; then
+  echo "OK: No KFD PIDs currently running"
+else
+  own_kfd=0
+  foreign_kfd=""
+  for pid in $kfd_pids; do
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    if [[ "$cwd" == "$ROOT" || "$exe" == "$ROOT"/* ]]; then
+      echo "WARNING: KFD PID $pid belongs to $ROOT"
+      own_kfd=1
+    else
+      foreign_kfd+="$pid "
+    fi
+  done
+  if [[ "$own_kfd" -ne 0 ]]; then
+    RUN_RC=1
+  else
+    echo "INFO: foreign KFD PID(s) from other worktree(s), not touched: ${foreign_kfd:-unknown}"
+  fi
 fi
 
 if [[ "$RUN_RC" -ne 0 ]]; then

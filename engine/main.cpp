@@ -44,41 +44,6 @@ static std::vector<int> parse_ids(const std::string & s) {
     return out;
 }
 
-static void scanExpertQuantTypes(const GgufModel & model, int n_layers,
-                                 int * gate_type, int * down_type,
-                                 std::vector<int> * gate_by_layer,
-                                 std::vector<int> * down_by_layer) {
-    if (!gate_type || !down_type) return;
-    if (gate_by_layer) gate_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
-    if (down_by_layer) down_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
-    // Pool geometry must fit the worst layer.  Qwen4 uses Q4_K/Q5_K gate/up in
-    // early layers and Q5_K later, while down is Q5_K then Q6_K.  GGUF type
-    // enum values are ordered by increasing quant family for these K types.
-    for (const auto * t : model.all_tensors()) {
-        if (!t) continue;
-        const int ty = static_cast<int>(t->type);
-        int layer = -1;
-        if (const auto pos = t->name.find("blk."); pos != std::string::npos) {
-            try { layer = std::stoi(t->name.substr(pos + 4)); } catch (...) { layer = -1; }
-        }
-        const bool gu = t->name.find("ffn_gate_exps.weight") != std::string::npos ||
-                        t->name.find("ffn_up_exps.weight") != std::string::npos;
-        const bool down = t->name.find("ffn_down_exps.weight") != std::string::npos;
-        if (gu) {
-            *gate_type = std::max(*gate_type, ty);
-            if (gate_by_layer && layer >= 0 && layer < n_layers)
-                (*gate_by_layer)[static_cast<size_t>(layer)] =
-                    std::max((*gate_by_layer)[static_cast<size_t>(layer)], ty);
-        }
-        if (down) {
-            *down_type = std::max(*down_type, ty);
-            if (down_by_layer && layer >= 0 && layer < n_layers)
-                (*down_by_layer)[static_cast<size_t>(layer)] =
-                    std::max((*down_by_layer)[static_cast<size_t>(layer)], ty);
-        }
-    }
-}
-
 int main(int argc, char ** argv) {
     std::string model_dir;
     std::string prompt;
@@ -178,7 +143,8 @@ int main(int argc, char ** argv) {
         EngineRuntimeOptions ropts;
         ropts.spec_path = spec_path;
         ropts.static_weights_bytes = EngineRuntime::scanStaticWeightBytes(model, &gpu_spec);
-        scanExpertQuantTypes(model, gpu_spec.n_layers, &ropts.expert_w_type,
+        EngineRuntime::scanExpertQuantTypes(model, gpu_spec.n_layers,
+                             &ropts.expert_w_type,
                              &ropts.expert_down_w_type,
                              &ropts.expert_gate_types_by_layer,
                              &ropts.expert_down_types_by_layer);

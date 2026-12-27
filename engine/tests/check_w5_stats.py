@@ -14,7 +14,10 @@ def check_normal(path: str) -> int:
         d = json.load(f)
     chain = d.get("gpu_chain", {})
     runtime = d.get("runtime", {})
-    expert = runtime.get("expert_cache", {})
+    expert = d.get("expert", {})
+    qsa = d.get("qsa", {})
+    rt_expert = runtime.get("expert_cache", {})
+    predictor = runtime.get("predictor", {})
     page = runtime.get("page_cache", {})
     if chain.get("path") != "w5-modular-gpu-chain" or not chain.get("modular_chain"):
         return fail(f"missing modular chain marker: {chain.get('path')!r}")
@@ -26,9 +29,27 @@ def check_normal(path: str) -> int:
         ("w4_expert_plans", chain.get("w4_expert_plans", 0), lambda x: x > 0),
         ("w4_expert_launches", chain.get("w4_expert_launches", 0), lambda x: x > 0),
         ("predictor_submits", chain.get("predictor_submits", 0), lambda x: x > 0),
-        ("expert_demand_loads", expert.get("demand_loads", 0), lambda x: x > 0),
-        ("expert_evictions", expert.get("evictions", 0), lambda x: x > 0),
+        ("expert_demand_loads", rt_expert.get("demand_loads", 0), lambda x: x > 0),
+        ("expert_evictions", rt_expert.get("evictions", 0), lambda x: x > 0),
         ("page_cache_present", 1 if page else 0, lambda x: x == 1),
+        # F-FINAL-01/Major 5: the injected runtime path must use the W4 GPU
+        # router and must not also run the retained CPU router/matvec path.
+        ("cpu_matvec_calls", chain.get("cpu_matvec_calls", -1), lambda x: x == 0),
+        ("gpu_matvec_calls", chain.get("gpu_matvec_calls", 0), lambda x: x > 0),
+        # Major 6: legacy top-level fields are backfilled from live runtime/W2.
+        ("expert_enabled", 1 if expert.get("enabled") is True else 0, lambda x: x == 1),
+        ("expert_backend_w4", 1 if expert.get("backend") == "w4-expert-cache" else 0,
+         lambda x: x == 1),
+        ("qsa_queries", qsa.get("queries", 0), lambda x: x > 0),
+        ("qsa_pools_available", qsa.get("pools_available", 0), lambda x: x > 0),
+        ("qsa_cells_selected", qsa.get("cells_selected", 0), lambda x: x > 0),
+        # Short 16-token contexts fit top_k_cells, so the GPU indexer uses its
+        # dense fast path and legitimately reports zero sparse pool scores.
+        ("qsa_dense_fast_queries", qsa.get("dense_fast_queries", 0), lambda x: x > 0),
+        # Major 4: actual routing is fed back to the predictor and prefetch path.
+        ("predictor_compared", predictor.get("compared", 0), lambda x: x > 0),
+        ("predictor_hits", predictor.get("hits", 0), lambda x: x > 0),
+        ("predictor_prefetch_loads", predictor.get("prefetch_loads", 0), lambda x: x > 0),
     ]
     for name, value, ok in checks:
         print(f"  {name}={value}")
@@ -36,7 +57,7 @@ def check_normal(path: str) -> int:
             return fail(name)
     if runtime.get("memory", {}).get("used_bytes", 0) <= 0:
         return fail("runtime memory used_bytes must be positive during run")
-    print("PASS: normal W5 stats contain W1/W2/W3/W4/predictor evidence")
+    print("PASS: normal W5 stats contain W1/W2/W3/W4/predictor/backfill evidence")
     return 0
 
 
