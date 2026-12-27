@@ -36,10 +36,7 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         qd.ready = true;
     }
 
-    std::vector<float> Qwen4Engine::Impl::qsa_forward_w2(const LayerW & L, QsaState & st, int position, int il,
-                                       const std::vector<float> & qpacked,
-                                       const std::vector<float> & kcur,
-                                       const std::vector<float> & vcur) {
+    std::vector<float> Qwen4Engine::Impl::qsa_forward_w2(const LayerW & L, QsaState & st, int position, int il) {
         if (!runtime_ || !chain || !runtime_->sessions() || !runtime_->pageManagerForLayer(il))
             throw std::runtime_error("W4 PageManager/SessionManager is unavailable for QSA");
         const int hd = cfg.head_dim;
@@ -87,10 +84,34 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         QsaDeviceState & qd = qsa_dev[(size_t)L.qsa_idx];
         ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd);
 
-        if (!gpu_h2d_sync(gpu, qd.q, qpacked.data(), qpacked.size() * sizeof(float)) ||
-            !gpu_h2d_sync(gpu, qd.k, kcur.data(), kcur.size() * sizeof(float)) ||
-            !gpu_h2d_sync(gpu, qd.v, vcur.data(), vcur.size() * sizeof(float)))
-            throw std::runtime_error("W2 QSA Q/K/V upload failed");
+        // Device-resident projections: the layer activation is uploaded ONCE,
+        // and the Q/K/V (plus indexer) projections write straight into the W2
+        // device buffers.  No per-projection host staging, no intermediate
+        // syncs: everything below is enqueued on the compute stream in order.
+        if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
+            throw std::runtime_error("W2 QSA activation upload failed");
+        const float * x_act = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                              (size_t)cfg.hidden);
+        if (!x_act) throw std::runtime_error("W2 QSA activation slot unavailable");
+        {
+            const Tensor & qw = *L.qsa.wq;
+            const Tensor & kw = *L.qsa.wk;
+            const Tensor & vw = *L.qsa.wv;
+            const size_t q_cap = static_cast<size_t>(nq) * ad.q_head_stride();
+            const size_t kv_cap = static_cast<size_t>(kv_dim);
+            if ((size_t)qw.rows() > q_cap || (size_t)kw.rows() > kv_cap ||
+                (size_t)vw.rows() > kv_cap ||
+                qw.ne0() != (uint64_t)cfg.hidden || kw.ne0() != (uint64_t)cfg.hidden ||
+                vw.ne0() != (uint64_t)cfg.hidden)
+                throw std::runtime_error("W2 QSA Q/K/V projection shape mismatch");
+            if (!chain->matvecDev(device_tensor(qw), qw.type, qw.rows(), qw.ne0(), x_act,
+                                  static_cast<float *>(qd.q)) ||
+                !chain->matvecDev(device_tensor(kw), kw.type, kw.rows(), kw.ne0(), x_act,
+                                  static_cast<float *>(qd.k)) ||
+                !chain->matvecDev(device_tensor(vw), vw.type, vw.rows(), vw.ne0(), x_act,
+                                  static_cast<float *>(qd.v)))
+                throw std::runtime_error("W2 QSA Q/K/V projection failed");
+        }
 
         const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
                                      std::getenv("SI_QSA_DENSE") == nullptr;
@@ -101,17 +122,17 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
             indexer_enabled && (position + 1) > cfg.indexer_top_k;
         gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats));
         if (indexer_enabled) {
-            std::vector<float> ik((size_t)idim), iq((size_t)inh * idim);
             const Tensor & ikw = *L.qsa.idx_k;
             const Tensor & iqw = *L.qsa.idx_q;
-            if (!chain->matvec(device_tensor(ikw), ikw.type, ikw.rows(), ikw.ne0(),
-                                 cur_.data(), ik.data()) ||
-                !chain->matvec(device_tensor(iqw), iqw.type, iqw.rows(), iqw.ne0(),
-                                 cur_.data(), iq.data()))
+            if ((size_t)ikw.rows() > (size_t)idim ||
+                (size_t)iqw.rows() > (size_t)inh * idim ||
+                ikw.ne0() != (uint64_t)cfg.hidden || iqw.ne0() != (uint64_t)cfg.hidden)
+                throw std::runtime_error("W2 QSA indexer projection shape mismatch");
+            if (!chain->matvecDev(device_tensor(ikw), ikw.type, ikw.rows(), ikw.ne0(), x_act,
+                                  static_cast<float *>(qd.idx_k)) ||
+                !chain->matvecDev(device_tensor(iqw), iqw.type, iqw.rows(), iqw.ne0(), x_act,
+                                  static_cast<float *>(qd.idx_q)))
                 throw std::runtime_error("W2 QSA indexer projection failed");
-            if (!gpu_h2d_sync(gpu, qd.idx_k, ik.data(), ik.size() * sizeof(float)) ||
-                !gpu_h2d_sync(gpu, qd.idx_q, iq.data(), iq.size() * sizeof(float)))
-                throw std::runtime_error("W2 QSA indexer input upload failed");
 
             void * w4_pools = runtime_->sessions()->qsaIndexerPoolsDev(sid, il);
             if (!w4_pools) throw std::runtime_error("W4 QSA indexer pools are not allocated");
@@ -223,11 +244,42 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         if (gpu_qsa_attention(gpu, aa) != QSA_OK)
             throw std::runtime_error("W2 attention launch failed");
         ++chain->counters().w2_attention;
-        if (!gpu_compute_sync(gpu)) throw std::runtime_error("W2 attention sync failed");
 
+        // Output projection reads the device-resident attention output; the
+        // whole layer closes with ONE boundary sync that downloads the error
+        // code, the W7-09 indexer stats readback, the host KV mirror, and the
+        // projected layer output.
+        const Tensor & ow = *L.qsa.wo;
+        float * out_dev = chain->resident(GpuChainRunner::kSlotOutputStaging,
+                                          (size_t)cfg.hidden);
+        if (!out_dev || (size_t)ow.rows() > (size_t)cfg.hidden ||
+            ow.ne0() != (uint64_t)q_dim)
+            throw std::runtime_error("W2 QSA output projection shape mismatch");
+        if (!chain->matvecDev(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
+                              static_cast<const float *>(qd.attn_out), out_dev))
+            throw std::runtime_error("W2 QSA output projection failed");
+
+        // W7-09 device-side indexer counters are read back at the single layer
+        // boundary below (folded into the batched download; no extra host sync).
         int64_t indexer_stats[3] = {0, 0, 0};
-        if (!gpu_d2h_sync(gpu, indexer_stats, qd.stats, sizeof(indexer_stats)))
-            throw std::runtime_error("W2 QSA indexer stats download failed");
+
+        st.k_cache.resize((size_t)(position + 1) * kv_dim);
+        st.v_cache.resize((size_t)(position + 1) * kv_dim);
+        std::vector<float> out((size_t)cfg.hidden, 0.0f);
+        int32_t err_code = 0;
+        const GpuDownload reqs[5] = {
+            {&err_code, qd.err, sizeof(int32_t)},
+            {indexer_stats, qd.stats, sizeof(indexer_stats)},
+            {st.k_cache.data() + (size_t)position * kv_dim, qd.k,
+             static_cast<size_t>(kv_dim) * sizeof(float)},
+            {st.v_cache.data() + (size_t)position * kv_dim, qd.v,
+             static_cast<size_t>(kv_dim) * sizeof(float)},
+            {out.data(), out_dev, static_cast<size_t>(cfg.hidden) * sizeof(float)},
+        };
+        if (!chain->downloadSync(reqs, 5))
+            throw std::runtime_error("W2 QSA boundary sync failed");
+        if (err_code != 0)
+            throw std::runtime_error("W2 QSA kernel error code=" + std::to_string(err_code));
         st.idx_queries += static_cast<uint64_t>(indexer_stats[0]);
         st.idx_pools_total += static_cast<uint64_t>(indexer_stats[1]);
         st.idx_selected_cells_total += static_cast<uint64_t>(indexer_stats[2]);
@@ -241,29 +293,6 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
                 static_cast<uint64_t>((position + 1) / kp);
             st.idx_pools_available_total += pools_available;
         }
-
-        int32_t err_code = 0;
-        if (!gpu_d2h_sync(gpu, &err_code, qd.err, sizeof(int32_t)) || err_code != 0)
-            throw std::runtime_error("W2 QSA kernel error code=" + std::to_string(err_code));
-
-        std::vector<float> attn((size_t)q_dim, 0.0f);
-        if (!gpu_d2h_sync(gpu, attn.data(), qd.attn_out, attn.size() * sizeof(float)))
-            throw std::runtime_error("W2 attention output download failed");
-
-        st.k_cache.resize((size_t)(position + 1) * kv_dim);
-        st.v_cache.resize((size_t)(position + 1) * kv_dim);
-        if (!gpu_d2h_sync(gpu, st.k_cache.data() + (size_t)position * kv_dim,
-                          qd.k, static_cast<size_t>(kv_dim) * sizeof(float)) ||
-            !gpu_d2h_sync(gpu, st.v_cache.data() + (size_t)position * kv_dim,
-                          qd.v, static_cast<size_t>(kv_dim) * sizeof(float)))
-            throw std::runtime_error("W2 KV host mirror download failed");
-
-        const Tensor & ow = *L.qsa.wo;
-        std::vector<float> out((size_t)cfg.hidden, 0.0f);
-        if (!chain->matvec(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
-                            attn.data(), out.data()))
-            throw std::runtime_error("W2 QSA output projection failed");
-        ++chain->counters().w1_matvec;
         return out;
     }
 
@@ -276,28 +305,17 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         if ((int)(st.k_cache.size() / (size_t)kv_dim) != position) {
             throw std::runtime_error("QSA KV cache out of sync with position");
         }
-        std::vector<float> qpacked((size_t)(q_dim * 2));
-        std::vector<float> kcur((size_t)kv_dim);
-        std::vector<float> vcur((size_t)kv_dim);
         // W2/PageManager wiring is for trunk attention layers.  The private
         // blk.40 MTP QSA cache (il == n_layers) remains on the reference CPU
         // path; target verification below still runs through the trunk GPU
-        // chain and its W4 tentative transactions.
+        // chain and its W4 tentative transactions.  The trunk path keeps the
+        // whole layer device-resident (projections write into W2 buffers).
         const bool trunk_w2 = runtime_ && chain && il >= 0 && il < cfg.n_layer &&
                               runtime_->pageManagerForLayer(il) != nullptr;
-        if (trunk_w2) {
-            const Tensor & qw = *L.qsa.wq;
-            const Tensor & kw = *L.qsa.wk;
-            const Tensor & vw = *L.qsa.wv;
-            if (!chain->matvec(device_tensor(qw), qw.type, qw.rows(), qw.ne0(),
-                                cur_.data(), qpacked.data()) ||
-                !chain->matvec(device_tensor(kw), kw.type, kw.rows(), kw.ne0(),
-                                cur_.data(), kcur.data()) ||
-                !chain->matvec(device_tensor(vw), vw.type, vw.rows(), vw.ne0(),
-                                cur_.data(), vcur.data()))
-                throw std::runtime_error("W2 QSA Q/K/V projection failed");
-            return qsa_forward_w2(L, st, position, il, qpacked, kcur, vcur);
-        }
+        if (trunk_w2) return qsa_forward_w2(L, st, position, il);
+        std::vector<float> qpacked((size_t)(q_dim * 2));
+        std::vector<float> kcur((size_t)kv_dim);
+        std::vector<float> vcur((size_t)kv_dim);
         matvec(*L.qsa.wq, cur_.data(), qpacked.data());
         matvec(*L.qsa.wk, cur_.data(), kcur.data());
         matvec(*L.qsa.wv, cur_.data(), vcur.data());

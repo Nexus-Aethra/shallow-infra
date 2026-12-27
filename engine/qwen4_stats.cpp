@@ -38,7 +38,7 @@ namespace si {
             "\"w2_kv_append\":%llu,\"w2_attention\":%llu,"
             "\"w3_gdn_steps\":%llu,\"w3_vec_ops\":%llu,"
             "\"w4_expert_plans\":%llu,\"w4_expert_launches\":%llu,"
-            "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu,"
+            "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu,\"host_boundaries\":%llu,"
             "\"cpu_matvec_calls\":%llu,\"gpu_matvec_calls\":%llu,"
             "\"gpu_matvec_counter\":\"w1_chain_matvec\"}",
             (unsigned long long)compute_ops,
@@ -53,6 +53,7 @@ namespace si {
             (unsigned long long)c.w4_expert_launches,
             (unsigned long long)c.predictor_submits,
             (unsigned long long)c.host_staging_bytes,
+            (unsigned long long)c.host_boundaries,
             (unsigned long long)cpu_calls_total,
             (unsigned long long)c.w1_matvec);
         return std::string(buf);

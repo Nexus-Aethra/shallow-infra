@@ -9,59 +9,47 @@ namespace si {
         const int hc_dim = cfg.hc * cfg.hidden;
         const int li_rows = cfg.hc_lr + (w.down_inject ? cfg.hc : 0);
         const size_t hc_bytes = static_cast<size_t>(hc_dim) * sizeof(float);
-        const size_t lr_bytes = static_cast<size_t>(cfg.hc_lr) * sizeof(float);
-        const size_t li_bytes = static_cast<size_t>(li_rows) * sizeof(float);
         const size_t inj_bytes = static_cast<size_t>(cfg.hc) * sizeof(float);
         mixed_.assign(static_cast<size_t>(hc_dim), 0.0f);
 
-        void * res_dev = gpu_alloc(gpu, hc_bytes);
-        void * xn_dev = gpu_alloc(gpu, hc_bytes);
-        void * li_dev = gpu_alloc(gpu, li_bytes);
-        void * lo_dev = gpu_alloc(gpu, lr_bytes);
-        void * gate_dev = gpu_alloc(gpu, hc_bytes);
-        void * inj_dev = gpu_alloc(gpu, inj_bytes);
-        void * mixed_dev = gpu_alloc(gpu, hc_bytes);
+        // Persistent runner slots: no per-call device allocation/free, one
+        // async upload, kernels enqueued back-to-back, one boundary sync.
+        if (!chain->uploadActivationAsync(res.data(), (size_t)hc_dim))
+            throw std::runtime_error("W3 HC activation upload failed");
+        const float * res_dev = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                                (size_t)hc_dim);
+        float * xn_dev = chain->resident(kSlotHcXn, (size_t)hc_dim);
+        float * li_dev = chain->resident(kSlotHcLi, (size_t)li_rows);
+        float * lo_dev = chain->resident(kSlotHcLo, (size_t)cfg.hc_lr);
+        float * gate_dev = chain->resident(kSlotHcGate, (size_t)hc_dim);
+        float * inj_dev = chain->resident(kSlotHcInj, (size_t)cfg.hc);
+        float * mixed_dev = chain->resident(kSlotHcMixed, (size_t)hc_dim);
         if (!res_dev || !xn_dev || !li_dev || !lo_dev || !gate_dev || !inj_dev || !mixed_dev)
             throw std::runtime_error("W3 HC scratch allocation failed");
 
-        bool ok = gpu_h2d_sync(gpu, res_dev, res.data(), hc_bytes);
         const float * norm_dev = static_cast<const float *>(
             chain->constant(w.norm, hc_bytes));
-        ok = ok && norm_dev && gpu_hc_norm_f32(
-            gpu, static_cast<const float *>(res_dev), norm_dev,
-            static_cast<float *>(xn_dev), d);
+        if (!norm_dev || !gpu_hc_norm_f32(gpu, res_dev, norm_dev, xn_dev, d))
+            throw std::runtime_error("W3 HC norm failed");
 
         const Tensor & down = w.down_inject ? *w.down_inject : *w.head_down;
         const Tensor & up = *w.up;
-        ok = ok && gpu_matmul(gpu, device_tensor(down), static_cast<int>(down.type),
-                              li_rows, hc_dim, 1,
-                              static_cast<const float *>(xn_dev),
-                              static_cast<float *>(li_dev));
-        ok = ok && gpu_hc_prepare_f32(
-            gpu, static_cast<const float *>(li_dev), static_cast<float *>(lo_dev),
-            static_cast<float *>(inj_dev), d, w.down_inject != nullptr);
-        ok = ok && gpu_matmul(gpu, device_tensor(up), static_cast<int>(up.type),
-                              hc_dim, cfg.hc_lr, 1,
-                              static_cast<const float *>(lo_dev),
-                              static_cast<float *>(gate_dev));
-        ok = ok && gpu_hc_mix_from_gate_f32(
-            gpu, static_cast<const float *>(xn_dev), static_cast<const float *>(gate_dev),
-            static_cast<float *>(mixed_dev), d);
-        if (ok) ok = gpu_compute_sync(gpu);
-        if (ok) ok = gpu_d2h_sync(gpu, mixed_.data(), mixed_dev, hc_bytes);
-        if (ok) {
-            inject.assign((size_t)cfg.hc, 0.0f);
-            ok = gpu_d2h_sync(gpu, inject.data(), inj_dev, inj_bytes);
-        }
-
-        gpu_free(gpu, res_dev, hc_bytes);
-        gpu_free(gpu, xn_dev, hc_bytes);
-        gpu_free(gpu, li_dev, li_bytes);
-        gpu_free(gpu, lo_dev, lr_bytes);
-        gpu_free(gpu, gate_dev, hc_bytes);
-        gpu_free(gpu, inj_dev, inj_bytes);
-        gpu_free(gpu, mixed_dev, hc_bytes);
+        bool ok = chain->matvecDev(device_tensor(down), down.type, li_rows, hc_dim,
+                                   xn_dev, li_dev);
+        ok = ok && gpu_hc_prepare_f32(gpu, li_dev, lo_dev, inj_dev, d,
+                                      w.down_inject != nullptr);
+        ok = ok && chain->matvecDev(device_tensor(up), up.type, hc_dim, cfg.hc_lr,
+                                    lo_dev, gate_dev);
+        ok = ok && gpu_hc_mix_from_gate_f32(gpu, xn_dev, gate_dev, mixed_dev, d);
         if (!ok) throw std::runtime_error("W3 HC mix failed");
+
+        inject.assign((size_t)cfg.hc, 0.0f);
+        const GpuDownload reqs[2] = {
+            {mixed_.data(), mixed_dev, hc_bytes},
+            {inject.data(), inj_dev, inj_bytes},
+        };
+        if (!chain->downloadSync(reqs, 2))
+            throw std::runtime_error("W3 HC mix boundary failed");
         ++chain->counters().w3_vec_ops;
     }
 
@@ -113,24 +101,19 @@ namespace si {
                        const std::vector<float> & inject) {
         const HcDims d{cfg.hc, cfg.hidden, cfg.hc_lr, cfg.rms_eps};
         const size_t hc_bytes = res.size() * sizeof(float);
-        const size_t block_bytes = block.size() * sizeof(float);
-        const size_t inj_bytes = inject.size() * sizeof(float);
-        void * res_dev = gpu_alloc(gpu, hc_bytes);
-        void * block_dev = gpu_alloc(gpu, block_bytes);
-        void * inj_dev = gpu_alloc(gpu, inj_bytes);
-        bool ok = res_dev && block_dev && inj_dev;
-        if (ok) ok = gpu_h2d_sync(gpu, res_dev, res.data(), hc_bytes);
-        if (ok) ok = gpu_h2d_sync(gpu, block_dev, block.data(), block_bytes);
-        if (ok) ok = gpu_h2d_sync(gpu, inj_dev, inject.data(), inj_bytes);
-        if (ok) ok = gpu_hc_combine_f32(
-            gpu, static_cast<float *>(res_dev), static_cast<const float *>(block_dev),
-            static_cast<const float *>(inj_dev), d);
-        if (ok) ok = gpu_compute_sync(gpu);
-        if (ok) ok = gpu_d2h_sync(gpu, res.data(), res_dev, hc_bytes);
-        if (res_dev) gpu_free(gpu, res_dev, hc_bytes);
-        if (block_dev) gpu_free(gpu, block_dev, block_bytes);
-        if (inj_dev) gpu_free(gpu, inj_dev, inj_bytes);
+        float * res_dev = chain->resident(kSlotHcRes, res.size());
+        float * block_dev = chain->resident(kSlotHcBlock, block.size());
+        float * inj_dev = chain->resident(kSlotHcCInj, inject.size());
+        if (!res_dev || !block_dev || !inj_dev)
+            throw std::runtime_error("W3 HC combine scratch allocation failed");
+        bool ok = chain->uploadAsync(res.data(), res.size(), res_dev) &&
+                  chain->uploadAsync(block.data(), block.size(), block_dev) &&
+                  chain->uploadAsync(inject.data(), inject.size(), inj_dev) &&
+                  gpu_hc_combine_f32(gpu, res_dev, block_dev, inj_dev, d);
         if (!ok) throw std::runtime_error("W3 HC combine failed");
+        const GpuDownload req = {res.data(), res_dev, hc_bytes};
+        if (!chain->downloadSync(&req, 1))
+            throw std::runtime_error("W3 HC combine boundary failed");
         ++chain->counters().w3_vec_ops;
     }
 

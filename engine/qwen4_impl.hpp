@@ -36,6 +36,40 @@
 
 namespace si {
 
+// Resident device slot ids for the Qwen4 GPU chain (>= kUserSlotBase; slots 0
+// and 1 are the runner's shared activation input / output staging).  Each slot
+// is a grow-only persistent device buffer, so the hot path never allocates or
+// frees device memory per layer.
+enum Qwen4ChainSlot : int {
+    kSlotHcXn = GpuChainRunner::kUserSlotBase,
+    kSlotHcLi,
+    kSlotHcLo,
+    kSlotHcGate,
+    kSlotHcInj,
+    kSlotHcMixed,
+    kSlotHcRes,
+    kSlotHcBlock,
+    kSlotHcCInj,
+    kSlotPleEmb,
+    kSlotPleRes,
+    kSlotPleKey,
+    kSlotPleValue,
+    kSlotPleQnorm,
+    kSlotPleGated,
+    kSlotPleXnorm,
+    kSlotPleConvOut,
+    kSlotPleGateVals,
+    kSlotMoeLogits,
+    kSlotMoeProbs,
+    kSlotMoeIds,
+    kSlotMoeWeights,
+    kSlotMoeGate,
+    kSlotMoeUp,
+    kSlotMoeFfH,
+    kSlotMoeDown,
+    kSlotMoeSharedGate,
+};
+
 struct Qwen4Engine::Impl {
     struct GdnW {
         const Tensor * qkv_gate = nullptr;
@@ -278,6 +312,17 @@ bool qsa_dump_on () const ;
 
     mutable uint64_t cpu_calls = 0;
 
+    // Optional stage breakdown (SI_PERF_BREAKDOWN=1): wall ms per chain stage,
+    // printed once at engine teardown.  Each stage ends at a host boundary, so
+    // the sums reflect serialized device time per forward.
+    bool perf_on = false;
+
+    double perf_hc_mix_ms = 0, perf_hc_combine_ms = 0, perf_qsa_ms = 0, perf_gdn_ms = 0;
+
+    double perf_moe_route_ms = 0, perf_moe_routed_ms = 0, perf_moe_shared_ms = 0;
+
+    double perf_ple_ms = 0, perf_head_ms = 0;
+
     mutable uint64_t gpu_calls_total = 0;
 
     mutable uint64_t cpu_calls_total = 0;
@@ -504,9 +549,7 @@ void apply_ple (std::vector<float> & res, const std::vector<float> & emb) ;
 void ensure_gdn_device_temps (const GdnDims & d, GdnDeviceState & gd) ;
 
 
-std::vector<float> gdn_forward_w3 (const LayerW & L, int il,
-                                       const std::vector<float> & qkvz_host,
-                                       const std::vector<float> & ba_host) ;
+std::vector<float> gdn_forward_w3 (const LayerW & L, int il) ;
 
 
 void sync_gdn_device_from_host (int il) ;
@@ -519,10 +562,7 @@ void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int ca
                                   int idx_dim, int idx_heads, QsaDeviceState & qd) ;
 
 
-std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il,
-                                       const std::vector<float> & qpacked,
-                                       const std::vector<float> & kcur,
-                                       const std::vector<float> & vcur) ;
+std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il) ;
 
 
 std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il) ;
@@ -534,16 +574,20 @@ std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, i
     };
 
 
-W3Route moe_route_w3 (const LayerW & L) ;
+W3Route moe_route_w3 (const LayerW & L, const float * x_dev) ;
 
 
 std::vector<float> run_w3_shared_expert (const LayerW & L,
-                                            const std::vector<float> & routed) ;
+                                            float * routed_out_dev,
+                                            const float * x_dev) ;
 
 
-std::vector<float> run_w4_routed_experts (
+// Returns the device-resident grouped-MoE output (the shared expert consumes
+// it on the compute stream; the single host boundary happens afterwards).
+float * run_w4_routed_experts (
             const LayerW & L, int il, const std::vector<int> & experts,
-            const std::vector<float> & weights, const std::vector<float> & probs) ;
+            const std::vector<float> & weights, const std::vector<float> & probs,
+            const float * x_dev) ;
 
 
 std::vector<float> moe_forward (const LayerW & L, int il) ;

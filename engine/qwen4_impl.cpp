@@ -34,6 +34,7 @@ namespace si {
         if (const char * tk = std::getenv("SI_QSA_TOPK_CELLS")) {
             if (*tk) qsa_topk_override = std::atoi(tk);
         }
+        perf_on = std::getenv("SI_PERF_BREAKDOWN") != nullptr;
         parse_config();
         bind_weights();
         bind_mtp();
@@ -45,6 +46,14 @@ namespace si {
     }
 
     Qwen4Engine::Impl::~Impl() {
+        if (perf_on && verbose) {
+            std::fprintf(stderr,
+                "[perf] stage_ms hc_mix=%.1f hc_combine=%.1f qsa=%.1f gdn=%.1f "
+                "moe_route=%.1f moe_routed=%.1f moe_shared=%.1f ple=%.1f head=%.1f\n",
+                perf_hc_mix_ms, perf_hc_combine_ms, perf_qsa_ms, perf_gdn_ms,
+                perf_moe_route_ms, perf_moe_routed_ms, perf_moe_shared_ms,
+                perf_ple_ms, perf_head_ms);
+        }
         if (gpu) {
             for (auto & own : gpu_owned) gpu_free(gpu, own.first, own.second);
             gpu_owned.clear();

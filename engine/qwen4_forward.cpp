@@ -3,6 +3,10 @@
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
 
+static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
     int Qwen4Engine::Impl::ple_hist_len() const { return (cfg.ple_conv_k - 1) * cfg.ple_ngram; }
 
     void Qwen4Engine::Impl::reset_state() {
@@ -54,19 +58,34 @@ namespace si {
         std::vector<float> inject;
         for (int il = 0; il < cfg.n_layer; ++il) {
             const LayerW & L = layers[(size_t)il];
-            if (il == cfg.ple_layer) apply_ple(res, ple_emb);
+            if (il == cfg.ple_layer) {
+                const auto tp = std::chrono::steady_clock::now();
+                apply_ple(res, ple_emb);
+                perf_ple_ms += perf_ms(tp);
+            }
 
+            auto tp = std::chrono::steady_clock::now();
             hc_mix(res, L.hc_attn, inject, "attn", il);
+            perf_hc_mix_ms += perf_ms(tp);
             cur_ = mixed_;
+            tp = std::chrono::steady_clock::now();
             std::vector<float> block = L.recr
                 ? gdn_forward(L, il)
                 : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il);
+            if (L.recr) perf_gdn_ms += perf_ms(tp);
+            else perf_qsa_ms += perf_ms(tp);
+            tp = std::chrono::steady_clock::now();
             hc_combine(res, block, inject);
+            perf_hc_combine_ms += perf_ms(tp);
 
+            tp = std::chrono::steady_clock::now();
             hc_mix(res, L.hc_ffn, inject, "ffn", il);
+            perf_hc_mix_ms += perf_ms(tp);
             cur_ = mixed_;
             block = moe_forward(L, il);
+            tp = std::chrono::steady_clock::now();
             hc_combine(res, block, inject);
+            perf_hc_combine_ms += perf_ms(tp);
         }
         end_token_experts();
 
@@ -81,6 +100,7 @@ namespace si {
         hc_mix(res, head, inject, "head", -1); // result in mixed_
         dump("result_norm", -1, mixed_.data(), mixed_.size());
         logits.resize(output_weight->rows());
+        const auto tp_head = std::chrono::steady_clock::now();
         if (runtime_ && chain) {
             if (!chain->matvec(device_tensor(*output_weight), output_weight->type,
                                 output_weight->rows(), output_weight->ne0(),
@@ -89,6 +109,7 @@ namespace si {
         } else {
             matvec(*output_weight, mixed_.data(), logits.data());
         }
+        perf_head_ms += perf_ms(tp_head);
         dump("result_output", -1, logits.data(), logits.size());
         if (qsa_dump_on() && qsa_dump_pos.count(pos)) {
             const std::string lp = qsa_dump_dir + "/logits_p" + std::to_string(pos) + ".f32";
