@@ -42,7 +42,21 @@ else
   echo "note: no Clevis CLI found; using checked-in SDK header" >&2
 fi
 
-CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$ROCM_PATH/include")
+KERNEL_INC="$REPO/plugins/shallow-infra-backend-hip-gfx906/cpp"
+CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$ENGINE/memory" -I"$KERNEL_INC" -I"$ROCM_PATH/include")
+
+# --- Engine memory module (logical VramManager, plain C++17) ----------------
+# EngineRuntime (cpp/clevis_plugin_entry.cpp) owns the VramManager instance, so
+# engine/memory/*.cpp is compiled statically into this plugin as well as into
+# the standalone engine.  Physical HBM alloc comes from the backend helper C ABI.
+MEM_OBJS=()
+echo "[1/3] compiling engine/memory/*.cpp"
+for src in "$ENGINE"/memory/*.cpp; do
+  base="$(basename "$src" .cpp)"
+  "$CXX" "${CPPFLAGS_COMMON[@]}" -march=native -Wall -Wextra \
+    -c "$src" -o "$OBJ_DIR/mem_${base}.o"
+  MEM_OBJS+=("$OBJ_DIR/mem_${base}.o")
+done
 
 # --- Engine objects (PIC, hidden visibility so they are not exported) -------
 echo "[1/3] compiling qwen4.cpp"
@@ -61,7 +75,7 @@ echo "[3/3] compiling entry and linking plugin .so"
   -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$OBJ_DIR/entry.o"
 
 "$CXX" -shared -fPIC -fvisibility=hidden \
-  "$OBJ_DIR/entry.o" "$OBJ_DIR/qwen4.o" "$OBJ_DIR/gpu_hip.o" \
+  "$OBJ_DIR/entry.o" "$OBJ_DIR/qwen4.o" "$OBJ_DIR/gpu_hip.o" "${MEM_OBJS[@]}" \
   -fopenmp -ldl \
   -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
   -L"$ROCM_PATH/lib" -lamdhip64 \
