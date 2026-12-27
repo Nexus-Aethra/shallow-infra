@@ -1,0 +1,466 @@
+// W4 ExpertCache CPU unit tests (mock backend): parameterized slot strides,
+// demand/prefetch admission, protection + LRU eviction, evict-next-predicted,
+// skip contract, double-buffered slot_map, token assignments and
+// GpuMoeGroupedArgs filling.  When built with W4_GPU_TEST=1 the same binary
+// also runs a small real-MI50 smoke test (must be wrapped in the GPU flock).
+#include "../expert_cache.hpp"
+#include "../gpu.hpp"
+#include "../kv_page_store.hpp"
+#include "../page_manager.hpp"
+
+#include "w4_test_util.hpp"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <vector>
+
+using namespace si;
+
+namespace {
+
+struct HostTier {
+    std::vector<uint8_t> gate, up, down;
+    ExpertHostSource src;
+};
+
+HostTier makeTier(const ExpertCache & cache, int num_experts) {
+    const size_t gu = cache.gateUpStride();
+    const size_t dn = cache.downStride();
+    HostTier t;
+    t.gate.assign(static_cast<size_t>(num_experts) * gu, 0);
+    t.up.assign(static_cast<size_t>(num_experts) * gu, 0);
+    t.down.assign(static_cast<size_t>(num_experts) * dn, 0);
+    for (int e = 0; e < num_experts; ++e) {
+        for (size_t j = 0; j < gu; ++j) {
+            t.gate[static_cast<size_t>(e) * gu + j] =
+                static_cast<uint8_t>((e * 101 + j * 3) & 0xFF);
+            t.up[static_cast<size_t>(e) * gu + j] =
+                static_cast<uint8_t>((e * 103 + j * 5 + 1) & 0xFF);
+        }
+        for (size_t j = 0; j < dn; ++j)
+            t.down[static_cast<size_t>(e) * dn + j] =
+                static_cast<uint8_t>((e * 107 + j * 7 + 2) & 0xFF);
+    }
+    t.src.gate = t.gate.data();
+    t.src.up = t.up.data();
+    t.src.down = t.down.data();
+    t.src.gate_stride = gu;
+    t.src.up_stride = gu;
+    t.src.down_stride = dn;
+    return t;
+}
+
+ExpertCacheConfig makeCfg(int slots, bool allow_evict_next = true, int w_type = 8) {
+    ExpertCacheConfig c;
+    c.layer_ids = {0, 1, 2, 3, 4}; // tiny-synth MoE layers
+    c.num_experts = 12;
+    c.top_k = 3;
+    c.hidden = 192;
+    c.expert_ff = 96;
+    c.w_type = w_type; // 8 = Q8_0: 192/96 are multiples of 32
+    c.slots_per_layer = slots;
+    c.allow_evict_next_predicted = allow_evict_next;
+    return c;
+}
+
+void test_strides_and_admission() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    ExpertCache cache(makeCfg(6), be);
+    // Q8_0: row_bytes(192)=6*34=204; gate/up stride=204*96=19584.
+    W4_CHECK_EQ(cache.gateUpStride(), size_t(19584));
+    // down: row_bytes(96)=3*34=102; *192 hidden = 19584.
+    W4_CHECK_EQ(cache.downStride(), size_t(19584));
+    W4_CHECK_EQ(cache.slotBytesTotal(), size_t(3 * 19584));
+
+    std::vector<HostTier> tiers(5);
+    for (int l = 0; l < 5; ++l) {
+        tiers[l] = makeTier(cache, 12);
+        cache.setHostSource(l, tiers[l].src);
+    }
+
+    // Step 1: demand 1,2,3 (synchronous) + prefetch 4.
+    std::vector<uint16_t> cur = {1, 2, 3};
+    std::vector<uint16_t> pred = {3, 4};
+    LayerExpertPlan p1 = cache.planLayer(0, cur, &pred);
+    W4_CHECK_EQ(p1.demand_loads, size_t(3));
+    W4_CHECK_EQ(p1.prefetch_loads, size_t(1));
+    W4_CHECK_EQ(p1.tasks.size(), size_t(4 * 3));
+    W4_CHECK_EQ(p1.current_slots.size(), size_t(3));
+    for (int s : p1.current_slots) W4_CHECK(s >= 0);
+    W4_CHECK(cache.poll(0));
+    const int slot4 = cache.slotOfExpert(0, 4);
+    W4_CHECK(slot4 >= 0);
+    W4_CHECK(cache.slotState(0, slot4) == ExpertSlotState::Ready);
+    W4_CHECK(cache.slotState(0, cache.slotOfExpert(0, 1)) == ExpertSlotState::InUse);
+
+    // slot_map host + device readback.
+    const auto & hm = cache.slotMapHost(0);
+    W4_CHECK_EQ(hm.size(), size_t(12));
+    W4_CHECK_EQ(hm[1], cache.slotOfExpert(0, 1));
+    W4_CHECK_EQ(hm[4], slot4);
+    W4_CHECK_EQ(hm[0], -1);
+    const uint64_t ev = cache.flushSlotMapAsync(0);
+    W4_CHECK(ev != 0);
+    W4_CHECK(cache.pollSlotMap(0));
+    const int32_t * dm = cache.slotMapDevice(0);
+    W4_CHECK(dm != nullptr);
+    for (int e = 0; e < 12; ++e) W4_CHECK_EQ(dm[e], hm[e]);
+
+    // Byte-level readback through GpuMoeGroupedArgs slot pointers.
+    GpuMoeGroupedArgs args{};
+    cache.buildMoeArgs(0, 1, nullptr, nullptr, args);
+    W4_CHECK(args.gate_slots != nullptr && args.down_slots != nullptr);
+    W4_CHECK_EQ(args.n_slots, 6);
+    W4_CHECK_EQ(args.n_experts, 12);
+    W4_CHECK_EQ(args.top_k, 3);
+    W4_CHECK_EQ(args.hidden, 192);
+    W4_CHECK_EQ(args.ff, 96);
+    W4_CHECK_EQ(args.w_type, 8);
+    W4_CHECK_EQ(args.slot_stride_gate_up, cache.gateUpStride());
+    W4_CHECK_EQ(args.slot_stride_down, cache.downStride());
+    W4_CHECK(args.slot_map == dm);
+    const auto * gate0 = static_cast<const uint8_t *>(args.gate_slots) +
+                         static_cast<size_t>(cache.slotOfExpert(0, 1)) * cache.gateUpStride();
+    W4_CHECK(std::memcmp(gate0, tiers[0].gate.data() + 1 * cache.gateUpStride(), 128) == 0);
+    const auto * down4 = static_cast<const uint8_t *>(args.down_slots) +
+                         static_cast<size_t>(slot4) * cache.downStride();
+    W4_CHECK(std::memcmp(down4, tiers[0].down.data() + 4 * cache.downStride(), 128) == 0);
+
+    cache.endStep();
+    W4_CHECK(cache.slotState(0, cache.slotOfExpert(0, 1)) == ExpertSlotState::Ready);
+
+    // Step 2: fill remaining slots with 0 and 5.
+    std::vector<uint16_t> cur2 = {0, 1, 2};
+    std::vector<uint16_t> pred2 = {3, 4, 5};
+    LayerExpertPlan p2 = cache.planLayer(0, cur2, &pred2);
+    W4_CHECK_EQ(p2.demand_loads, size_t(1)); // expert 0
+    W4_CHECK_EQ(p2.prefetch_loads, size_t(1)); // expert 5
+    cache.poll(0);
+    cache.endStep();
+
+    // Step 3: demand 6,7,8 with predicted {0,1,2}; outside-predicted victims
+    // 3,4,5 are evicted first (LRU tie -> lowest slot).
+    std::vector<uint16_t> cur3 = {6, 7, 8};
+    std::vector<uint16_t> pred3 = {0, 1, 2};
+    LayerExpertPlan p3 = cache.planLayer(0, cur3, &pred3);
+    W4_CHECK_EQ(p3.demand_loads, size_t(3));
+    W4_CHECK_EQ(p3.evictions, size_t(3));
+    W4_CHECK_EQ(p3.evicted_next, size_t(0));
+    W4_CHECK_EQ(p3.evicted_experts.size(), size_t(3));
+    W4_CHECK(p3.evicted_experts[0] == 3);
+    W4_CHECK(p3.evicted_experts[1] == 4);
+    W4_CHECK(p3.evicted_experts[2] == 5);
+    W4_CHECK(cache.slotOfExpert(0, 3) == -1);
+    W4_CHECK(cache.slotOfExpert(0, 6) >= 0);
+
+    // Global stats accounting.
+    const auto gs = cache.globalStats();
+    W4_CHECK(gs.demand_loads >= 7);
+    W4_CHECK(gs.evictions >= 3);
+    W4_CHECK(gs.h2d_bytes > 0);
+    W4_CHECK(gs.slot_map_uploads >= 1);
+}
+
+void test_strict_protection_and_skip() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    ExpertCache cache(makeCfg(2, /*allow_evict_next=*/false), be);
+    std::vector<HostTier> tiers(5);
+    for (int l = 0; l < 5; ++l) {
+        tiers[l] = makeTier(cache, 12);
+        cache.setHostSource(l, tiers[l].src);
+    }
+    std::vector<uint16_t> cur = {0, 1};
+    std::vector<uint16_t> pred = {2, 3};
+    LayerExpertPlan p1 = cache.planLayer(0, cur, &pred);
+    W4_CHECK_EQ(p1.demand_loads, size_t(2));
+    W4_CHECK_EQ(p1.prefetch_dropped, size_t(2)); // no free slot, prefetch never evicts
+    cache.endStep();
+
+    // Demand 2 while both slots are protected predicted experts 0,1.
+    std::vector<uint16_t> cur2 = {2};
+    std::vector<uint16_t> pred2 = {0, 1};
+    LayerExpertPlan p2 = cache.planLayer(0, cur2, &pred2);
+    W4_CHECK_EQ(p2.skipped, size_t(1));
+    W4_CHECK_EQ(p2.current_slots.size(), size_t(1));
+    W4_CHECK_EQ(p2.current_slots[0], -1);
+    W4_CHECK_EQ(cache.slotOfExpert(0, 2), -1);
+    W4_CHECK_EQ(cache.layerStats(0).skipped, size_t(1));
+}
+
+void test_assignments_and_args() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    ExpertCache cache(makeCfg(4), be);
+    std::vector<HostTier> tiers(5);
+    for (int l = 0; l < 5; ++l) {
+        tiers[l] = makeTier(cache, 12);
+        cache.setHostSource(l, tiers[l].src);
+    }
+    cache.planLayer(0, {1, 2, 3}, nullptr);
+    cache.endStep();
+
+    const int32_t exp[6] = {1, 2, 3, 4, 5, 6};
+    const float w[6] = {0.5f, 0.3f, 0.2f, 0.4f, 0.3f, 0.3f};
+    W4_CHECK(cache.setAssignmentsHost(0, 2, exp, w));
+    W4_CHECK(cache.assignmentEvent(0) != 0);
+    const auto * de = cache.tokenExpertsDevice(0);
+    const auto * dw = cache.tokenWeightsDevice(0);
+    W4_CHECK(de != nullptr && dw != nullptr);
+    W4_CHECK(std::memcmp(de, exp, sizeof(exp)) == 0);
+    for (int i = 0; i < 6; ++i) W4_CHECK(dw[i] == w[i]);
+
+    // Device-to-device assignment path (W3 router output already on device).
+    void * exp_dev = be->alloc(sizeof(exp));
+    void * w_dev = be->alloc(sizeof(w));
+    const uint64_t e1 = be->h2dAsync(exp_dev, exp, sizeof(exp));
+    const uint64_t e2 = be->h2dAsync(w_dev, w, sizeof(w));
+    W4_CHECK(be->eventSync(e1) && be->eventSync(e2));
+    W4_CHECK(cache.setAssignmentsDevice(0, 2, static_cast<const int32_t *>(exp_dev),
+                                        static_cast<const float *>(w_dev)));
+    W4_CHECK(std::memcmp(cache.tokenExpertsDevice(0), exp, sizeof(exp)) == 0);
+    be->free_buf(exp_dev, sizeof(exp));
+    be->free_buf(w_dev, sizeof(w));
+
+    GpuMoeGroupedArgs args{};
+    cache.buildMoeArgs(0, 2, reinterpret_cast<const float *>(0x1),
+                       reinterpret_cast<float *>(0x2), args);
+    W4_CHECK_EQ(args.n_tokens, 2);
+    W4_CHECK(args.token_experts == cache.tokenExpertsDevice(0));
+    W4_CHECK(args.token_weights == cache.tokenWeightsDevice(0));
+    W4_CHECK(args.x == reinterpret_cast<const float *>(0x1));
+    W4_CHECK(args.out == reinterpret_cast<float *>(0x2));
+}
+
+// ---------------------------------------------------------------------------
+// Delayed-event backend: gates every event until the test releases it, so the
+// double-buffered slot_map in-flight overwrite guard is exercised.
+// ---------------------------------------------------------------------------
+class DelayedBackend : public ICopyBackend {
+public:
+    explicit DelayedBackend(std::shared_ptr<ICopyBackend> inner) : inner_(std::move(inner)) {}
+    const char * name() const override { return "delayed"; }
+    void * alloc(size_t n) override { return inner_->alloc(n); }
+    void * allocZero(size_t n) override { return inner_->allocZero(n); }
+    void free_buf(void * p, size_t n) override { inner_->free_buf(p, n); }
+    uint64_t h2dAsync(void * d, const void * s, size_t n) override {
+        const uint64_t e = inner_->h2dAsync(d, s, n);
+        if (e) gate(e);
+        return e;
+    }
+    uint64_t d2hAsync(void * d, const void * s, size_t n) override {
+        const uint64_t e = inner_->d2hAsync(d, s, n);
+        if (e) gate(e);
+        return e;
+    }
+    uint64_t d2dAsync(void * d, const void * s, size_t n) override {
+        const uint64_t e = inner_->d2dAsync(d, s, n);
+        if (e) gate(e);
+        return e;
+    }
+    bool eventReady(uint64_t e) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return gated_.count(e) == 0 && inner_->eventReady(e);
+    }
+    bool eventSync(uint64_t e) override {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            gated_.erase(e);
+        }
+        return inner_->eventSync(e);
+    }
+    void eventRelease(uint64_t e) override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        gated_.erase(e);
+        inner_->eventRelease(e);
+    }
+    bool eventWaitCompute(uint64_t e) override { return inner_->eventWaitCompute(e); }
+    bool eventWaitCopy(uint64_t e) override { return inner_->eventWaitCopy(e); }
+    bool copySync() override { return inner_->copySync(); }
+    bool computeSync() override { return inner_->computeSync(); }
+    uint64_t computeMarker() override { return inner_->computeMarker(); }
+    void * computeStream() override { return inner_->computeStream(); }
+    void * copyStream() override { return inner_->copyStream(); }
+    uint64_t bytesLive() const override { return inner_->bytesLive(); }
+    uint64_t h2dBytes() const override { return inner_->h2dBytes(); }
+    uint64_t d2hBytes() const override { return inner_->d2hBytes(); }
+    uint64_t copyOps() const override { return inner_->copyOps(); }
+
+    void releaseAll() {
+        std::vector<uint64_t> all;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            all.assign(gated_.begin(), gated_.end());
+        }
+        for (uint64_t e : all) eventSync(e);
+    }
+
+private:
+    void gate(uint64_t e) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        gated_.insert(e);
+    }
+    std::shared_ptr<ICopyBackend> inner_;
+    std::mutex mtx_;
+    std::set<uint64_t> gated_;
+};
+
+void test_slot_map_double_buffer_inflight() {
+    auto mock = make_mock_copy_backend();
+    auto delayed = std::make_shared<DelayedBackend>(std::move(mock));
+    // Two slots: plan A {1,2} fills the pool; after endStep the slots are
+    // evictable so plan B {3,4} actually replaces experts 1 and 2.
+    ExpertCacheConfig cfg = makeCfg(2);
+    cfg.layer_ids = {0};
+    ExpertCache cache(cfg, delayed);
+    HostTier tier = makeTier(cache, 12);
+    cache.setHostSource(0, tier.src);
+
+    // Plan A -> flush into buffer 1 (initial buffer 0 upload is gated too).
+    cache.planLayer(0, {1, 2}, nullptr);
+    cache.endStep(); // release demand pins so plan B can evict
+    const uint64_t ea = cache.flushSlotMapAsync(0);
+    W4_CHECK(ea != 0);
+    const int32_t * pa = cache.slotMapDevice(0);
+    W4_CHECK(pa != nullptr);
+
+    // Plan B changes the map; flush must target the other buffer and never
+    // overwrite pa while ea is in flight.  The target (buffer 0) has the
+    // still-gated initial upload, so flush blocks on it (eventSync).
+    cache.planLayer(0, {3, 4}, nullptr);
+    const uint64_t eb = cache.flushSlotMapAsync(0);
+    W4_CHECK(eb != 0);
+    const int32_t * pb = cache.slotMapDevice(0);
+    W4_CHECK(pb != nullptr && pb != pa);
+
+    delayed->releaseAll();
+    W4_CHECK(cache.pollSlotMap(0));
+
+    // Buffer A still holds plan A's map; active buffer B holds plan B.
+    const auto & ma = cache.slotMapHost(0); // host is plan B after second plan
+    W4_CHECK_EQ(ma[1], -1);                 // expert 1 evicted from plan B set
+    W4_CHECK(ma[3] >= 0);
+    // pa device memory was never overwritten by the second flush (mock copy
+    // is immediate, so it still contains plan A bytes): expert 1 mapped.
+    W4_CHECK(pa[1] >= 0);
+    W4_CHECK(pb[3] >= 0);
+}
+
+// ---------------------------------------------------------------------------
+// Real MI50 smoke test (W4_GPU_TEST=1).
+// ---------------------------------------------------------------------------
+void gpu_smoke() {
+    char err[256] = {0};
+    GpuHandle * h = gpu_create_hip(err, sizeof(err));
+    if (!h) {
+        std::printf("W4_GPU_SMOKE SKIP: gpu_create_hip failed: %s\n", err);
+        return;
+    }
+    std::printf("W4_GPU_SMOKE: GpuHandle created\n");
+    std::shared_ptr<ICopyBackend> be = make_gpu_copy_backend(h);
+    W4_CHECK(be != nullptr);
+
+    // ---- ExpertCache: real H2D upload + readback + event completion ----
+    ExpertCacheConfig cfg;
+    cfg.layer_ids = {0};
+    cfg.num_experts = 12;
+    cfg.top_k = 3;
+    cfg.hidden = 192;
+    cfg.expert_ff = 96;
+    cfg.w_type = 0; // F32 for byte-exact smoke
+    cfg.slots_per_layer = 2;
+    ExpertCache cache(cfg, be);
+    HostTier tier = makeTier(cache, 12);
+    cache.setHostSource(0, tier.src);
+
+    LayerExpertPlan plan = cache.planLayer(0, {0, 1}, nullptr);
+    W4_CHECK_EQ(plan.demand_loads, size_t(2));
+    W4_CHECK(cache.poll(0));
+    const uint64_t map_ev = cache.flushSlotMapAsync(0);
+    W4_CHECK(map_ev != 0);
+    W4_CHECK(be->eventSync(map_ev));
+    W4_CHECK(cache.pollSlotMap(0));
+
+    GpuMoeGroupedArgs args{};
+    cache.buildMoeArgs(0, 1, nullptr, nullptr, args);
+    const size_t stride = cache.gateUpStride();
+    std::vector<uint8_t> got(stride);
+    const int slot0 = cache.slotOfExpert(0, 0);
+    W4_CHECK(slot0 == 0);
+    W4_CHECK(gpu_d2h_sync(h, got.data(),
+                          static_cast<const uint8_t *>(args.gate_slots) +
+                              static_cast<size_t>(slot0) * stride,
+                          stride));
+    W4_CHECK(std::memcmp(got.data(), tier.gate.data(), stride) == 0);
+    std::printf("W4_GPU_SMOKE: expert gate slot round-trip OK (%zu bytes)\n", stride);
+
+    // ---- PageManager: real eviction D2H + prefetch H2D round-trip ----
+    PageManagerConfig pc;
+    pc.page_tokens = 8;
+    pc.kv_dim = 128;
+    pc.kv_elem_bytes = 4;
+    pc.max_logical_pages = 16;
+    pc.active_pool_pages = 3;
+    pc.host_cold_pages = 2;
+    PageManager pm(pc, be);
+    pm.createTable(0);
+    W4_CHECK_EQ(pm.ensureTokens(0, 24), 3);
+    for (int lp = 0; lp < 3; ++lp) {
+        const int32_t p = pm.physicalPage(0, lp);
+        std::vector<uint8_t> host(pm.pageBytes());
+        for (size_t i = 0; i < host.size(); ++i)
+            host[i] = static_cast<uint8_t>((lp * 7 + i * 13) & 0xFF);
+        W4_CHECK(gpu_h2d_sync(h,
+                              static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                                  static_cast<size_t>(p) * pm.pageBytes(),
+                              host.data(), host.size()));
+    }
+    // Grow to 4 pages: lp0 evicted D2H to host.
+    W4_CHECK_EQ(pm.ensureTokens(0, 32), 4);
+    W4_CHECK(pm.waitCopies());
+    W4_CHECK_EQ(pm.stats().evictions_to_host, 1);
+    W4_CHECK(pm.physicalPage(0, 0) < 0);
+    auto ops = pm.prefetchPlan(0, {0});
+    W4_CHECK_EQ(ops.size(), size_t(1));
+    W4_CHECK(ops[0].kind == PageCopyKind::H2D);
+    pm.applyCopies(std::move(ops));
+    W4_CHECK(pm.waitCopies());
+    const int32_t np = pm.physicalPage(0, 0);
+    W4_CHECK(np >= 0);
+    std::vector<uint8_t> got_page(pm.pageBytes());
+    W4_CHECK(gpu_d2h_sync(h, got_page.data(),
+                          static_cast<const uint8_t *>(pm.poolDevicePtr()) +
+                              static_cast<size_t>(np) * pm.pageBytes(),
+                          pm.pageBytes()));
+    bool ok = true;
+    for (size_t i = 0; i < pm.pageBytes(); ++i)
+        if (got_page[i] != static_cast<uint8_t>((0 * 7 + i * 13) & 0xFF)) ok = false;
+    W4_CHECK(ok);
+    std::printf("W4_GPU_SMOKE: page evict/prefetch round-trip OK (%zu bytes)\n",
+                pm.pageBytes());
+
+    // Block table upload on real copy stream.
+    const uint64_t bt = pm.flushBlockTableAsync(0);
+    W4_CHECK(bt != 0);
+    W4_CHECK(be->eventSync(bt));
+    W4_CHECK(pm.pollBlockTable(0));
+
+    gpu_destroy(h);
+    std::printf("W4_GPU_SMOKE: OK\n");
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    (void)argc;
+    (void)argv;
+    test_strides_and_admission();
+    test_strict_protection_and_skip();
+    test_assignments_and_args();
+    test_slot_map_double_buffer_inflight();
+    if (const char * g = std::getenv("W4_GPU_TEST")) {
+        if (g[0] == '1') gpu_smoke();
+    }
+    return w4test::finish("test_expert_cache");
+}

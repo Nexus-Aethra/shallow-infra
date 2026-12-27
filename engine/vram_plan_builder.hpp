@@ -1,0 +1,135 @@
+// Shallow Infra W4 — VramBudgetPlan derivation for the unified VramManager.
+//
+// Given a runtime ModelSpec (configs/*.json), the session cap and a few budget
+// knobs, buildVramBudgetPlan() emits the exact VramPoolSpec list consumed by
+// VramManager::init() and the named-pool lease lookups in PageManager /
+// ExpertCache / SessionManager.  All geometry (page bytes, GDN state, indexer
+// cache, expert strides, MTP buffers) is derived from the spec via
+// buildModelLayout(); the only hardware constant is the MI50 16GB planning
+// ceiling (15.493 GiB usable, measured with rocm-smi --showmeminfo vram /
+// hipMemGetInfo).  No Qwen4 layer/hidden/expert constants are hard-coded.
+//
+// The builder is pure CPU and never allocates device memory; W5 calls it once
+// at startup, passes the result to VramManager::init(), and hands the same
+// VramManager* to every module.
+#pragma once
+
+#include "shallow_infra/memory/vram_manager.hpp"
+#include "session_state.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace si {
+
+namespace mem = ::si::memory;
+
+// MI50 16GB card: rocm-smi --showmeminfo vram reported
+//   VRAM Total Memory (B): 17163091968  (= 15.984 GiB)
+//   baseline used:         97353728 B  (~92.8 MiB)
+// Planning ceiling after baseline + driver reserve: 15.493 GiB
+// (= 16,635,482,079 B).  W5 should pass the live hipMemGetInfo free value to
+// planningUsableBytes() and let it cap to this ceiling.
+constexpr size_t kMiB = 1024ULL * 1024ULL;
+constexpr size_t kGiB = 1024ULL * kMiB;
+// rocm-smi --showmeminfo vram measured 17,163,091,968 B total (15.984 GiB)
+// with a 97,353,728 B baseline used; the conservative planning ceiling after
+// driver/reserve is 15.493 GiB = 16,635,482,079 B (exact literal; do not
+// recompute as 15 GiB + 493 MiB, which is ~12.4 MB smaller).
+constexpr size_t kMi50PlanningUsableBytes = 16635482079ULL;
+
+struct VramPlanParams {
+    // 0 -> kMi50PlanningUsableBytes.  W5: planningUsableBytes(free,total).
+    size_t usable_bytes = 0;
+    // Reserved inside usable_bytes for driver/context and fragmentation.
+    size_t reserve_bytes = 512ULL * kMiB;
+
+    // Static model weights (GGUF bytes resident on HBM); 0 = not planned here
+    // (W5 fills from weight metadata before building the final plan).
+    size_t static_weights_bytes = 0;
+
+    int max_sessions = 8;
+    int max_positions = 0;          // 0 -> spec.max_seq
+
+    // Per-session FixedSlot capacities; 0 -> max_sessions.
+    int gdn_slots = 0;
+    int indexer_slots = 0;
+    int ple_slots = 0;
+    int mtp_slots = 0;
+
+    // KV pool sizing.  kv_pages_per_layer > 0 pins the slot count; otherwise
+    // kv_budget_bytes (0 -> auto split with the expert pool) derives it.
+    int kv_pages_per_layer = 0;
+    size_t kv_budget_bytes = 0;
+
+    // Expert pool sizing.  expert_slots_per_layer > 0 pins slots per MoE layer
+    // (must be >= spec.moe.top_k); otherwise expert_pool_budget_bytes
+    // (0 -> auto: 45% of the remainder after fixed pools, capped at 8 GiB).
+    int expert_slots_per_layer = 0;
+    size_t expert_pool_budget_bytes = 0;
+    // GGUF type used for expert stride math; 0 -> spec.quant.weight_type.
+    // tiny-synth ships Q4_K (12) with non-256-aligned dims, so CPU tests pass
+    // Q8_0 (8) explicitly.
+    int expert_w_type = 0;
+
+    // Shared control / workspace / staging Arenas.
+    size_t control_bytes = 0;       // 0 -> auto estimate
+    size_t workspace_bytes = 256ULL * kMiB;
+    size_t staging_bytes = 64ULL * kMiB;
+    bool include_workspace = true;
+    bool include_staging = true;
+
+    // MTP tentative shadow Arena.  0 -> max_sessions * bytesPerSessionDevice()
+    // (full mutable-state shadow per open transaction); set to a smaller
+    // value only when W5 has a double-buffer optimization.
+    size_t mtp_tentative_bytes = 0;
+    bool include_mtp_tentative = true;
+};
+
+struct VramExpertLayerGeom {
+    int layer = -1;
+    size_t gate_up_slot_bytes = 0;  // type_row_bytes(wt, hidden) * expert_ff
+    size_t down_slot_bytes = 0;     // type_row_bytes(wt, expert_ff) * hidden
+    size_t expert_slot_total_bytes = 0; // gate + up + down for one expert
+    int slots = 0;
+};
+
+struct VramPlanResult {
+    mem::BudgetPlan plan;
+    // Descriptive StateLayout mirror of plan.pools.  Entries intentionally use
+    // layer=0 because the pool names already carry the layer index, so
+    // StateLayout::to_pool_specs()/init_from_layout() preserve exact names
+    // (modules look pools up by the vram_pool::* helpers).  W5 may init via
+    // either VramManager::init(plan, backend, err) (recommended, identical
+    // names) or init_from_layout(state_layout, ...).
+    mem::StateLayout state_layout;
+    ModelLayout layout;             // resolved geometry (single source of truth)
+
+    int max_sessions = 0;
+    int expert_slots_per_layer = 0;
+    int kv_pages_per_layer = 0;
+    int gdn_slots = 0;
+    int indexer_slots = 0;
+    int ple_slots = 0;
+    int mtp_slots = 0;
+    size_t control_bytes = 0;
+    size_t tentative_bytes = 0;
+    size_t fixed_non_kv_expert_bytes = 0;
+
+    std::vector<VramExpertLayerGeom> expert_layers;
+    std::vector<std::string> warnings;
+};
+
+// Cap a live hipMemGetInfo/free query to the conservative MI50 planning
+// ceiling.  total_bytes is accepted for sanity/future use; the 32GB SKU string
+// from rocm-smi --showproductname is never used.
+size_t planningUsableBytes(size_t hip_free_bytes, size_t hip_total_bytes = 0);
+
+// Build the plan.  Returns false (and fills err) when geometry is invalid or
+// the pools + reserve exceed usable_bytes; on failure out->plan is cleared.
+bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
+                         VramPlanResult * out, std::string * err);
+
+} // namespace si
