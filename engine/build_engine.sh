@@ -49,7 +49,7 @@ for src in *.cpp; do
   name="${src%.cpp}"
   obj="$OBJ/$name.o"
   rm -f "$obj"
-  if [[ "$src" == "gpu_hip.cpp" ]]; then
+  if [[ "$src" == "gpu_hip.cpp" || "$src" == "vram_manager_hip.cpp" ]]; then
     "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
     g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \

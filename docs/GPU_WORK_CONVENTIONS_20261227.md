@@ -9,6 +9,19 @@
 
 > **显存口径（2026-12-27 紧急纠正，所有 agent 必须遵守）**：本机 MI50 实测 `rocm-smi --showmeminfo vram`：`VRAM Total Memory (B): 17163091968` = **15.984 GiB 总显存（16GB 卡）**，空闲基线 `97353728 B`（≈92.8 MiB），可用约 **15.493 GiB**。`rocm-smi --showproductname` 的 `Card Series: Vega 20 [Radeon Pro VII/Radeon Instinct MI50 32GB]` 是 ROCm 产品系列/SKU 字符串误标，**不代表实际显存**。一切显存预算、slot 数量、expert cache 预算、HBM 分配、测试 buffer 上限与验收数字必须按 16GB / 15.493 GiB 可用口径，通过 `rocm-smi --showmeminfo vram` 或 `hipMemGetInfo()` 现场取值；禁止引用 showproductname 的 32GB 字段作为依据。若代码/报告已按 32GB 推导，必须撤回并修正。
 
+## 0. 统一显存管理器（2026-12-27 用户决定，强制）
+
+详细设计与冻结接口见 **`docs/GPU_VRAM_MANAGER_20261227.md`** 与 `engine/vram_manager.hpp`：
+- engine primary 进程内唯一 `si::VramManager`；**只有 `engine/vram_manager_hip.cpp` 允许 `hipMalloc/hipFree/hipMemGetInfo`**；
+  模块/插件/内核/测试不得直接调用 HIP 分配，只能用 `VramManager` lease（`alloc / alloc_slot / retain / release_after(fence) / poll_reap`）。
+- 启动按 `ModelSpec` + 实测 16GB HBM 预算预分配池（StaticWeights / ExpertSlotPool / QsaKvPages / GdnStateSlots / IndexerCache / WorkspaceActivations / MtpTentative / TestScratch）；
+  热路径只传 `lease.ptr`，不做每 token/每层分配，无管理器 RPC。
+- 控制面 host 侧元数据 + 配额 + fence 延迟回收；释放必须等 event/fence 完成；支持 pin/refcount/generation。
+- VramManager 只管物理池/配额/生命周期/统计；淘汰与预取策略归 ExpertSlotManager/ExpertCache、PageManager、SessionManager。
+- 跨进程插件组不默认共享 HBM；首版 GPU 热路径留在 engine 主组，禁止 per-step 中央显存服务。
+- W1：`gpu_hip.cpp` 去掉直接 `hipMalloc/hipFree`，`gpu_alloc/gpu_free/gpu_upload` 改走 VramManager。
+- W4：真实 GPU 路径的 `ICopyBackend` / SessionManager / PageManager / ExpertCache 的 device alloc/free 走 VramManager lease（mock CPU 后端例外）。
+
 ## 1. 硬约束（不可违反）
 
 1. **禁止硬编码模型参数**：层数 / hidden / heads / KV heads / head_dim / rope / SSM(GDN) 头数 / state dim / conv_k / group_count / 专家数 / top-k / FF / HC / PLE / MTP / vocab / 量化类型与 stride **全部**从运行时 `si::ModelSpec`（`engine/model_spec.hpp`，配置 `configs/qwen4-35b-a3b.json`）与每次调用的 shape/stride 参数读取。通用代码（kernel、backend、op wrapper、session/page/expert 设施、runner）里不得出现 Qwen4 的 30/10/40 层、2048 hidden、16/2/256/128 heads、256 专家/8 top-k/512 FF、hc 4/256 等常量；`constexpr`/`#define` 硬编码一律不允许。仅允许基于**通用参数**的模板特化/分档（如 head_dim 64/128/256 分档或 warp 级归约档位）且必须保留通用 fallback，不能绑定具体模型分支。

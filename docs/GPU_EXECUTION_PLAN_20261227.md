@@ -67,6 +67,18 @@
 - 测试要求：每个工作包的单测同时覆盖 Qwen4 参数与 `configs/tiny-synth.json`（或等价非 Qwen4 合成参数），证明动态适配；`engine/tests/test_model_spec.cpp` 作为配置加载/校验/逐层解析的基线单测。
 - 说明：旧 CPU 参考路径 `qwen4.cpp` 内部仍有 Qwen4 特化逻辑（作为正确性 oracle 保留）；GPU 执行链（本计划改造范围）不得新增任何模型硬编码，`ModelSpec` 是 GPU 侧唯一配置来源，并按 GGUF 元数据校验一致性。
 
+### 3.5 统一显存管理器（VramManager，冻结）
+
+显存管理按“统一显存管理器”执行，详见 `docs/GPU_VRAM_MANAGER_20261227.md`，冻结接口 `engine/vram_manager.hpp`
+（实现 `engine/vram_manager.cpp` 主机侧核心 + `engine/vram_manager_hip.cpp` 唯一 HIP 物理分配点，CPU 单测 `engine/tests/test_vram_manager.cpp`）。
+- 唯一 `VramManager`：只有它调 `hipMalloc/hipFree/hipMemGetInfo`；模块经 lease（owner/purpose/session/generation）申请，禁止独立物理分配；
+- 启动按 `ModelSpec` + 实测 16GB 口径 HBM 预算预分配 arena/slab 池：StaticWeights、ExpertSlotPool、QsaKvPages、GdnStateSlots、IndexerCache、WorkspaceActivations、MtpTentative、TestScratch；
+- 热路径只传 `lease.ptr`（device ptr+offset+size），kernel 直读，无每 token/每层分配，无管理器 RPC；
+- 控制面 host 侧元数据/tag/配额/延迟回收，alloc/free 只在 session 创建、页分配、专家装载等低频点；释放等 event/fence，支持 pin/refcount/generation；
+- 分配器与淘汰策略分离：VramManager 管池/配额/生命周期/统计；ExpertCache/PageManager/SessionManager 决定预取与淘汰；
+- 跨进程插件组不默认共享 HBM，首版 GPU 热路径在 engine 主组，禁止 per-step 中央显存服务；
+- 验收门禁：新引擎源文件除 `vram_manager_hip.cpp` 外不得出现直接 `hipMalloc/hipFree`；token 循环内 `VramStats.alloc_calls` 不增长；池总量 ≤ 15.493 GiB 可用预算。
+
 ## 4. 并行工作包与文件所有权
 
 多个 agent 使用独立 worktree/分支开发（见 `docs/GPU_WORK_CONVENTIONS_20261227.md` §2：`gpu/w1-device-gemm`@`/home/wpp/si-wt/w1`、`gpu/w2-qsa`@`w2`、`gpu/w3-gdn-vec`@`w3`、`gpu/w4-session-expert`@`w4`、`gpu/w5-integration`@`w5`），按以下边界避免相互覆盖；由 OrganizerAgent 负责接口冻结（`engine/gpu.hpp` v2、`engine/model_spec.hpp`）、合并到 `gpu/execution-chain`、集成测试。
