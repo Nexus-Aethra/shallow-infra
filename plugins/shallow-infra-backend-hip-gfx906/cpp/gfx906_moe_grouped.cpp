@@ -24,7 +24,7 @@ using namespace siw1;
 
 constexpr size_t kLdsBudgetBytes = 32u * 1024u;  // safe under gfx906 64 KiB LDS
 
-template <int Kind>
+template <int KindGu, int KindDown>
 __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
     const uint8_t * __restrict__ gate_slots,
     const uint8_t * __restrict__ up_slots,
@@ -72,8 +72,8 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
     for (int r = warp_id; r < ff; r += nwarps) {
         const uint8_t * grow = gate_base + static_cast<size_t>(r) * rb_gu;
         const uint8_t * uraw = up_base + static_cast<size_t>(r) * rb_gu;
-        float g = dot_quant_row<Kind>(grow, x_t, hidden, lane);
-        float u = dot_quant_row<Kind>(uraw, x_t, hidden, lane);
+        float g = dot_quant_row<KindGu>(grow, x_t, hidden, lane);
+        float u = dot_quant_row<KindGu>(uraw, x_t, hidden, lane);
         g = warp_allreduce_sum(g);
         u = warp_allreduce_sum(u);
         if (lane == 0) {
@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
     // Phase 2: down matvec and weighted atomic combine into out[t].
     for (int r = warp_id; r < hidden; r += nwarps) {
         const uint8_t * drow = down_base + static_cast<size_t>(r) * rb_d;
-        float d = dot_quant_row<Kind>(drow, hbuf, ff, lane);
+        float d = dot_quant_row<KindDown>(drow, hbuf, ff, lane);
         d = warp_allreduce_sum(d);
         if (lane == 0) {
             atomicAdd(out_t + r, d * weight);
@@ -94,43 +94,32 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
     }
 }
 
-inline int launch_kind(
-    hipStream_t stream, int kind, const SiGfxMoeGroupedArgs & a,
-    size_t rb_gu, size_t rb_d, size_t lds_bytes, int use_lds) {
+using LaunchFn = void (*)(hipStream_t, const SiGfxMoeGroupedArgs &, size_t, size_t,
+                          size_t, int);
+
+template <int KindGu, int KindDown>
+void launch_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
+                 size_t rb_gu, size_t rb_d, size_t lds_bytes, int use_lds) {
     const int n_assign = a.n_tokens * a.top_k;
     float * scratch = static_cast<float *>(a.scratch);
-    switch (kind) {
-        case 0:
-            moe_grouped_fused_kernel<0><<<n_assign, kThreads, lds_bytes, stream>>>(
-                static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
-                static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts, a.token_weights,
-                a.x, a.out, scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
-                a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
-            break;
-        case 1:
-            moe_grouped_fused_kernel<1><<<n_assign, kThreads, lds_bytes, stream>>>(
-                static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
-                static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts, a.token_weights,
-                a.x, a.out, scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
-                a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
-            break;
-        case 2:
-            moe_grouped_fused_kernel<2><<<n_assign, kThreads, lds_bytes, stream>>>(
-                static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
-                static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts, a.token_weights,
-                a.x, a.out, scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
-                a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
-            break;
-        case 3:
-            moe_grouped_fused_kernel<3><<<n_assign, kThreads, lds_bytes, stream>>>(
-                static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
-                static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts, a.token_weights,
-                a.x, a.out, scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
-                a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
-            break;
-        default:
-            return -1003;
-    }
+    moe_grouped_fused_kernel<KindGu, KindDown><<<n_assign, kThreads, lds_bytes, stream>>>(
+        static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
+        static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts, a.token_weights,
+        a.x, a.out, scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
+        a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
+}
+
+inline int launch_kind(
+    hipStream_t stream, int kind_gu, int kind_down, const SiGfxMoeGroupedArgs & a,
+    size_t rb_gu, size_t rb_d, size_t lds_bytes, int use_lds) {
+    static const LaunchFn table[4][4] = {
+        {launch_pair<0, 0>, launch_pair<0, 1>, launch_pair<0, 2>, launch_pair<0, 3>},
+        {launch_pair<1, 0>, launch_pair<1, 1>, launch_pair<1, 2>, launch_pair<1, 3>},
+        {launch_pair<2, 0>, launch_pair<2, 1>, launch_pair<2, 2>, launch_pair<2, 3>},
+        {launch_pair<3, 0>, launch_pair<3, 1>, launch_pair<3, 2>, launch_pair<3, 3>},
+    };
+    if (kind_gu < 0 || kind_gu > 3 || kind_down < 0 || kind_down > 3) return -1003;
+    table[kind_gu][kind_down](stream, a, rb_gu, rb_d, lds_bytes, use_lds);
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? 0 : -1000 - static_cast<int>(err);
 }
@@ -149,13 +138,14 @@ extern "C" int si_hip_gfx906_moe_grouped_on_stream(
         a->hidden <= 0 || a->ff <= 0) {
         return -1002;
     }
-    const int kind = kind_from_wtype(a->w_type);
-    if (kind < 0) return -1003;
+    const int kind_gu = kind_from_wtype(a->w_type);
+    const int kind_down = kind_from_wtype(a->down_w_type > 0 ? a->down_w_type : a->w_type);
+    if (kind_gu < 0 || kind_down < 0) return -1003;
 
     // Layout validation: strides must equal the GGUF row-byte stride times the
     // matrix row count for the runtime hidden/ff dimensions.
-    const size_t rb_gu = row_bytes_for_kind(kind, a->hidden);
-    const size_t rb_d = row_bytes_for_kind(kind, a->ff);
+    const size_t rb_gu = row_bytes_for_kind(kind_gu, a->hidden);
+    const size_t rb_d = row_bytes_for_kind(kind_down, a->ff);
     if (rb_gu == 0 || rb_d == 0) return -1004;
     const size_t expect_gu = static_cast<size_t>(a->ff) * rb_gu;
     const size_t expect_d = static_cast<size_t>(a->hidden) * rb_d;
@@ -178,5 +168,5 @@ extern "C" int si_hip_gfx906_moe_grouped_on_stream(
     // The accumulation output is zeroed by the engine layer through the
     // gfx906_memory C ABI (si_hip_gfx906_mem_memset) on the same compute
     // stream before this launch; this kernel only performs the atomic combine.
-    return launch_kind(stream, kind, *a, rb_gu, rb_d, launch_lds, use_lds);
+    return launch_kind(stream, kind_gu, kind_down, *a, rb_gu, rb_d, launch_lds, use_lds);
 }

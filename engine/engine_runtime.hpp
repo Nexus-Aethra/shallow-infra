@@ -41,6 +41,10 @@ struct EngineRuntimeOptions {
     int max_positions = 0;       // 0 -> runtime default capacity policy
     int kv_pages_per_layer = 0;  // 0 -> derive from positions/page_tokens
     int expert_slots_per_layer = 0; // 0 -> derive from top_k
+    int expert_w_type = 0;          // 0 -> ModelSpec quant type
+    int expert_down_w_type = 0;     // 0 -> same as expert_w_type
+    std::vector<int> expert_gate_types_by_layer;
+    std::vector<int> expert_down_types_by_layer;
     size_t compat_scratch_bytes = 0; // 0 -> derive from remaining VRAM
 
     size_t reserve_bytes = 512ULL * 1024ULL * 1024ULL;
@@ -93,6 +97,7 @@ public:
     std::shared_ptr<ICopyBackend> copyBackend() const { return copy_backend_; }
 
     SessionManager * sessions() { return sessions_.get(); }
+    int sessionId() const { return session_id_; }
     ExpertCache * experts() { return experts_.get(); }
     PredictorBridge * predictor() { return predictor_.get(); }
     PageManager * pageManagerForLayer(int trunk_layer);
@@ -124,6 +129,7 @@ private:
     std::shared_ptr<ICopyBackend> copy_backend_;
 
     std::vector<std::unique_ptr<PageManager>> page_managers_;
+    int session_id_ = -1;
     std::unique_ptr<SessionManager> sessions_;
     std::unique_ptr<ExpertCache> experts_;
     std::unique_ptr<PredictorBridge> predictor_;

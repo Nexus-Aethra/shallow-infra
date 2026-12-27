@@ -13,6 +13,8 @@
 
 namespace si {
 
+class EngineRuntime;
+
 using ExpertPredictionMap = std::map<int, std::vector<uint16_t>>;
 
 // Telemetry for the greedy MTP speculative-decoding path (blk.40 + nextn.*).
@@ -67,7 +69,8 @@ struct Qwen4Config {
 class Qwen4Engine {
 public:
     Qwen4Engine(const GgufModel & model, const Tokenizer & tok, int n_threads = 0,
-                bool verbose = false, bool use_gpu = false);
+                bool verbose = false, bool use_gpu = false,
+                EngineRuntime * runtime = nullptr);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine &) = delete;
     Qwen4Engine & operator=(const Qwen4Engine &) = delete;
@@ -89,6 +92,7 @@ public:
     // Dynamic expert slot-cache / QSA indexer telemetry (JSON).
     std::string expert_stats_json() const;
     std::string qsa_stats_json() const;
+    std::string gpu_chain_stats_json() const;
     // Inject the one-token-ahead expert prediction from the CPU sidecar / RPC.
     // Keys are trunk layer ids; values are predicted expert ids. When unset, the
     // built-in recency predictor drives admission and LRU is the fallback.

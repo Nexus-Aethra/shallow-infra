@@ -7,6 +7,8 @@
 #include "vram_pool_names.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace si {
@@ -33,10 +35,11 @@ ExpertCache::ExpertCache(ExpertCacheConfig cfg, GpuHandle * gpu, mem::VramManage
     for (int l : cfg_.layer_ids)
         if (l < 0) throw std::invalid_argument("ExpertCache: negative layer id");
 
+    const int down_type = cfg_.down_w_type > 0 ? cfg_.down_w_type : cfg_.w_type;
     try {
         gate_up_stride_ = type_row_bytes(static_cast<GgufType>(cfg_.w_type), cfg_.hidden) *
                           static_cast<size_t>(cfg_.expert_ff);
-        down_stride_ = type_row_bytes(static_cast<GgufType>(cfg_.w_type), cfg_.expert_ff) *
+        down_stride_ = type_row_bytes(static_cast<GgufType>(down_type), cfg_.expert_ff) *
                        static_cast<size_t>(cfg_.hidden);
     } catch (const std::exception & e) {
         throw std::invalid_argument(std::string("ExpertCache: bad quant geometry: ") + e.what());
@@ -59,10 +62,11 @@ ExpertCache::ExpertCache(ExpertCacheConfig cfg, std::shared_ptr<ICopyBackend> ba
     if (cfg_.layer_ids.empty() || cfg_.num_experts <= 0 || cfg_.top_k <= 0 ||
         cfg_.hidden <= 0 || cfg_.expert_ff <= 0 || cfg_.slots_per_layer <= 0)
         throw std::invalid_argument("ExpertCache: invalid geometry");
+    const int down_type = cfg_.down_w_type > 0 ? cfg_.down_w_type : cfg_.w_type;
     try {
         gate_up_stride_ = type_row_bytes(static_cast<GgufType>(cfg_.w_type), cfg_.hidden) *
                           static_cast<size_t>(cfg_.expert_ff);
-        down_stride_ = type_row_bytes(static_cast<GgufType>(cfg_.w_type), cfg_.expert_ff) *
+        down_stride_ = type_row_bytes(static_cast<GgufType>(down_type), cfg_.expert_ff) *
                        static_cast<size_t>(cfg_.hidden);
     } catch (const std::exception & e) {
         throw std::invalid_argument(std::string("ExpertCache: bad quant geometry: ") + e.what());
@@ -115,8 +119,23 @@ ExpertCache::~ExpertCache() {
 void ExpertCache::initPool(LayerPool & p) {
     const int n = cfg_.slots_per_layer;
     p.slots.resize(n);
-    const size_t gu_bytes = gate_up_stride_ * static_cast<size_t>(n);
-    const size_t dn_bytes = down_stride_ * static_cast<size_t>(n);
+    auto layer_type = [&](const std::vector<int> & types, int fallback) {
+        if (p.layer >= 0 && static_cast<size_t>(p.layer) < types.size() &&
+            types[static_cast<size_t>(p.layer)] > 0)
+            return types[static_cast<size_t>(p.layer)];
+        return fallback;
+    };
+    const int gu_type = layer_type(cfg_.gate_types_by_layer, cfg_.w_type);
+    const int dn_type = layer_type(cfg_.down_types_by_layer,
+                                   cfg_.down_w_type > 0 ? cfg_.down_w_type : cfg_.w_type);
+    const size_t gu_slot_bytes =
+        type_row_bytes(static_cast<GgufType>(gu_type), static_cast<size_t>(cfg_.hidden)) *
+        static_cast<size_t>(cfg_.expert_ff);
+    const size_t dn_slot_bytes =
+        type_row_bytes(static_cast<GgufType>(dn_type), static_cast<size_t>(cfg_.expert_ff)) *
+        static_cast<size_t>(cfg_.hidden);
+    const size_t gu_bytes = gu_slot_bytes * static_cast<size_t>(n);
+    const size_t dn_bytes = dn_slot_bytes * static_cast<size_t>(n);
 
     if (broker_.vram()) {
         // Named FixedSlot pools pre-allocated by buildVramBudgetPlan(); the
@@ -125,9 +144,9 @@ void ExpertCache::initPool(LayerPool & p) {
         // would dangle once the initializer list finishes.
         struct PoolBind { std::string name; size_t slot_bytes; int * idx; void ** base; };
         const PoolBind binds[3] = {
-            {vram_pool::expertGate(p.layer), gate_up_stride_, &p.gate_pool, &p.gate_dev},
-            {vram_pool::expertUp(p.layer), gate_up_stride_, &p.up_pool, &p.up_dev},
-            {vram_pool::expertDown(p.layer), down_stride_, &p.down_pool, &p.down_dev},
+            {vram_pool::expertGate(p.layer), gu_slot_bytes, &p.gate_pool, &p.gate_dev},
+            {vram_pool::expertUp(p.layer), gu_slot_bytes, &p.up_pool, &p.up_dev},
+            {vram_pool::expertDown(p.layer), dn_slot_bytes, &p.down_pool, &p.down_dev},
         };
         for (const PoolBind & b : binds) {
             *b.idx = broker_.poolIndex(b.name);
@@ -195,6 +214,9 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
     if (src.gate_stride == 0) src.gate_stride = gate_up_stride_;
     if (src.up_stride == 0) src.up_stride = gate_up_stride_;
     if (src.down_stride == 0) src.down_stride = down_stride_;
+    if (src.gate_type == 0) src.gate_type = cfg_.w_type;
+    if (src.up_type == 0) src.up_type = cfg_.w_type;
+    if (src.down_type == 0) src.down_type = cfg_.down_w_type > 0 ? cfg_.down_w_type : cfg_.w_type;
     p->host = src;
 }
 
@@ -216,7 +238,10 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
         throw std::runtime_error("ExpertCache: missing host source for layer " +
                                  std::to_string(p.layer));
     ESlot & s = p.slots[static_cast<size_t>(slot)];
-    const size_t strides[3] = {gate_up_stride_, gate_up_stride_, down_stride_};
+    // Destination slot stride is layer-specific because GGUF quant types can
+    // change by layer.  The pool is provisioned for the worst-case type, so
+    // these strides always fit its slot capacity.
+    const size_t strides[3] = {p.host.gate_stride, p.host.up_stride, p.host.down_stride};
     const uint8_t * bases[3] = {p.host.gate, p.host.up, p.host.down};
     const size_t src_strides[3] = {p.host.gate_stride, p.host.up_stride, p.host.down_stride};
     void * devs[3] = {p.gate_dev, p.up_dev, p.down_dev};
@@ -251,6 +276,14 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
         const uint8_t * src = bases[m] + static_cast<size_t>(expert) * src_strides[m];
         void * dst = static_cast<uint8_t *>(devs[m]) +
                      static_cast<size_t>(slot) * bytes;
+        if (std::getenv("SI_W5_EXPERT_DEBUG")) {
+            std::fprintf(stderr,
+                         "[w4-load] L%d e%d slot%d m%d demand=%d type=%d src=%p base=%p stride=%zu src_stride=%zu bytes=%zu dst=%p\n",
+                         p.layer, expert, slot, m, demand ? 1 : 0,
+                         m == 0 ? p.host.gate_type : (m == 1 ? p.host.up_type : p.host.down_type),
+                         static_cast<const void *>(src),
+                         static_cast<const void *>(bases[m]), bytes, src_strides[m], bytes, dst);
+        }
         const uint64_t ev = be_->h2dAsync(dst, src, bytes);
         if (!ev) throw std::runtime_error("ExpertCache: H2D expert upload failed");
         s.events.push_back(ev);
@@ -468,15 +501,18 @@ void ExpertCache::buildMoeArgs(int layer, int n_tokens, const float * x_dev,
     out.slot_map = p->map_dev[p->map_active];
     out.token_experts = p->tok_exp_dev;
     out.token_weights = p->tok_w_dev;
-    out.w_type = cfg_.w_type;
+    out.w_type = p->host.valid() ? p->host.gate_type : cfg_.w_type;
+    out.down_w_type = p->host.valid()
+                          ? p->host.down_type
+                          : (cfg_.down_w_type > 0 ? cfg_.down_w_type : cfg_.w_type);
     out.n_tokens = n_tokens;
     out.top_k = cfg_.top_k;
     out.n_slots = cfg_.slots_per_layer;
     out.n_experts = cfg_.num_experts;
     out.hidden = cfg_.hidden;
     out.ff = cfg_.expert_ff;
-    out.slot_stride_gate_up = gate_up_stride_;
-    out.slot_stride_down = down_stride_;
+    out.slot_stride_gate_up = p->host.valid() ? p->host.gate_stride : gate_up_stride_;
+    out.slot_stride_down = p->host.valid() ? p->host.down_stride : down_stride_;
     out.x = x_dev;
     out.out = out_dev;
 }

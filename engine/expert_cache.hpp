@@ -55,10 +55,14 @@ struct ExpertCacheConfig {
     int top_k = 0;
     int hidden = 0;
     int expert_ff = 0;
-    // GGUF quant type numeric (si::GgufType): one w_type for all three
-    // matrices because GpuMoeGroupedArgs carries a single w_type.  Per-matrix
-    // type fields are reserved for a future W1 extension.
+    // GGUF quant type numeric (si::GgufType) for gate/up.  down_w_type allows
+    // real mixed-quant experts such as Q4_K gate/up + Q5_K down.  Zero means
+    // use w_type for the down projection.
     int w_type = 0;
+    int down_w_type = 0;
+    // Optional exact per-layer quant types, indexed by layer id.
+    std::vector<int> gate_types_by_layer;
+    std::vector<int> down_types_by_layer;
     int slots_per_layer = 0;
     // Device token-routing capacity in tokens (arrays hold capacity*top_k).
     // 0 -> top_k * 8.
@@ -77,6 +81,11 @@ struct ExpertHostSource {
     size_t gate_stride = 0;
     size_t up_stride = 0;
     size_t down_stride = 0;
+    // Per-layer GGUF quant types.  Real Qwen4 shards vary by layer:
+    // Q4_K/Q4_K/Q5_K in early layers and Q5_K/Q5_K/Q6_K later.
+    int gate_type = 0;
+    int up_type = 0;
+    int down_type = 0;
 
     bool valid() const { return gate && up && down; }
 };

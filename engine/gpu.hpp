@@ -129,6 +129,9 @@ struct GpuMoeGroupedArgs {
     const int32_t * token_experts;
     const float * token_weights;
     int w_type;
+    // Zero means the down projection uses w_type.  Real Qwen4 experts use
+    // Q4_K gate/up and Q5_K down.
+    int down_w_type = 0;
     int n_tokens;
     int top_k;
     int n_slots;

@@ -291,7 +291,14 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
     params.include_workspace = true;
     params.include_staging = true;
     params.include_mtp_tentative = true;
-    params.expert_w_type = selectExpertWeightType(spec_);
+    params.expert_w_type = options_.expert_w_type > 0
+                               ? options_.expert_w_type
+                               : selectExpertWeightType(spec_);
+    params.expert_down_w_type = options_.expert_down_w_type > 0
+                                    ? options_.expert_down_w_type
+                                    : params.expert_w_type;
+    params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
+    params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
 
     std::string plan_err;
     if (!buildVramBudgetPlan(spec_, params, &plan_, &plan_err)) {
@@ -311,13 +318,27 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
         plan_.expert_slots_per_layer != options_.expert_slots_per_layer) {
         params.kv_pages_per_layer = options_.kv_pages_per_layer;
         params.expert_slots_per_layer = options_.expert_slots_per_layer;
-        params.expert_w_type = selectExpertWeightType(spec_);
+        params.expert_w_type = options_.expert_w_type > 0
+                               ? options_.expert_w_type
+                               : selectExpertWeightType(spec_);
+    params.expert_down_w_type = options_.expert_down_w_type > 0
+                                    ? options_.expert_down_w_type
+                                    : params.expert_w_type;
+    params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
+    params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
         if (!buildVramBudgetPlan(spec_, params, &plan_, &plan_err)) {
             if (err) *err = "rebuildVramBudgetPlan failed: " + plan_err;
             return false;
         }
     }
-    params.expert_w_type = selectExpertWeightType(spec_);
+    params.expert_w_type = options_.expert_w_type > 0
+                               ? options_.expert_w_type
+                               : selectExpertWeightType(spec_);
+    params.expert_down_w_type = options_.expert_down_w_type > 0
+                                    ? options_.expert_down_w_type
+                                    : params.expert_w_type;
+    params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
+    params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
 
     // Compatibility arena for the retained qwen4.cpp reference engine's
     // gpu_alloc() expert/workspace buffers.  It is a real VramManager pool, not
@@ -436,6 +457,7 @@ bool EngineRuntime::initW4Infra(std::string * err) {
         if (err) *err = "failed to create/allocate W4 session state";
         return false;
     }
+    session_id_ = sid;
 
     if (!plan_.layout.moe_layers.empty()) {
         ExpertCacheConfig ec;
@@ -444,7 +466,14 @@ bool EngineRuntime::initW4Infra(std::string * err) {
         ec.top_k = spec_.moe.top_k;
         ec.hidden = spec_.hidden;
         ec.expert_ff = spec_.moe.expert_ff > 0 ? spec_.moe.expert_ff : spec_.attention.head_dim;
-        ec.w_type = selectExpertWeightType(spec_);
+        ec.w_type = options_.expert_w_type > 0
+                        ? options_.expert_w_type
+                        : selectExpertWeightType(spec_);
+        ec.down_w_type = options_.expert_down_w_type > 0
+                             ? options_.expert_down_w_type
+                             : ec.w_type;
+        ec.gate_types_by_layer = options_.expert_gate_types_by_layer;
+        ec.down_types_by_layer = options_.expert_down_types_by_layer;
         ec.slots_per_layer = plan_.expert_slots_per_layer;
         ec.assignment_capacity_tokens = std::max(64, plan_.layout.max_positions);
         experts_ = std::make_unique<ExpertCache>(ec, copy_backend_, &manager_);
@@ -567,6 +596,21 @@ std::string EngineRuntime::statsJson() const {
             << ",\"compared\":" << ps.compared
             << ",\"thread_running\":" << (ps.thread_running ? "true" : "false") << "}";
     }
+    if (experts_) {
+        const auto es = experts_->globalStats();
+        out << ",\"expert_cache\":{\"demand_hits\":" << es.demand_hits
+            << ",\"demand_loads\":" << es.demand_loads
+            << ",\"prefetch_hits\":" << es.prefetch_hits
+            << ",\"prefetch_loads\":" << es.prefetch_loads
+            << ",\"evictions\":" << es.evictions
+            << ",\"evicted_next\":" << es.evicted_next
+            << ",\"skipped\":" << es.skipped
+            << ",\"prefetch_dropped\":" << es.prefetch_dropped
+            << ",\"h2d_bytes\":" << es.h2d_bytes
+            << ",\"slot_map_uploads\":" << es.slot_map_uploads
+            << ",\"assignment_uploads\":" << es.assignment_uploads
+            << ",\"device_bytes\":" << es.device_bytes << "}";
+    }
     out << '}';
     return out.str();
 }
@@ -581,6 +625,7 @@ void EngineRuntime::shutdown() {
     copy_backend_.reset();
     gpu_set_vram_manager(nullptr);
     if (manager_.initialized()) manager_.shutdown();
+    session_id_ = -1;
     initialized_ = false;
 }
 

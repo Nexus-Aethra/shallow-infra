@@ -433,14 +433,17 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
         args.hidden <= 0 || args.ff <= 0) {
         return false;
     }
+    const int down_type = args.down_w_type > 0 ? args.down_w_type : args.w_type;
     if (args.w_type != 8 && args.w_type != 12 && args.w_type != 13 && args.w_type != 14)
+        return false;
+    if (down_type != 8 && down_type != 12 && down_type != 13 && down_type != 14)
         return false;
 
     // Strict GGUF layout validation: stride = quant_row_bytes(cols) * rows.
     size_t rb_gu = 0, rb_d = 0;
     try {
         rb_gu = type_row_bytes(static_cast<GgufType>(args.w_type), static_cast<size_t>(args.hidden));
-        rb_d = type_row_bytes(static_cast<GgufType>(args.w_type), static_cast<size_t>(args.ff));
+        rb_d = type_row_bytes(static_cast<GgufType>(down_type), static_cast<size_t>(args.ff));
     } catch (...) {
         return false;
     }
@@ -459,6 +462,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     a.token_experts = args.token_experts;
     a.token_weights = args.token_weights;
     a.w_type = args.w_type;
+    a.down_w_type = down_type;
     a.n_tokens = args.n_tokens;
     a.top_k = args.top_k;
     a.n_slots = args.n_slots;
