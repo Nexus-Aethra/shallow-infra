@@ -76,6 +76,7 @@ __global__ void kv_append_kernel(const float * __restrict__ k_new,
                                  const int32_t * __restrict__ block_table,
                                  int M, int pos0, int page_tokens, int kv_dim,
                                  int n_phys_pages, int n_logical_pages,
+                                 int page_stride_elems,
                                  int32_t * __restrict__ err_code) {
     const size_t total = static_cast<size_t>(M) * kv_dim;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -95,7 +96,11 @@ __global__ void kv_append_kernel(const float * __restrict__ k_new,
             if (err_code) *err_code = SI_QSA_ATTN_ERR_TABLE;
             return;
         }
-        const size_t dst = (static_cast<size_t>(phys) * page_tokens + slot) * kv_dim + d;
+        const size_t page_stride = page_stride_elems > 0
+            ? static_cast<size_t>(page_stride_elems)
+            : static_cast<size_t>(page_tokens) * static_cast<size_t>(kv_dim);
+        const size_t dst = static_cast<size_t>(phys) * page_stride +
+                           static_cast<size_t>(slot) * kv_dim + d;
         k_pool[dst] = k_new[e];
         v_pool[dst] = v_new[e];
     }
@@ -115,7 +120,7 @@ __global__ void qsa_attn_f32_kernel(
     int32_t * __restrict__ err_code,
     int M, int pos0, int n_heads, int n_kv_heads, int hd,
     int page_tokens, int n_phys_pages, int n_logical_pages,
-    int cells_stride, int dense, int has_gate, float scale) {
+    int page_stride_elems, int cells_stride, int dense, int has_gate, float scale) {
     extern __shared__ float smem[];
     float * sq = smem;                                  // hd
     float * sm_acc = smem + hd;                         // kWarps * hd
@@ -175,7 +180,11 @@ __global__ void qsa_attn_f32_kernel(
             if (tid == 0 && err_code) *err_code = SI_QSA_ATTN_ERR_TABLE;
             return;
         }
-        const size_t row = (static_cast<size_t>(phys) * page_tokens + slot) * kv_dim +
+        const size_t page_stride = page_stride_elems > 0
+            ? static_cast<size_t>(page_stride_elems)
+            : static_cast<size_t>(page_tokens) * static_cast<size_t>(kv_dim);
+        const size_t row = static_cast<size_t>(phys) * page_stride +
+                           static_cast<size_t>(slot) * kv_dim +
                            static_cast<size_t>(kvh) * hd;
         const float * kr = k_pool + row;
         const float * vr = v_pool + row;
@@ -258,7 +267,7 @@ extern "C" int si_hip_gfx906_qsa_attn_kv_append(
     void * stream, const float * k_new, const float * v_new, float * k_pool,
     float * v_pool, const int32_t * block_table, int M, int pos0,
     int page_tokens, int kv_dim, int n_phys_pages, int n_logical_pages,
-    int32_t * err_code_dev) {
+    int page_stride_elems, int32_t * err_code_dev) {
     if (!k_new || !v_new || !k_pool || !v_pool || !block_table || M <= 0 ||
         pos0 < 0 || page_tokens <= 0 || kv_dim <= 0 || n_phys_pages <= 0 ||
         n_logical_pages <= 0) {
@@ -273,7 +282,7 @@ extern "C" int si_hip_gfx906_qsa_attn_kv_append(
     blocks = std::min(blocks, 4096);
     kv_append_kernel<<<blocks, kBlock, 0, s>>>(
         k_new, v_new, k_pool, v_pool, block_table, M, pos0, page_tokens, kv_dim,
-        n_phys_pages, n_logical_pages, err_code_dev);
+        n_phys_pages, n_logical_pages, page_stride_elems, err_code_dev);
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? SI_QSA_ATTN_OK : SI_QSA_ATTN_ERR_LAUNCH - static_cast<int>(err);
 }
@@ -284,7 +293,7 @@ extern "C" int si_hip_gfx906_qsa_attn_f32(
     const int32_t * cells_count, float * out, int32_t * err_code_dev,
     int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     int page_tokens, int n_phys_pages, int n_logical_pages,
-    int cells_stride, int dense, int has_gate, float scale) {
+    int page_stride_elems, int cells_stride, int dense, int has_gate, float scale) {
     if (!q || !k_pool || !v_pool || !block_table || !out || M <= 0 || pos0 < 0 ||
         n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || page_tokens <= 0 ||
         n_phys_pages <= 0 || n_logical_pages <= 0 || scale <= 0.0f) {
@@ -306,7 +315,7 @@ extern "C" int si_hip_gfx906_qsa_attn_f32(
     qsa_attn_f32_kernel<<<grid, kBlock, smem_bytes, s>>>(
         q, k_pool, v_pool, block_table, cells, cells_count, out, err_code_dev,
         M, pos0, n_heads, n_kv_heads, head_dim, page_tokens, n_phys_pages,
-        n_logical_pages, cells_stride, dense, has_gate, scale);
+        n_logical_pages, page_stride_elems, cells_stride, dense, has_gate, scale);
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? SI_QSA_ATTN_OK : SI_QSA_ATTN_ERR_LAUNCH - static_cast<int>(err);
 }

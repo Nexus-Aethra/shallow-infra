@@ -58,6 +58,9 @@ struct QsaKvAppendArgs {
     int kv_dim = 0;
     int n_phys_pages = 0;
     int n_logical_pages = 0;
+    // 0 means split K/V pools with stride page_tokens*kv_dim.  W4 interleaved
+    // pages pass page_tokens*2*kv_dim with v_pool offset to the V half.
+    int page_stride_elems = 0;
     int32_t * err_dev = nullptr;  // optional device int32
 };
 int gpu_qsa_kv_append(GpuHandle * h, const QsaKvAppendArgs & a);
@@ -89,6 +92,7 @@ struct QsaAttentionArgs {
     int page_tokens = 0;
     int n_phys_pages = 0;
     int n_logical_pages = 0;
+    int page_stride_elems = 0;
     int cells_stride = 0;
     bool dense = false;
     bool has_gate = false;

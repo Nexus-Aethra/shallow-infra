@@ -79,6 +79,9 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
     // --- 2. Expert geometry (one gate/up/down FixedSlot pool per MoE layer)
     const int wtype = params.expert_w_type > 0 ? params.expert_w_type
                                                : spec.quant.weight_type;
+    const int down_wtype = params.expert_down_w_type > 0
+                               ? params.expert_down_w_type
+                               : wtype;
     size_t sum_expert_slot_total = 0;
     int max_top_k = spec.moe.top_k;
     for (int layer : result.layout.moe_layers) {
@@ -86,12 +89,22 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
         if (!ll) continue;
         VramExpertLayerGeom g;
         g.layer = layer;
+        const int layer_gu_type =
+            (layer >= 0 && static_cast<size_t>(layer) < params.expert_gate_types_by_layer.size() &&
+             params.expert_gate_types_by_layer[static_cast<size_t>(layer)] > 0)
+                ? params.expert_gate_types_by_layer[static_cast<size_t>(layer)]
+                : wtype;
+        const int layer_down_type =
+            (layer >= 0 && static_cast<size_t>(layer) < params.expert_down_types_by_layer.size() &&
+             params.expert_down_types_by_layer[static_cast<size_t>(layer)] > 0)
+                ? params.expert_down_types_by_layer[static_cast<size_t>(layer)]
+                : down_wtype;
         try {
             g.gate_up_slot_bytes =
-                type_row_bytes(static_cast<GgufType>(wtype), spec.hidden) *
+                type_row_bytes(static_cast<GgufType>(layer_gu_type), spec.hidden) *
                 static_cast<size_t>(ll->expert_ff);
             g.down_slot_bytes =
-                type_row_bytes(static_cast<GgufType>(wtype), ll->expert_ff) *
+                type_row_bytes(static_cast<GgufType>(layer_down_type), ll->expert_ff) *
                 static_cast<size_t>(spec.hidden);
         } catch (const std::exception & e) {
             return fail(std::string("expert stride for layer ") +

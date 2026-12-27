@@ -73,6 +73,13 @@ struct VramPlanParams {
     // tiny-synth ships Q4_K (12) with non-256-aligned dims, so CPU tests pass
     // Q8_0 (8) explicitly.
     int expert_w_type = 0;
+    // Optional separate GGUF type for the down projection.  Real Qwen4 shards
+    // use Q4_K gate/up and Q5_K down; 0 means use expert_w_type for all three.
+    int expert_down_w_type = 0;
+    // Optional per-layer actual GGUF types, indexed by trunk layer id.  When
+    // present, pool geometry is exact per layer instead of worst-case global.
+    std::vector<int> expert_gate_types_by_layer;
+    std::vector<int> expert_down_types_by_layer;
 
     // Shared control / workspace / staging Arenas.
     size_t control_bytes = 0;       // 0 -> auto estimate

@@ -23,11 +23,10 @@
 #include "shallow_infra_qwen4_core.hpp"
 
 #include "../../common/cpp/clevis_plugin.hpp"
+#include "engine_runtime.hpp"
 #include "gguf.hpp"
 #include "qwen4.hpp"
 #include "tokenizer.hpp"
-
-#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -332,6 +331,25 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
     shards_ = discover_shards(model_dir);
     model_ = std::make_unique<si::GgufModel>(shards_);
     tok_ = std::make_unique<si::Tokenizer>(*model_);
+
+    if (use_gpu) {
+      const std::string spec_path =
+          si::EngineRuntime::resolveSpecPath(model_dir, "", model_.get());
+      si::ModelSpec spec;
+      std::string spec_err;
+      if (spec_path.empty() || !si::EngineRuntime::loadSpecFile(spec_path, spec, &spec_err)) {
+        throw std::runtime_error("failed to load GPU ModelSpec: " + spec_err);
+      }
+      si::EngineRuntimeOptions ropts;
+      ropts.spec_path = spec_path;
+      ropts.static_weights_bytes = si::EngineRuntime::scanStaticWeightBytes(*model_, &spec);
+      runtime_ = std::make_unique<si::EngineRuntime>();
+      std::string runtime_err;
+      if (!runtime_->initialize(spec, ropts, &runtime_err)) {
+        throw std::runtime_error("EngineRuntime init failed: " + runtime_err);
+      }
+    }
+
     engine_ = std::make_unique<si::Qwen4Engine>(*model_, *tok_, threads,
                                                 /*verbose=*/false, use_gpu);
     load_ms_ = std::chrono::duration<double, std::milli>(
@@ -362,51 +380,45 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
   }
 
   std::string hip_info_json() {
-    int count = 0;
-    hipError_t rc = hipGetDeviceCount(&count);
-    if (rc != hipSuccess || count <= 0) {
-      return "{\"ok\":false,\"code\":\"HIP_UNAVAILABLE\",\"hip_error\":\"" +
-             json_escape(rc == hipSuccess ? "no devices"
-                                          : hipGetErrorString(rc)) +
-             "\"}";
-    }
-    hipDeviceProp_t prop{};
-    rc = hipGetDeviceProperties(&prop, 0);
-    if (rc != hipSuccess) {
-      return "{\"ok\":false,\"code\":\"HIP_PROPS_FAILED\",\"hip_error\":\"" +
-             json_escape(hipGetErrorString(rc)) + "\"}";
-    }
-    int runtime_ver = 0;
-    (void)hipRuntimeGetVersion(&runtime_ver);
-    std::ostringstream o;
-    o << "{\"ok\":true,\"device_count\":" << count << ",\"device\":0,"
-      << "\"device_name\":\"" << json_escape(prop.name) << "\","
-      << "\"gcn_arch\":\"" << json_escape(prop.gcnArchName) << "\","
-      << "\"warp_size\":" << prop.warpSize << ",\"cu_count\":"
-      << prop.multiProcessorCount << ",\"hbm_total_bytes\":"
-      << prop.totalGlobalMem << ",\"hip_runtime_version\":" << runtime_ver
-      << ",\"engine_loaded\":" << (loaded_ ? "true" : "false") << "}";
-    return o.str();
+    // Device discovery/query goes through the frozen memory C ABI.  The plugin
+    // remains a host-side control-plane translation unit.
+    return "{\"ok\":true,\"device\":0," +
+           si::EngineRuntime::backendInfoJson() +
+           ",\"engine_loaded\":" + (loaded_ ? "true" : "false") + "}";
   }
 
   std::string state_json() {
     if (!loaded_)
       return "{\"ok\":true,\"loaded\":false,\"seq_len\":0,"
              "\"note\":\"call begin_step or step to load the engine\"}";
-    return "{\"ok\":true,\"loaded\":true,\"model_dir\":\"" +
+    std::string js = "{\"ok\":true,\"loaded\":true,\"model_dir\":\"" +
            json_escape(model_dir_) + "\",\"seq_len\":" +
            std::to_string(engine_->seq_len()) +
            ",\"load_ms\":" + std::to_string(load_ms_) +
            ",\"expert\":" + engine_->expert_stats_json() +
-           ",\"qsa\":" + engine_->qsa_stats_json() + "}";
+           ",\"qsa\":" + engine_->qsa_stats_json();
+    if (runtime_) js += ",\"runtime\":" + runtime_->statsJson();
+    js += "}";
+    return js;
   }
 
   std::string kv_json() {
     const int seq = loaded_ ? engine_->seq_len() : 0;
+    int trunk_layers = 0, mtp_layers = 0, qsa_layers = 0;
+    std::string layout_note =
+        "in-engine per-layer KV cache + GDN conv/ssm state + QSA indexer key cache";
+    if (runtime_) {
+      const auto& spec = runtime_->spec();
+      trunk_layers = spec.n_layers;
+      mtp_layers = spec.mtp.enabled ? spec.mtp.n_blocks : 0;
+      qsa_layers = spec.count_kind(si::LayerKind::Attention);
+      layout_note += " (top_k=" + std::to_string(spec.attention.indexer_top_k) + ")";
+    }
     return "{\"ok\":true,\"seq_len\":" + std::to_string(seq) +
-           ",\"trunk_layers\":40,\"mtp_layers\":1,\"qsa_layers\":10"
-           ",\"kv_layout\":\"in-engine per-layer KV cache + GDN conv/ssm "
-           "state + QSA indexer key cache (pool=4, top_k=2048)\","
+           ",\"trunk_layers\":" + std::to_string(trunk_layers) +
+           ",\"mtp_layers\":" + std::to_string(mtp_layers) +
+           ",\"qsa_layers\":" + std::to_string(qsa_layers) +
+           ",\"kv_layout\":\"" + json_escape(layout_note) + "\","
            "\"nexus_map\":false,\"external_shm\":false,"
            "\"note\":\"KV/GDN/SSM/PLE state is resident in the engine process "
            "in this build; the Rust plugin's NexusDB shared-memory map "
@@ -526,6 +538,9 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
   std::string model_dir_;
   double load_ms_ = 0.0;
   std::vector<std::string> shards_;
+  // Declared before model/tokenizer/engine so those objects are destroyed
+  // before the VramManager/GpuHandle owned by the runtime.
+  std::unique_ptr<si::EngineRuntime> runtime_;
   std::unique_ptr<si::GgufModel> model_;
   std::unique_ptr<si::Tokenizer> tok_;
   std::unique_ptr<si::Qwen4Engine> engine_;

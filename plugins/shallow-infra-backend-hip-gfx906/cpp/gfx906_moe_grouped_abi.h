@@ -34,7 +34,8 @@ typedef struct SiGfxMoeGroupedArgs {
     const int32_t * token_experts;
     const float * token_weights;
 
-    int w_type;  // 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K
+    int w_type;  // gate/up: 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K
+    int down_w_type; // zero/equal means same as w_type; supports mixed Q4_K/Q5_K
     int n_tokens;
     int top_k;
     int n_slots;

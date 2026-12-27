@@ -12,7 +12,11 @@
 //   * K/V pools are token-major per PHYSICAL page:
 //       K[p][slot][kv_dim],  kv_dim = n_kv_heads * head_dim
 //     i.e. element (phys, slot, d) lives at
-//       ((phys * page_tokens + slot) * kv_dim + d);
+//       (phys * page_stride_elems + slot * kv_dim + d).
+//     page_stride_elems=0 selects the split-pool stride page_tokens*kv_dim.
+//     W4 PageManager uses an interleaved page with K region followed by V
+//     region: pass page_stride_elems=page_tokens*2*kv_dim, k_pool=page base,
+//     and v_pool=page base + page_tokens*kv_dim.
 //   * block_table[n_logical_pages] int32 maps logical page t/page_tokens to a
 //     physical page index in [0, n_phys_pages); -1 = unassigned (must not be
 //     referenced by a visible cell);
@@ -82,6 +86,7 @@ int si_hip_gfx906_qsa_attn_kv_append(
     int kv_dim,
     int n_phys_pages,
     int n_logical_pages,
+    int page_stride_elems,
     int32_t * err_code_dev);
 
 // ---------------------------------------------------------------------------
@@ -122,6 +127,7 @@ int si_hip_gfx906_qsa_attn_f32(
     int page_tokens,
     int n_phys_pages,
     int n_logical_pages,
+    int page_stride_elems,
     int cells_stride,
     int dense,
     int has_gate,

@@ -1,0 +1,384 @@
+#include "qwen4_impl.hpp"
+
+namespace si {
+// Equivalent method definitions moved from the former monolithic qwen4.cpp.
+
+    bool Qwen4Engine::Impl::qsa_dump_on() const { return !qsa_dump_dir.empty() && !qsa_dump_pos.empty(); }
+
+void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int cap_cells, int cap_pools,
+                                  int idx_dim, int idx_heads, QsaDeviceState & qd) {
+        if (qd.ready) return;
+        const auto alloc = [&](size_t bytes) -> void * {
+            void * p = gpu_alloc(gpu, bytes);
+            if (!p) throw std::runtime_error("W5 QSA scratch allocation failed");
+            return p;
+        };
+        const size_t q_bytes = static_cast<size_t>(ad.n_heads) * ad.q_head_stride() * sizeof(float);
+        const size_t kv_bytes = static_cast<size_t>(ad.n_kv_heads) * ad.head_dim * sizeof(float);
+        const size_t idx_q_bytes = static_cast<size_t>(idx_heads) * idx_dim * sizeof(float);
+        qd.q = alloc(q_bytes);
+        qd.k = alloc(kv_bytes);
+        qd.v = alloc(kv_bytes);
+        qd.idx_k = alloc(static_cast<size_t>(idx_dim) * sizeof(float));
+        qd.idx_q = alloc(idx_q_bytes);
+        qd.attn_out = alloc(static_cast<size_t>(ad.n_heads) * ad.head_dim * sizeof(float));
+        qd.raw_cache = alloc(static_cast<size_t>(cap_cells) * idx_dim * sizeof(float));
+        qd.scores = alloc(static_cast<size_t>(cap_pools) * sizeof(float));
+        qd.sel_pools = alloc(static_cast<size_t>(cap_pools) * sizeof(int32_t));
+        qd.pools_count = alloc(sizeof(int32_t));
+        qd.cells = alloc(static_cast<size_t>(cap_cells) * sizeof(int32_t));
+        qd.cells_count = alloc(sizeof(int32_t));
+        qd.stats = alloc(3 * sizeof(int64_t));
+        qd.err = alloc(sizeof(int32_t));
+        const int32_t zero_err = 0;
+        if (!gpu_h2d_sync(gpu, qd.err, &zero_err, sizeof(int32_t)))
+            throw std::runtime_error("QSA err reset failed");
+        qd.ready = true;
+    }
+
+    std::vector<float> Qwen4Engine::Impl::qsa_forward_w2(const LayerW & L, QsaState & st, int position, int il,
+                                       const std::vector<float> & qpacked,
+                                       const std::vector<float> & kcur,
+                                       const std::vector<float> & vcur) {
+        if (!runtime_ || !chain || !runtime_->sessions() || !runtime_->pageManagerForLayer(il))
+            throw std::runtime_error("W4 PageManager/SessionManager is unavailable for QSA");
+        const int hd = cfg.head_dim;
+        const int nq = cfg.n_heads;
+        const int nkv = cfg.n_kv_heads;
+        const int kv_dim = nkv * hd;
+        const int q_dim = nq * hd;
+        const int idim = cfg.indexer_head_dim;
+        const int inh = cfg.indexer_heads;
+        const int kp = L.qsa.kpool > 0 ? L.qsa.kpool : cfg.compress_ratio;
+
+        auto * pm = runtime_->pageManagerForLayer(il);
+        const int sid = runtime_->sessionId();
+        // In an MTP tentative transaction, W2 is about to overwrite the tail
+        // page that may already contain accepted-prefix KV.  COW it before the
+        // append/kernel write; outside a transaction this is a cheap no-op.
+        const int page_tokens = pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
+        pm->cowTouchPage(sid, position / page_tokens);
+        if (pm->appendTokens(sid, position + 1) < 0)
+            throw std::runtime_error("W4 PageManager appendTokens failed");
+        if (!pm->waitCopies())
+            throw std::runtime_error("W4 PageManager copy completion failed");
+        const uint64_t bt_event = pm->flushBlockTableAsync(sid);
+        if (bt_event && !gpu_event_wait_compute(gpu, bt_event))
+            throw std::runtime_error("W4 block table event wait failed");
+        const int32_t * bt = pm->blockTableDevice(sid);
+        if (!bt) throw std::runtime_error("W4 block table device pointer is null");
+
+        W4SplitKvView view = chain->bindSplitKv(pm);
+        if (!view.k_pool || !view.v_pool || view.physical_pages <= 0)
+            throw std::runtime_error("W4 PageManager KV pool view is invalid");
+        const int max_logical = pm->config().max_logical_pages;
+        const int cap_cells = max_logical * view.page_tokens;
+        const int cap_pools = (cap_cells + kp - 1) / kp;
+
+        QsaAttentionDims ad;
+        ad.n_heads = nq;
+        ad.n_kv_heads = nkv;
+        ad.head_dim = hd;
+        ad.page_tokens = view.page_tokens;
+        ad.rope_dim = cfg.rope_dim;
+        ad.rope_base = cfg.rope_base;
+        ad.rms_eps = cfg.rms_eps;
+        ad.output_gate = true;
+        QsaDeviceState & qd = qsa_dev[(size_t)L.qsa_idx];
+        ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd);
+
+        if (!gpu_h2d_sync(gpu, qd.q, qpacked.data(), qpacked.size() * sizeof(float)) ||
+            !gpu_h2d_sync(gpu, qd.k, kcur.data(), kcur.size() * sizeof(float)) ||
+            !gpu_h2d_sync(gpu, qd.v, vcur.data(), vcur.size() * sizeof(float)))
+            throw std::runtime_error("W2 QSA Q/K/V upload failed");
+
+        const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
+                                     std::getenv("SI_QSA_DENSE") == nullptr;
+        if (indexer_enabled) {
+            std::vector<float> ik((size_t)idim), iq((size_t)inh * idim);
+            const Tensor & ikw = *L.qsa.idx_k;
+            const Tensor & iqw = *L.qsa.idx_q;
+            if (!chain->matvec(device_tensor(ikw), ikw.type, ikw.rows(), ikw.ne0(),
+                                 cur_.data(), ik.data()) ||
+                !chain->matvec(device_tensor(iqw), iqw.type, iqw.rows(), iqw.ne0(),
+                                 cur_.data(), iq.data()))
+                throw std::runtime_error("W2 QSA indexer projection failed");
+            if (!gpu_h2d_sync(gpu, qd.idx_k, ik.data(), ik.size() * sizeof(float)) ||
+                !gpu_h2d_sync(gpu, qd.idx_q, iq.data(), iq.size() * sizeof(float)))
+                throw std::runtime_error("W2 QSA indexer input upload failed");
+
+            void * w4_pools = runtime_->sessions()->qsaIndexerPoolsDev(sid, il);
+            if (!w4_pools) throw std::runtime_error("W4 QSA indexer pools are not allocated");
+            gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats));
+
+            QsaIndexerForwardArgs ia;
+            ia.k_proj = static_cast<const float *>(qd.idx_k);
+            ia.q_proj = static_cast<float *>(qd.idx_q);
+            ia.raw_cache = static_cast<float *>(qd.raw_cache);
+            ia.pools = static_cast<float *>(w4_pools);
+            ia.cap_cells = cap_cells;
+            ia.cap_pools = cap_pools;
+            ia.idx_k_norm_w = static_cast<const float *>(
+                chain->constant(L.qsa.idx_k_norm, static_cast<size_t>(idim) * sizeof(float)));
+            ia.idx_q_norm_w = static_cast<const float *>(
+                chain->constant(L.qsa.idx_q_norm, static_cast<size_t>(idim) * sizeof(float)));
+            ia.scores = static_cast<float *>(qd.scores);
+            ia.sel_pools = static_cast<int32_t *>(qd.sel_pools);
+            ia.pools_count = static_cast<int32_t *>(qd.pools_count);
+            ia.cells = static_cast<int32_t *>(qd.cells);
+            ia.cells_count = static_cast<int32_t *>(qd.cells_count);
+            ia.stats = static_cast<int64_t *>(qd.stats);
+            ia.err_dev = static_cast<int32_t *>(qd.err);
+            ia.M = 1;
+            ia.pos0 = position;
+            ia.dims.n_heads = inh;
+            ia.dims.head_dim = idim;
+            ia.dims.kpool = kp;
+            ia.dims.top_k_cells = cfg.indexer_top_k;
+            ia.dims.rope_dim = cfg.rope_dim;
+            ia.dims.rope_base = cfg.rope_base;
+            ia.dims.rms_eps = cfg.rms_eps;
+            ia.n_pool_stride = cap_pools;
+            ia.pools_stride = cap_pools;
+            ia.cells_stride = cap_cells;
+            ia.indexer_enabled = true;
+            const int rc = gpu_qsa_indexer_forward_projected(gpu, ia);
+            if (rc != QSA_OK) throw std::runtime_error("W2 indexer forward rc=" + std::to_string(rc));
+            ++chain->counters().w2_indexer_chunks;
+        } else {
+            const int rc = gpu_qsa_idx_dense_cells(
+                gpu, static_cast<int32_t *>(qd.cells),
+                static_cast<int32_t *>(qd.cells_count),
+                static_cast<int64_t *>(qd.stats), 1, position, cap_cells, cap_cells);
+            if (rc != QSA_OK) throw std::runtime_error("W2 dense cell generation failed");
+        }
+
+        QsaQkPreprocessArgs pa;
+        pa.q = static_cast<float *>(qd.q);
+        pa.k = static_cast<float *>(qd.k);
+        pa.q_norm_w = static_cast<const float *>(
+            chain->constant(L.qsa.q_norm, static_cast<size_t>(hd) * sizeof(float)));
+        pa.k_norm_w = static_cast<const float *>(
+            chain->constant(L.qsa.k_norm, static_cast<size_t>(hd) * sizeof(float)));
+        pa.M = 1;
+        pa.pos0 = position;
+        pa.n_heads = nq;
+        pa.n_kv_heads = nkv;
+        pa.head_dim = hd;
+        pa.has_gate = true;
+        pa.rope_dim = cfg.rope_dim;
+        pa.rope_base = cfg.rope_base;
+        pa.eps = cfg.rms_eps;
+        if (gpu_qsa_qk_preprocess(gpu, pa) != QSA_OK)
+            throw std::runtime_error("W2 qk_preprocess failed");
+        ++chain->counters().w2_qk_preprocess;
+
+        QsaKvAppendArgs ka;
+        ka.k_new = static_cast<const float *>(qd.k);
+        ka.v_new = static_cast<const float *>(qd.v);
+        ka.k_pool = static_cast<float *>(view.k_pool);
+        ka.v_pool = static_cast<float *>(view.v_pool);
+        ka.block_table = bt;
+        ka.M = 1;
+        ka.pos0 = position;
+        ka.page_tokens = view.page_tokens;
+        ka.kv_dim = kv_dim;
+        ka.n_phys_pages = view.physical_pages;
+        ka.n_logical_pages = max_logical;
+        ka.page_stride_elems = view.page_stride_elems;
+        ka.err_dev = static_cast<int32_t *>(qd.err);
+        if (gpu_qsa_kv_append(gpu, ka) != QSA_OK)
+            throw std::runtime_error("W2 kv_append failed");
+        ++chain->counters().w2_kv_append;
+
+        QsaAttentionArgs aa;
+        aa.q = static_cast<const float *>(qd.q);
+        aa.k_pool = static_cast<const float *>(view.k_pool);
+        aa.v_pool = static_cast<const float *>(view.v_pool);
+        aa.block_table = bt;
+        aa.cells = static_cast<const int32_t *>(qd.cells);
+        aa.cells_count = static_cast<const int32_t *>(qd.cells_count);
+        aa.out = static_cast<float *>(qd.attn_out);
+        aa.err_dev = static_cast<int32_t *>(qd.err);
+        aa.M = 1;
+        aa.pos0 = position;
+        aa.n_heads = nq;
+        aa.n_kv_heads = nkv;
+        aa.head_dim = hd;
+        aa.page_tokens = view.page_tokens;
+        aa.n_phys_pages = view.physical_pages;
+        aa.n_logical_pages = max_logical;
+        aa.page_stride_elems = view.page_stride_elems;
+        aa.cells_stride = cap_cells;
+        aa.dense = !indexer_enabled;
+        aa.has_gate = true;
+        aa.scale = 1.0f / std::sqrt(float(hd));
+        if (gpu_qsa_attention(gpu, aa) != QSA_OK)
+            throw std::runtime_error("W2 attention launch failed");
+        ++chain->counters().w2_attention;
+        if (!gpu_compute_sync(gpu)) throw std::runtime_error("W2 attention sync failed");
+
+        int32_t err_code = 0;
+        if (!gpu_d2h_sync(gpu, &err_code, qd.err, sizeof(int32_t)) || err_code != 0)
+            throw std::runtime_error("W2 QSA kernel error code=" + std::to_string(err_code));
+
+        std::vector<float> attn((size_t)q_dim, 0.0f);
+        if (!gpu_d2h_sync(gpu, attn.data(), qd.attn_out, attn.size() * sizeof(float)))
+            throw std::runtime_error("W2 attention output download failed");
+
+        st.k_cache.resize((size_t)(position + 1) * kv_dim);
+        st.v_cache.resize((size_t)(position + 1) * kv_dim);
+        if (!gpu_d2h_sync(gpu, st.k_cache.data() + (size_t)position * kv_dim,
+                          qd.k, static_cast<size_t>(kv_dim) * sizeof(float)) ||
+            !gpu_d2h_sync(gpu, st.v_cache.data() + (size_t)position * kv_dim,
+                          qd.v, static_cast<size_t>(kv_dim) * sizeof(float)))
+            throw std::runtime_error("W2 KV host mirror download failed");
+
+        const Tensor & ow = *L.qsa.wo;
+        std::vector<float> out((size_t)cfg.hidden, 0.0f);
+        if (!chain->matvec(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
+                            attn.data(), out.data()))
+            throw std::runtime_error("W2 QSA output projection failed");
+        ++chain->counters().w1_matvec;
+        return out;
+    }
+
+    std::vector<float> Qwen4Engine::Impl::qsa_forward(const LayerW & L, QsaState & st, int position, int il) {
+        const int hd = cfg.head_dim;
+        const int nq = cfg.n_heads;
+        const int nkv = cfg.n_kv_heads;
+        const int kv_dim = nkv * hd;
+        const int q_dim = nq * hd;
+        if ((int)(st.k_cache.size() / (size_t)kv_dim) != position) {
+            throw std::runtime_error("QSA KV cache out of sync with position");
+        }
+        std::vector<float> qpacked((size_t)(q_dim * 2));
+        std::vector<float> kcur((size_t)kv_dim);
+        std::vector<float> vcur((size_t)kv_dim);
+        // W2/PageManager wiring is for trunk attention layers.  The private
+        // blk.40 MTP QSA cache (il == n_layers) remains on the reference CPU
+        // path; target verification below still runs through the trunk GPU
+        // chain and its W4 tentative transactions.
+        const bool trunk_w2 = runtime_ && chain && il >= 0 && il < cfg.n_layer &&
+                              runtime_->pageManagerForLayer(il) != nullptr;
+        if (trunk_w2) {
+            const Tensor & qw = *L.qsa.wq;
+            const Tensor & kw = *L.qsa.wk;
+            const Tensor & vw = *L.qsa.wv;
+            if (!chain->matvec(device_tensor(qw), qw.type, qw.rows(), qw.ne0(),
+                                cur_.data(), qpacked.data()) ||
+                !chain->matvec(device_tensor(kw), kw.type, kw.rows(), kw.ne0(),
+                                cur_.data(), kcur.data()) ||
+                !chain->matvec(device_tensor(vw), vw.type, vw.rows(), vw.ne0(),
+                                cur_.data(), vcur.data()))
+                throw std::runtime_error("W2 QSA Q/K/V projection failed");
+            return qsa_forward_w2(L, st, position, il, qpacked, kcur, vcur);
+        }
+        matvec(*L.qsa.wq, cur_.data(), qpacked.data());
+        matvec(*L.qsa.wk, cur_.data(), kcur.data());
+        matvec(*L.qsa.wv, cur_.data(), vcur.data());
+
+        for (int h = 0; h < nq; ++h) {
+            float * q = qpacked.data() + (size_t)h * (2 * hd);
+            rmsnorm_inplace(q, L.qsa.q_norm, hd, cfg.rms_eps);
+            rope_partial(q, hd, position, cfg.rope_dim, cfg.rope_base);
+        }
+        for (int h = 0; h < nkv; ++h) {
+            float * k = kcur.data() + (size_t)h * hd;
+            rmsnorm_inplace(k, L.qsa.k_norm, hd, cfg.rms_eps);
+            rope_partial(k, hd, position, cfg.rope_dim, cfg.rope_base);
+        }
+        st.k_cache.insert(st.k_cache.end(), kcur.begin(), kcur.end());
+        st.v_cache.insert(st.v_cache.end(), vcur.begin(), vcur.end());
+        const int n = position + 1;
+
+        // ---- QSA block indexer: score compressed blocks and select cells ----
+        // At n <= indexer_top_k every complete block is selected and the cell
+        // list is exactly 0..n-1, so this is numerically the old dense path.
+        std::vector<int> cells;
+        const bool idx_enabled = L.qsa.idx_q && L.qsa.idx_k &&
+                                 std::getenv("SI_QSA_DENSE") == nullptr;
+        if (idx_enabled) {
+            const int idim = cfg.indexer_head_dim;
+            const int inh = cfg.indexer_heads;
+            const int kp = L.qsa.kpool > 0 ? L.qsa.kpool : cfg.compress_ratio;
+            std::vector<float> ik((size_t)idim);
+            matvec(*L.qsa.idx_k, cur_.data(), ik.data());
+            st.idx_raw.insert(st.idx_raw.end(), ik.begin(), ik.end());
+            // A block becomes poolable once kp raw keys are present.
+            if (n % kp == 0) {
+                std::vector<float> pooled((size_t)idim);
+                const size_t base = (size_t)(n - kp) * (size_t)idim;
+                pool_index_block(st.idx_raw.data() + base, kp, idim,
+                                 L.qsa.idx_k_norm, n - kp,
+                                 cfg.rope_dim, cfg.rope_base, cfg.rms_eps,
+                                 pooled.data());
+                st.idx_pools.insert(st.idx_pools.end(), pooled.begin(), pooled.end());
+            }
+            const int n_pool = n / kp;
+            std::vector<float> iq((size_t)inh * (size_t)idim);
+            matvec(*L.qsa.idx_q, cur_.data(), iq.data());
+            for (int h = 0; h < inh; ++h) {
+                float * qh = iq.data() + (size_t)h * idim;
+                idx_rmsnorm(qh, L.qsa.idx_q_norm, idim, cfg.rms_eps);
+                idx_rope(qh, idim, position, cfg.rope_dim, cfg.rope_base);
+            }
+            std::vector<float> scores;
+            const float iscale = 1.0f / std::sqrt(float(idim));
+            score_index_pools(iq.data(), inh, idim, st.idx_pools.data(), n_pool,
+                             iscale, scores);
+            const int topk_cells = qsa_topk_override > 0 ? qsa_topk_override : cfg.indexer_top_k;
+            const int n_top = std::min(n_pool, topk_cells / kp);
+            std::vector<int> pools = select_top_pools(scores, n_top);
+            cells = build_selected_cells(n, kp, pools);
+            ++st.idx_queries;
+            st.idx_pools_total += (uint64_t)n_pool;
+            st.idx_selected_cells_total += (uint64_t)cells.size();
+
+            if (qsa_dump_on() && il < cfg.n_layer && qsa_dump_pos.count(position)) {
+                const std::string base = qsa_dump_dir + "/qsa_p" +
+                                         std::to_string(position) + "_L" + std::to_string(il) + "_";
+                auto wrf = [&](const std::string & suf, const float * d, size_t cnt) {
+                    FILE * f = std::fopen((base + suf).c_str(), "wb");
+                    if (f) { std::fwrite(d, sizeof(float), cnt, f); std::fclose(f); }
+                };
+                auto wri = [&](const std::string & suf, const int * d, size_t cnt) {
+                    FILE * f = std::fopen((base + suf).c_str(), "wb");
+                    if (f) { std::fwrite(d, sizeof(int), cnt, f); std::fclose(f); }
+                };
+                wrf("q.f32", iq.data(), iq.size());
+                wrf("pools_all.f32", st.idx_pools.data(), (size_t)n_pool * idim);
+                wrf("scores.f32", scores.data(), scores.size());
+                wri("pools_sel.i32", pools.data(), pools.size());
+                wri("cells.i32", cells.data(), cells.size());
+            }
+        } else {
+            cells.resize((size_t)n);
+            std::iota(cells.begin(), cells.end(), 0);
+        }
+
+        std::vector<float> attn((size_t)q_dim, 0.0f);
+        const float scale = 1.0f / std::sqrt(float(hd));
+        const int group = nq / nkv;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int h = 0; h < nq; ++h) {
+            const int kvh = h / group;
+            const float * q = qpacked.data() + (size_t)h * (2 * hd);
+            float * outh = attn.data() + (size_t)h * hd;
+            // Gate is applied with the engine's original fast sigmoid to keep
+            // the <=2048 path bit-identical to the validated dense kernel.
+            attend_head_sparse(q, st.k_cache.data(), st.v_cache.data(), kv_dim, kvh,
+                               cells, hd, scale, nullptr, outh);
+            const float * g = q + hd;
+            for (int d = 0; d < hd; ++d) outh[d] *= sigmoidf_fast(g[d]);
+        }
+        dump("kqv_out", il, attn.data(), attn.size());
+        std::vector<float> out((size_t)cfg.hidden);
+        matvec(*L.qsa.wo, attn.data(), out.data());
+        dump("linear_attn_out", il, out.data(), out.size());
+        return out;
+    }
+
+} // namespace si
