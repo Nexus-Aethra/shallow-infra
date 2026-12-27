@@ -109,7 +109,14 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         // H2D; this is one boundary wait per eviction, not a per-token sync).
         if (broker_.vram()) {
             const uint64_t compute_fence = be_->computeMarker();
-            if (compute_fence) be_->eventWaitCopy(compute_fence);
+            if (compute_fence && !be_->eventWaitCopy(compute_fence)) {
+                // Fail closed: if the copy stream cannot be ordered behind the
+                // compute marker, drain on the host instead of overwriting a
+                // slot the kernel may still be reading (W7-08).
+                if (!be_->eventSync(compute_fence))
+                    throw std::runtime_error(
+                        "ExpertCache: eviction compute fence wait failed");
+            }
             broker_.deactivate(vs.lease_gate);
             broker_.deactivate(vs.lease_up);
             broker_.deactivate(vs.lease_down);
