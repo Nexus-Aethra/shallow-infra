@@ -38,7 +38,9 @@ namespace si {
             "\"w2_kv_append\":%llu,\"w2_attention\":%llu,"
             "\"w3_gdn_steps\":%llu,\"w3_vec_ops\":%llu,"
             "\"w4_expert_plans\":%llu,\"w4_expert_launches\":%llu,"
-            "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu}",
+            "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu,"
+            "\"cpu_matvec_calls\":%llu,\"gpu_matvec_calls\":%llu,"
+            "\"gpu_matvec_counter\":\"w1_chain_matvec\"}",
             (unsigned long long)compute_ops,
             (unsigned long long)c.w1_matvec,
             (unsigned long long)c.w2_indexer_chunks,
@@ -50,12 +52,70 @@ namespace si {
             (unsigned long long)c.w4_expert_plans,
             (unsigned long long)c.w4_expert_launches,
             (unsigned long long)c.predictor_submits,
-            (unsigned long long)c.host_staging_bytes);
+            (unsigned long long)c.host_staging_bytes,
+            (unsigned long long)cpu_calls_total,
+            (unsigned long long)c.w1_matvec);
         return std::string(buf);
     }
 
     std::string Qwen4Engine::Impl::expert_stats_json() const {
-        if (!expert_mgr) return "{\"enabled\":false}";
+        if (runtime_ && runtime_->experts()) {
+            const ExpertCache & cache = *runtime_->experts();
+            const ExpertCache::GlobalStats es = cache.globalStats();
+            PredictorBridge::Stats ps{};
+            if (runtime_->predictor()) ps = runtime_->predictor()->stats();
+            const size_t total_slots =
+                cache.layerIds().size() * static_cast<size_t>(cache.config().slots_per_layer);
+            const uint64_t demand_total = es.demand_hits + es.demand_loads;
+            const uint64_t prefetch_total = es.prefetch_hits + es.prefetch_loads;
+            const double demand_hit_rate = demand_total
+                ? double(es.demand_hits) / double(demand_total) : 0.0;
+            const double prefetch_hit_rate = prefetch_total
+                ? double(es.prefetch_hits) / double(prefetch_total) : 0.0;
+            char buf[4096];
+            std::snprintf(buf, sizeof(buf),
+                "{\"enabled\":true,\"backend\":\"w4-expert-cache\","
+                "\"predictor\":\"runtime-bridge-topk-argmax+actual-feedback\","
+                "\"async_prefetch\":true,\"slots_per_layer\":%d,\"total_slots\":%zu,"
+                "\"gpu_bytes_used\":%llu,\"gpu_calls_total\":%llu,\"cpu_calls_total\":%llu,"
+                "\"prefetch_k\":%d,\"predictor_submits\":%llu,"
+                "\"cumulative\":{\"demand_hits\":%llu,\"demand_loads\":%llu,"
+                "\"demand_hit_rate\":%.4f,\"prefetch_hits\":%llu,\"prefetch_loads\":%llu,"
+                "\"prefetch_hit_rate\":%.4f,\"prefetch_dropped\":%llu,\"evictions\":%llu,"
+                "\"evicted_next_predicted\":%llu,\"h2d_bytes\":%llu,"
+                "\"slot_map_uploads\":%llu,\"assignment_uploads\":%llu,"
+                "\"device_bytes\":%llu},"
+                "\"predictor\":{\"submitted\":%llu,\"consumed\":%llu,\"published\":%llu,"
+                "\"compared\":%llu,\"hits\":%llu,\"prefetch_hits\":%llu,"
+                "\"prefetch_loads\":%llu,\"thread_running\":%s}}",
+                cache.config().slots_per_layer, total_slots,
+                (unsigned long long)(gpu ? gpu_bytes_used(gpu) : 0),
+                (unsigned long long)gpu_calls_total,
+                (unsigned long long)cpu_calls_total,
+                runtime_->predictor() ? runtime_->predictor()->config().predict_k : 0,
+                (unsigned long long)ps.submitted,
+                (unsigned long long)es.demand_hits,
+                (unsigned long long)es.demand_loads, demand_hit_rate,
+                (unsigned long long)es.prefetch_hits,
+                (unsigned long long)es.prefetch_loads, prefetch_hit_rate,
+                (unsigned long long)es.prefetch_dropped,
+                (unsigned long long)es.evictions,
+                (unsigned long long)es.evicted_next,
+                (unsigned long long)es.h2d_bytes,
+                (unsigned long long)es.slot_map_uploads,
+                (unsigned long long)es.assignment_uploads,
+                (unsigned long long)es.device_bytes,
+                (unsigned long long)ps.submitted,
+                (unsigned long long)ps.consumed,
+                (unsigned long long)ps.published,
+                (unsigned long long)ps.compared,
+                (unsigned long long)ps.hits,
+                (unsigned long long)es.prefetch_hits,
+                (unsigned long long)es.prefetch_loads,
+                ps.thread_running ? "true" : "false");
+            return std::string(buf);
+        }
+        if (!expert_mgr) return "{\"enabled\":false,\"backend\":\"legacy-reference\"}";
         const ParamManagerState s = expert_mgr->state();
         const ExpertStepReport & lr = expert_mgr->last_report();
         const uint64_t demand_total = cum_demand_hits + cum_demand_loads;
@@ -104,19 +164,27 @@ namespace si {
 
     std::string Qwen4Engine::Impl::qsa_stats_json() const {
         uint64_t queries = 0, cells = 0, pools = 0;
+        uint64_t pools_available = 0, dense_queries = 0, sparse_queries = 0;
         for (const auto & q : qsa_states) {
             queries += q.idx_queries;
             cells += q.idx_selected_cells_total;
             pools += q.idx_pools_total;
+            pools_available += q.idx_pools_available_total;
+            dense_queries += q.idx_dense_fast_queries;
+            sparse_queries += q.idx_sparse_select_queries;
         }
         const int eff_topk = qsa_topk_override > 0 ? qsa_topk_override : cfg.indexer_top_k;
-        char buf[512];
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
             "{\"indexer_layers\":%zu,\"queries\":%llu,\"pools_scored\":%llu,"
-            "\"cells_selected\":%llu,\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d,"
-            "\"top_k_override\":%d}",
+            "\"pools_available\":%llu,\"cells_selected\":%llu,"
+            "\"dense_fast_queries\":%llu,\"sparse_select_queries\":%llu,"
+            "\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d,"
+            "\"top_k_override\":%d,\"indexer_mode\":\"gpu-projected-with-dense-fast-path\"}",
             qsa_states.size(), (unsigned long long)queries, (unsigned long long)pools,
-            (unsigned long long)cells, queries ? double(cells) / double(queries) : 0.0,
+            (unsigned long long)pools_available, (unsigned long long)cells,
+            (unsigned long long)dense_queries, (unsigned long long)sparse_queries,
+            queries ? double(cells) / double(queries) : 0.0,
             eff_topk, qsa_topk_override);
         return std::string(buf);
     }

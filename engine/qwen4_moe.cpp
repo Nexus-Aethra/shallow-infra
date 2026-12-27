@@ -120,9 +120,8 @@ namespace si {
         const std::vector<uint16_t> * predicted = nullptr;
         std::vector<uint16_t> forecast;
         if (predictor) {
-            predictor->submitHostProbs(static_cast<uint64_t>(pos), il,
-                                      probs.data(), cfg.n_experts);
-            ++chain->counters().predictor_submits;
+            // Capture the prior token's published forecast before feeding this
+            // token's router probabilities to the asynchronous sidecar.
             if (predictor->latestLayer(il, forecast)) {
                 bool valid = forecast.size() <= static_cast<size_t>(cfg.n_experts_used) * 2;
                 for (uint16_t e : forecast) {
@@ -131,6 +130,12 @@ namespace si {
                 if (valid) predicted = &forecast;
                 else forecast.clear();
             }
+            // Actual route is known here; evaluate the prior forecast and then
+            // publish current probs for the next token's prediction.
+            predictor->evaluateActualExperts(il, current, predicted);
+            predictor->submitHostProbs(static_cast<uint64_t>(pos), il,
+                                      probs.data(), cfg.n_experts);
+            ++chain->counters().predictor_submits;
         }
 
         const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
@@ -178,6 +183,21 @@ namespace si {
         const int topk = cfg.n_experts_used;
         const int ff = cfg.expert_ff;
 
+        const bool use_w4 = runtime_ && chain && runtime_->experts() &&
+                            il >= 0 && il < cfg.n_layer;
+        if (use_w4) {
+            // Production W3/W4 path: GPU router and GPU routed/shared experts
+            // only.  The retained CPU router below is fallback/reference code and
+            // must not run alongside the GPU router on the hot path.
+            const W3Route route = moe_route_w3(L);
+            std::vector<float> out = run_w4_routed_experts(
+                L, il, route.experts, route.weights, route.probs);
+            out = run_w3_shared_expert(L, out);
+            dump("ffn_moe_out", il, out.data(), out.size());
+            dump("ffn_out", il, out.data(), out.size());
+            return out;
+        }
+
         std::vector<float> logits_r((size_t)n_exp);
         matvec(*L.moe.router, cur_.data(), logits_r.data());
         float mx = *std::max_element(logits_r.begin(), logits_r.end());
@@ -204,12 +224,6 @@ namespace si {
 
         std::vector<float> out;
         bool routed_done = false;
-        if (runtime_ && chain && runtime_->experts() && il >= 0 && il < cfg.n_layer) {
-            const W3Route route = moe_route_w3(L);
-            out = run_w4_routed_experts(L, il, route.experts, route.weights, route.probs);
-            out = run_w3_shared_expert(L, out);
-            routed_done = true;
-        }
 
         // Prediction-driven dynamic expert slot admission for this layer.
         // The manager decides pin/demand/prefetch/eviction; we execute its copy

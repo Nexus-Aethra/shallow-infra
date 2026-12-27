@@ -55,8 +55,9 @@ struct GpuHandle {
     GpuBackendStats stats;
 
     // Growable device scratch for gpu_moe_grouped when ff*4 exceeds the
-    // per-block shared-memory budget.  A TestScratch lease registered in `leases`
-    // for accounting and cleanup.  All use is stream-ordered on compute_stream.
+    // per-block shared-memory budget.  A WorkspaceActivations lease is
+    // registered in `leases` for accounting and cleanup.  All use is
+    // stream-ordered on compute_stream.
     void * moe_scratch = nullptr;
     size_t moe_scratch_cap = 0;
 };
@@ -144,24 +145,35 @@ GpuHandle * gpu_create_hip(char * err, size_t err_cap) {
     return h;
 }
 
+size_t gpu_poll_reap_ready(GpuHandle * h) {
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (!h || vm == nullptr) return 0;
+    return vm->poll_reap([h](uint64_t event) { return gpu_event_ready(h, event); });
+}
+
 void gpu_destroy(GpuHandle * h) {
     if (!h) return;
-    // Best-effort drain so in-flight work does not touch freed leases.
+    // Drain both streams before releasing leases.  The fence-aware poll below
+    // still queries event completion; this makes shutdown deterministic without
+    // bypassing the VramManager fence contract.
     if (h->compute_stream) (void)si_hip_gfx906_stream_sync(h->compute_stream);
     if (h->copy_stream) (void)si_hip_gfx906_stream_sync(h->copy_stream);
-    for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
-    h->events.clear();
 
     // Release any leases still tracked by this handle (user buffers, workspace,
-    // MoE scratch).  Streams are drained above, so immediate reap is safe.
-    // The process/engine-owned VramManager itself is NOT shut down here: W5 owns
-    // its lifetime and other handles may still be alive.
-    sm::VramManager & vm = *gpu_get_vram_manager();
-    for (auto & kv : h->leases) vm.release(kv.second.id);
-    vm.poll_reap(nullptr);
+    // MoE scratch).  Streams are drained above, but reap through the same
+    // event-ready predicate used by allocation-pressure paths.
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (vm != nullptr) {
+        for (auto & kv : h->leases) vm->release(kv.second.id);
+        gpu_poll_reap_ready(h);
+        vm->reap_all();
+    }
     h->leases.clear();
     h->moe_scratch = nullptr;
     h->moe_scratch_cap = 0;
+
+    for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
+    h->events.clear();
 
     if (h->copy_stream) (void)si_hip_gfx906_stream_destroy(h->copy_stream);
     if (h->compute_stream) (void)si_hip_gfx906_stream_destroy(h->compute_stream);
@@ -183,23 +195,41 @@ bool gpu_copy_sync(GpuHandle * h) {
     return si_hip_gfx906_stream_sync(h->copy_stream) == 0;
 }
 
-// Lease-backed allocation for a specific Purpose (workspace arena).
-static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purpose) {
+// Lease-backed allocation for a specific Purpose (workspace arena).  When
+// pool_name is supplied, bind to that named formal pool; otherwise use the
+// manager's first pool matching purpose.
+static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purpose,
+                                  const char * pool_name = nullptr) {
     if (!h || nbytes == 0) return nullptr;
     sm::VramManager * vm = gpu_get_vram_manager();
     if (vm == nullptr) return nullptr;
-    uint64_t lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
-    if (lease_id == 0) {
-        // Reclaim retired leases only on allocation pressure, rather than
-        // scanning the lease table on every compatibility free().
-        vm->poll_reap(nullptr);
-        lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+
+    auto allocate = [&](uint64_t & lease_id) -> bool {
+        if (pool_name != nullptr) {
+            const int pool_index = vm->find_pool(pool_name);
+            if (pool_index < 0) return false;
+            lease_id = vm->alloc_in_pool(static_cast<uint32_t>(pool_index),
+                                         sm::Owner::DeviceBackend, purpose,
+                                         0, nbytes, 256);
+        } else {
+            lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+        }
+        return lease_id != 0;
+    };
+
+    uint64_t lease_id = 0;
+    if (!allocate(lease_id)) {
+        // Reclaim only fence-ready retired leases on allocation pressure.
+        // Passing nullptr would treat a pending W4 copy/compute fence as ready
+        // and could recycle memory still used by an in-flight kernel.
+        gpu_poll_reap_ready(h);
+        (void)allocate(lease_id);
     }
     if (lease_id == 0) return nullptr;
     sm::Lease lease;
     if (!vm->lease_info(lease_id, &lease) || lease.ptr == nullptr) {
         vm->release(lease_id);
-        vm->poll_reap(nullptr);
+        gpu_poll_reap_ready(h);
         return nullptr;
     }
     account_alloc(h, lease.ptr, lease_id, lease.bytes);
@@ -208,10 +238,15 @@ static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purp
 
 void * gpu_alloc(GpuHandle * h, size_t nbytes) {
     if (!h || nbytes == 0) return nullptr;
-    // Prefer the explicit compatibility/test arena.  Production ModelSpec
-    // plans also provide workspace/staging arenas; use them for small generic
-    // device buffers when the transitional TestScratch pool is absent.
-    void * dev = alloc_lease_purpose(h, nbytes, sm::Purpose::TestScratch);
+    // Production compatibility allocations use formal activation workspace /
+    // upload-staging pools.  The memory test lane owns its separate test-only
+    // purpose and is intentionally absent from the engine/plugin lane.
+    // The ModelSpec plan also creates a small general workspace pool.  The
+    // named w5_compat_scratch arena is the production compatibility lane for
+    // the current host-staging runner; both are formal WorkspaceActivations
+    // pools.  UploadStaging is the final formal fallback.
+    void * dev = alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations,
+                                     "w5_compat_scratch");
     if (dev == nullptr)
         dev = alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations);
     if (dev == nullptr)

@@ -318,16 +318,27 @@ void PredictorBridge::stop() {
 // ---------------------------------------------------------------------------
 // Feedback / stats
 // ---------------------------------------------------------------------------
-void PredictorBridge::noteActualExperts(int layer, const std::vector<uint16_t> & actual) {
+void PredictorBridge::evaluateActualExperts(
+        int layer, const std::vector<uint16_t> & actual,
+        const std::vector<uint16_t> * forecast) {
     std::vector<uint16_t> predicted;
-    slots_.getLayer(layer, predicted);
-    std::set<uint16_t> pset(predicted.begin(), predicted.end());
+    if (forecast == nullptr) {
+        if (!slots_.getLayer(layer, predicted)) return;
+        forecast = &predicted;
+    }
+    if (forecast->empty() || actual.empty()) return;
+
+    std::set<uint16_t> pset(forecast->begin(), forecast->end());
     uint64_t inter = 0;
     for (uint16_t e : actual)
         if (pset.count(e)) ++inter;
     std::lock_guard<std::mutex> lk(stats_mtx_);
     stats_.hits += inter;
     stats_.compared += actual.size();
+}
+
+void PredictorBridge::noteActualExperts(int layer, const std::vector<uint16_t> & actual) {
+    evaluateActualExperts(layer, actual, nullptr);
 }
 
 int PredictorBridge::ringOccupancy() const {

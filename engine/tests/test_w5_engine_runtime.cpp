@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -210,12 +211,84 @@ void test_w4_cow(EngineRuntime & rt) {
                 stats.live_leases, stats.used_bytes, stats.peak_bytes);
 }
 
+void test_fence_aware_reap(EngineRuntime & rt) {
+    std::printf("== F-FINAL-02 allocation-pressure reap respects event fences ==\n");
+    GpuHandle * h = rt.gpu();
+    auto & vm = rt.manager();
+    check(h != nullptr, "fence test has GpuHandle");
+    if (!h) return;
+
+    std::vector<uint64_t> workspace_leases;
+    std::vector<uint64_t> staging_leases;
+    constexpr size_t kAllocBytes = 4096;
+    for (;;) {
+        const uint64_t id = vm.alloc(mem::Owner::DeviceBackend,
+                                     mem::Purpose::WorkspaceActivations,
+                                     0, kAllocBytes, 256);
+        if (id == 0) break;
+        workspace_leases.push_back(id);
+    }
+    for (;;) {
+        const uint64_t id = vm.alloc(mem::Owner::DeviceBackend,
+                                     mem::Purpose::UploadStaging,
+                                     0, kAllocBytes, 256);
+        if (id == 0) break;
+        staging_leases.push_back(id);
+    }
+    check(workspace_leases.size() >= 2 && staging_leases.size() >= 1,
+          "fence test fills formal workspace/staging pools");
+    if (workspace_leases.size() < 2 || staging_leases.empty()) return;
+
+    const uint64_t pending_id = workspace_leases.back();
+    const uint64_t ready_id = workspace_leases[workspace_leases.size() - 2];
+    const uint64_t unknown_event = std::numeric_limits<uint64_t>::max();
+    check(vm.release_after(pending_id, unknown_event),
+          "retire a workspace lease behind an event unknown to this handle");
+    check(!vm.lease_valid(pending_id), "pending-fence lease is retired but not live");
+
+    check(gpu_poll_reap_ready(h) == 0,
+          "gpu_poll_reap_ready does not reap an event that is not ready");
+    mem::Lease lease{};
+    check(vm.lease_info(pending_id, &lease),
+          "pending-fence lease remains queryable after poll");
+
+    // This drives the allocation-failure retry path in gpu_alloc(): both formal
+    // pools are full, and the only retired lease still has an unready fence.
+    void * failed = gpu_alloc(h, kAllocBytes);
+    check(failed == nullptr, "allocation pressure does not recycle fenced lease");
+    if (failed) gpu_free(h, failed, kAllocBytes);
+    check(vm.lease_info(pending_id, &lease),
+          "fenced lease remains after gpu_alloc failure retry");
+
+    const uint64_t ready_event = gpu_compute_marker(h);
+    check(ready_event != 0 && gpu_compute_sync(h), "record and complete a real event");
+    check(gpu_event_ready(h, ready_event), "real completed event reports ready");
+    check(vm.release_after(ready_id, ready_event),
+          "retire a second lease behind the completed event");
+    const size_t reaped = gpu_poll_reap_ready(h);
+    check(reaped >= 1, "gpu_poll_reap_ready reaps fence-ready lease");
+    check(!vm.lease_info(ready_id, nullptr), "ready-fence lease is discarded after reap");
+    check(vm.lease_info(pending_id, &lease),
+          "unready-fence lease is still retained after ready-event reap");
+
+    // The process/runtime shutdown owns final pool destruction; release the
+    // remaining fenceless test allocations where possible to keep stats tidy.
+    for (uint64_t id : workspace_leases) {
+        if (id != pending_id && id != ready_id && vm.lease_valid(id)) vm.release(id);
+    }
+    for (uint64_t id : staging_leases) {
+        if (vm.lease_valid(id)) vm.release(id);
+    }
+    vm.poll_reap([](uint64_t) { return false; });
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
     const std::string config_dir = argc > 1 ? argv[1] : "configs";
     const std::string spec_path = config_dir + "/tiny-synth.json";
-    // The synthetic test does not use the retained qwen4.cpp legacy arena.
+    // The synthetic test does not need the production compatibility arena.
+    ::setenv("SI_W5_COMPAT_WORKSPACE_MB", "0", 1);
     ::setenv("SI_W5_COMPAT_SCRATCH_MB", "0", 1);
 
     EngineRuntimeOptions opts;
@@ -244,6 +317,7 @@ int main(int argc, char ** argv) {
     test_w3_rmsnorm(rt);
     test_chain_logits(rt);
     test_w4_cow(rt);
+    test_fence_aware_reap(rt);
 
     rt.poll();
     std::printf("%s\n", rt.statsJson().c_str());

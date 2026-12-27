@@ -3,7 +3,6 @@
 #include "qwen4.hpp"
 #include "engine_runtime.hpp"
 #include "gpu.hpp"
-#include "gpu_legacy_compat.hpp"
 #include "gpu_gdn.hpp"
 #include "gpu_vec.hpp"
 #include "gpu_qsa_attention.hpp"
@@ -119,6 +118,9 @@ struct Qwen4Engine::Impl {
         uint64_t idx_queries = 0;
         uint64_t idx_selected_cells_total = 0;
         uint64_t idx_pools_total = 0;
+        uint64_t idx_pools_available_total = 0;
+        uint64_t idx_dense_fast_queries = 0;
+        uint64_t idx_sparse_select_queries = 0;
     };
 
     const GgufModel & model;
