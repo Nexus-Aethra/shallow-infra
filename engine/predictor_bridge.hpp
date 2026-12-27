@@ -227,7 +227,14 @@ private:
         int32_t reserved = 0;
         uint64_t event = 0;
         uint64_t submit_ns = 0;
-        std::atomic<uint32_t> state{0}; // 0 free, 1 copy in flight, 2 ready
+        // Publication state (SPSC).  0 = free / reusable; 1 = claimed by the
+        // producer while d2hAsync() is being enqueued (NOT published, the
+        // consumer must not read event/payload); 2 = Ready.  The producer
+        // release-stores 2 only AFTER d2hAsync() has enqueued the D2H memcpy
+        // and recorded its completion event on the copy stream; the consumer
+        // acquire-loads 2 before touching event/payload and polls the event
+        // non-blockingly.  See PredictorBridge::submitAsync/processReadySlots.
+        std::atomic<uint32_t> state{0};
     };
 
     PredictorConfig cfg_;

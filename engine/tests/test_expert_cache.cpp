@@ -599,6 +599,56 @@ void gpu_smoke() {
     std::printf("W4_GPU_SMOKE: OK\n");
 }
 
+// W7-Predictor (d): separate planning-time prediction_hits from strict
+// lifecycle prefetch_hits; prefetch_loads counts real prefetch H2D submissions.
+void test_prefetch_hit_vs_prediction_semantics() {
+    std::shared_ptr<ICopyBackend> mock = make_mock_copy_backend();
+    ExpertCacheConfig cfg = makeCfg(6);
+    ExpertCache cache(cfg, mock);
+    HostTier tier = makeTier(cache, 12);
+    cache.setHostSource(0, tier.src);
+
+    // Step 1: demand {1,2,3}; predicted {4} is missing outside the current set
+    // and must be prefetch-loaded (provenance demand=false).
+    std::vector<uint16_t> pred1{4};
+    LayerExpertPlan p1 = cache.planLayer(0, {1, 2, 3}, &pred1);
+    W4_CHECK_EQ(p1.demand_loads, size_t(3));
+    W4_CHECK_EQ(p1.prefetch_loads, size_t(1));
+    W4_CHECK_EQ(p1.prediction_hits, size_t(0));
+    W4_CHECK_EQ(p1.prefetch_hits, size_t(0));
+    W4_CHECK(cache.poll(0));
+    cache.endStep();
+
+    // Step 2: demand includes expert 4 whose resident generation came from the
+    // prefetch path -> exactly one strict prefetch_hit (one-shot provenance).
+    // Prediction {3,5}: 3 already resident => prediction_hit; 5 missing => load.
+    std::vector<uint16_t> pred2{3, 5};
+    LayerExpertPlan p2 = cache.planLayer(0, {4, 1, 2}, &pred2);
+    W4_CHECK_EQ(p2.demand_loads, size_t(0));
+    W4_CHECK_EQ(p2.prefetch_hits, size_t(1));
+    W4_CHECK_EQ(p2.prediction_hits, size_t(1));
+    W4_CHECK_EQ(p2.prefetch_loads, size_t(1));
+    W4_CHECK(cache.poll(0));
+    cache.endStep();
+
+    // Step 3: same demand again; provenance flipped to demand at admission, so
+    // the same resident expert must not produce a second strict prefetch_hit.
+    LayerExpertPlan p3 = cache.planLayer(0, {4, 1, 2}, nullptr);
+    W4_CHECK_EQ(p3.prefetch_hits, size_t(0));
+    W4_CHECK(cache.poll(0));
+    cache.endStep();
+
+    ExpertCache::GlobalStats g = cache.globalStats();
+    W4_CHECK_EQ(g.prefetch_loads, uint64_t(2));
+    W4_CHECK_EQ(g.prefetch_hits, uint64_t(1));
+    W4_CHECK_EQ(g.prediction_hits, uint64_t(1));
+    W4_CHECK(g.prefetch_hits <= g.prefetch_loads);
+    // Planning funnel: prediction_hits(1) + loads(2) + dropped(0) == 3
+    // predicted non-current candidates across the two prediction plans.
+    W4_CHECK_EQ(g.prediction_hits + g.prefetch_loads + g.prefetch_dropped,
+               uint64_t(3));
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -608,6 +658,7 @@ int main(int argc, char ** argv) {
     test_strict_protection_and_skip();
     test_assignments_and_args();
     test_slot_map_double_buffer_inflight();
+    test_prefetch_hit_vs_prediction_semantics();
     if (const char * g = std::getenv("W4_GPU_TEST")) {
         if (g[0] == '1') gpu_smoke();
     }

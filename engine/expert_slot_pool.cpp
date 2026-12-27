@@ -641,6 +641,7 @@ ExpertCache::GlobalStats ExpertCache::globalStats() const {
         g.demand_loads += s.demand_loads;
         g.prefetch_hits += s.prefetch_hits;
         g.prefetch_loads += s.prefetch_loads;
+        g.prediction_hits += s.prediction_hits;
         g.evictions += s.evictions;
         g.evicted_next += s.evicted_next;
         g.skipped += s.skipped;

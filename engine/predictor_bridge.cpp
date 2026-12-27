@@ -96,10 +96,35 @@ PredictorBridge::PredictorBridge(PredictorConfig cfg,
 }
 
 PredictorBridge::~PredictorBridge() {
+    // 1) Stop and join the sidecar consumer first so no thread queries/releases
+    //    ring events or touches the payload below.  stop() performs one final
+    //    drain iteration before joining.
     stop();
+
+    // 2) Wait for every D2H copy still owned by a ring slot, then release its
+    //    event.  A slot may be state=2 with a pending event (consumer broke on
+    //    eventReady()==false) or state=1 if submission was interrupted; the
+    //    event handle is the authoritative record of the enqueued copy.
     for (int i = 0; i < cfg_.ring_slots; ++i) {
         RingSlot * s = slotAt(i);
-        if (s->event) be_->eventRelease(s->event);
+        if (s->event != 0) {
+            be_->eventSync(s->event); // host wait: teardown path only, never hot
+            be_->eventRelease(s->event);
+            s->event = 0;
+        }
+    }
+
+    // 3) Belt-and-braces: drain the shared copy stream before ring_storage_ is
+    //    freed (members destruct after this body).  This also covers a copy
+    //    whose event was already released by the consumer; stream completion
+    //    guarantees no DMA can still write into the ring buffer.  The backend
+    //    is shared with ExpertCache/PageManager, but at runtime teardown no
+    //    producer is issuing copies; the sync only waits for in-flight work.
+    be_->copySync();
+
+    // 4) Placement-destroy the slots; ring_storage_ then frees the host memory.
+    for (int i = 0; i < cfg_.ring_slots; ++i) {
+        RingSlot * s = slotAt(i);
         s->~RingSlot();
     }
 }
@@ -154,16 +179,30 @@ uint64_t PredictorBridge::submitAsync(uint64_t token_idx, int layer,
     s->dtype = dtype;
     s->event = 0;
     s->submit_ns = nowNs();
+    // Claim the slot (state=1) before enqueuing the copy.  head_ is not
+    // advanced yet, so the consumer cannot reach this slot via [tail_,head_);
+    // state=1 additionally tells any observer "submission in progress".
     s->state.store(1, std::memory_order_release);
 
+    // d2hAsync() enqueues the memcpy on the dedicated copy stream and records
+    // `ev` on that SAME stream after the copy, so event-ready implies the
+    // payload is fully written.  Only after the copy is submitted and the
+    // event handle is written do we publish Ready (state=2) with release
+    // semantics.  The release store happens-after the plain event write, and
+    // the consumer's acquire load of state==2 makes both event and payload
+    // visible; the stream/event ordering then covers DMA completion.  This
+    // closes the old window where state=1 was published before the event
+    // existed and the consumer could skip the wait and read a torn D2H payload.
     const uint64_t ev = be_->d2hAsync(payload, probs_dev, bytes);
     if (!ev) {
+        s->event = 0;
         s->state.store(0, std::memory_order_release);
         std::lock_guard<std::mutex> lk(stats_mtx_);
         ++stats_.dropped;
         return 0;
     }
     s->event = ev;
+    s->state.store(2, std::memory_order_release);
     head_.store(h + 1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(stats_mtx_);
@@ -215,17 +254,22 @@ void PredictorBridge::processReadySlots() {
     const uint64_t h = head_.load(std::memory_order_acquire);
     while (t < h) {
         RingSlot * s = slotAt(t);
-        uint32_t st = s->state.load(std::memory_order_acquire);
-        if (st == 1) {
-            if (s->event && !be_->eventReady(s->event)) break; // in order
-            if (s->event) {
-                be_->eventRelease(s->event);
-                s->event = 0;
-            }
-            s->state.store(2, std::memory_order_release);
-            st = 2;
-        }
+        // Acquire pairs with the producer's release publish of state==2, which
+        // is only stored after d2hAsync() returned and s->event was written.
+        // A slot still at 0/1 is not published yet (or the producer failed and
+        // reset it); stop at this index to preserve SPSC in-order processing.
+        const uint32_t st = s->state.load(std::memory_order_acquire);
         if (st != 2) break;
+
+        // Non-blocking completion poll on the copy-stream event.  The event is
+        // recorded after the D2H memcpy on the same stream, so ready means the
+        // payload is stable.  If it is not ready yet, leave the slot and retry
+        // on the next sidecar iteration (no host block on the inference path).
+        if (s->event != 0) {
+            if (!be_->eventReady(s->event)) break; // in order, retry later
+            be_->eventRelease(s->event);
+            s->event = 0;
+        }
 
         std::vector<float> probs(s->n_experts);
         const uint8_t * payload = reinterpret_cast<const uint8_t *>(s) + sizeof(RingSlot);
