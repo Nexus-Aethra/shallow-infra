@@ -10,108 +10,107 @@
 原五条硬规则：
 
 1. **唯一物理分配点**：engine primary 进程内唯一 `si::VramManager` 做统一所有权/账本管理；只有物理内存后端（`gfx906_memory.cpp`，见 §2）可调 `hipMalloc` / `hipFree` / `hipMemGetInfo`。模块/插件/内核/测试不得直接 hip 分配，只能通过 `VramManager` 的 lease/ticket API 申请并标注 owner/purpose/session/generation。
-2. **启动预分配 arena/slab 池**：按 `ModelSpec` 与实际 **16GB HBM** 预算（总 `17163091968 B` = 15.984 GiB，空闲基线 `97353728 B`，可用约 **15.493 GiB**；用 `hipMemGetInfo` / `rocm-smi --showmeminfo vram` 现场取值；禁止用 `rocm-smi --showproductname` 的 "32GB" SKU 误标）预分配池：StaticWeights、ExpertSlotPool、QsaKvPages、GdnStateSlots、IndexerCache、WorkspaceActivations、MtpTentative（+ UploadStaging、TestScratch）。热路径只拿 `device ptr+offset+size`（`VramLease.ptr`）直接给 kernel，不做每 token/每层分配，不做管理器 RPC。
+2. **启动预分配 arena/slab 池**：按 `ModelSpec` 与实际 **16GB HBM** 预算（总 `17163091968 B` = 15.984 GiB，空闲基线 `97353728 B`，可用约 **15.493 GiB**；用 `hipMemGetInfo` / `rocm-smi --showmeminfo vram` 现场取值；禁止用 `rocm-smi --showproductname` 的 "32GB" SKU 误标）预分配池：StaticWeights、ExpertSlotPool、KVCachePages、GdnStateSlots、IndexerCache、WorkspaceActivations、MtpTentative（+ UploadStaging、TestScratch）。热路径只拿 `device ptr+offset+size`（`VramLease.ptr`）直接给 kernel，不做每 token/每层分配，不做管理器 RPC。
 3. **控制面统一、数据面直连**：metadata/tag/配额/延迟回收只在 host 侧；alloc/free 只发生在 session 创建、页分配、专家装载等低频点；释放等 event/fence，支持 pin/refcount/generation。
 4. **分配器与淘汰策略分离**：`VramManager` 管物理池/配额/生命周期/统计；`ExpertSlotManager`(W4 `ExpertCache`)/`PageManager`/`SessionManager` 决定预取、准入与淘汰。
 5. **跨进程插件组不做默认共享 HBM**：首版 GPU 热路径在 engine 主组（单进程）；未来跨组需显式静态分区 + IPC 验证；禁止 per-step 中央显存服务。
 
-落地形态（用户 2026-12-27 决定，必须遵守）：
+落地形态（用户 2026-12-27 决定，必须遵守；已收紧为“独立模型无关、后端无关 memory 模块库，但不新增 Clevis 插件”）：
 
-6. **不新开独立 Clevis 插件，也不把 VramManager 整体塞进单一后端插件**。两层落地：
-   - **逻辑 `VramManager`**（所有权账本、pool/slab、Block/Lease/generation、配额、迁移 ticket、Residency 状态机、统计、与 ExpertSlotManager/PageManager/SessionManager 对接）是 **engine core 的模型无关 memory 模块**，位于 `engine/memory/` 独立文件，随 standalone engine 和 `shallow-infra-qwen4-core` 插件静态编译；
-   - **物理 HBM 分配/释放、`hipMemGetInfo`、copy stream/event、H2D/D2H 迁移**由现有 `shallow-infra-backend-hip-gfx906` helper 内的独立 `gfx906_memory.cpp` 提供 **C ABI**（`gfx906_memory_abi.h`）；engine 的 `gpu_hip.cpp` 只做薄封装；禁止其它模块直接 `hipMalloc/hipFree`。
-7. **bundle 仍保持现有两个插件**（`shallow-infra-backend-hip-gfx906` + `shallow-infra-qwen4-core`），不新增第三个插件。`shallow-infra-qwen4-core` 的 `EngineRuntime` 持有 `VramManager` 实例；后续 RPC 只做控制面查询/配置，热路径直达 device pointer。
-8. **后端插件保持模型无关**，只提供设备物理能力；Session/Expert/KV 策略只在 engine 层。
+6. **独立复用库 `shallow-infra-memory`**（代码/ABI 边界，不作为 Clevis 插件）：位于顶层 **`memory/`** 目录，独立可复用目标 `libshallow_infra_memory.a`（`memory/build_memory.sh`）。含 `VramManager`、pool/slab、Block/Lease/generation、迁移 ticket、配额/统计、Residency 状态机；**只依赖抽象 `IMemoryBackend`（alloc/free/copy/event/mem_info）和 `PoolSpec/StateLayout` 描述**，不 include 任何模型常量（Qwen4 等），不 include HIP 头。
+7. **后端实现可替换**：`shallow-infra-backend-hip-gfx906` 在 `gfx906_memory.cpp` 中实现 `IMemoryBackend` 物理层并导出 C 工厂 `si_hip_gfx906_memory_backend()`（`gfx906_memory_abi.h`，同时提供 alloc/free/copy/stream/event/mem_info 底层 C ABI）；换卡/换后端只需新增或替换一个 backend 实现，`memory/` 库与模型插件不变。engine `gpu_hip.cpp` 只做薄封装；其它模块禁止直接 `hipMalloc/hipFree`。
+8. **模型侧只管配置**：模型侧只提供 `ModelConfig`/`StateLayout`（Qwen4 preset 在 `configs/qwen4-35b-a3b.json`，非 Qwen4 合成配置 `configs/tiny-synth.json`）；`shallow-infra-qwen4-core`、未来其它模型插件与 standalone engine 都链接**同一个 `shallow-infra-memory` 库**，并共享 `EngineRuntime` 持有的 manager 句柄/lease id。Session/Expert/KV 策略只在 engine/模型适配层，不进后端插件。
+9. **bundle 仍保持现有两个 Clevis 插件**（backend-hip-gfx906 + qwen4-core），**不新增第三个插件**。独立库是同进程直接调用：零 RPC、零热路径开销（热路径 kernel 直达 device pointer；后续 RPC 若存在只做控制面统计/配置查询）。若未来确实需要把 memory 独立部署成插件，只作为控制面服务，**不接管热路径**。
 
-## 2. 两层架构与文件布局
+## 2. 架构与文件布局
 
 ```
-engine/memory/                       # 逻辑层：模型无关 engine-core memory 模块（无 HIP 头）
-  vram_types.hpp                     # VramPurpose/Owner/PoolKind/ResidencyState、VramPlatform、
-                                     # VramPoolSpec/BudgetPlan/Lease/PoolStats/Stats、HostBacking
-  vram_manager.hpp                   # VramManager 类声明（冻结接口）
-  vram_manager.cpp                   # host 侧核心：池/lease/对齐/合并/refcount/fence 回收/
-                                     # Residency 状态机/迁移 ticket/generation/统计
-  vram_platform_helper.hpp/.cpp      # VramPlatform hooks -> gfx906_memory C ABI（纯 C++17）
-engine/gpu_hip.cpp                   # 薄封装：DeviceBackend v2，仅调用 gfx906_memory C ABI（无 hip* 调用）
-engine/gpu_matmul_ops.cpp            # W1：gpu_matmul / gpu_moe_grouped 调度（经 DeviceBackend）
-engine/tests/test_vram_manager.cpp   # 56 checks（池/lease/预算/fence 回收/reuse generation）
-engine/tests/test_vram_residency.cpp # 55 checks（Residency 迁移/commit/rollback/pin/evict/reload）
+memory/                                  # 独立库 shallow-infra-memory（模型无关/后端无关；无 HIP 头）
+  include/shallow_infra/memory/
+    types.hpp                            # Purpose/Owner/PoolKind/ResidencyState、PoolSpec、BudgetPlan、
+                                         # StateLayout(Entry)、Lease、PoolStats、Stats、HostBacking
+    backend.hpp                          # 抽象 IMemoryBackend（device_alloc/free、memory_info、
+                                         # host_alloc/free、h2d/d2h/d2d/memset、stream_*、event_*）
+    vram_manager.hpp                     # VramManager 类声明（冻结接口；namespace si::memory）
+  src/vram_manager.cpp                   # host 侧核心：池/lease/对齐/合并/refcount/fence 回收/
+                                         # 状态机/迁移 ticket/generation/统计（仅依赖 IMemoryBackend）
+  tests/{fake_backend.hpp,test_vram_manager.cpp,test_vram_residency.cpp,run_tests.sh}
+  build_memory.sh                        # -> build/libshallow_infra_memory.a
+  README.md
+engine/gpu_hip.cpp                       # 薄封装：DeviceBackend v2，仅经 gfx906_memory C ABI（无 hip* 调用）
+engine/gpu_matmul_ops.cpp                # W1：gpu_matmul / gpu_moe_grouped 调度
 plugins/shallow-infra-backend-hip-gfx906/cpp/
-  gfx906_memory_abi.h                # 冻结 C ABI：mem_alloc/free/info、host_alloc/free、h2d/d2h/d2d/memset、
-                                     # stream_create/destroy/sync/wait_event/device_sync、event_*
-  gfx906_memory.cpp                  # W1 实现：全栈唯一 hipMalloc/hipFree/hipMemGetInfo/hipHostMalloc/
-                                     # copy stream/event/H2D/D2H 调用点（编译进 helper .so）
-  gfx906_gemm*/gfx906_qsa*/...       # 各 kernel 家族（模型无关，只收 device 指针与运行时 shape）
+  gfx906_memory_abi.h                    # 冻结 C ABI：si_hip_gfx906_memory_backend() + mem_*/stream_*/event_*
+  gfx906_memory.cpp                      # W1 实现：IMemoryBackend + C ABI；全栈唯一 hipMalloc/hipFree/
+                                         # hipMemGetInfo/hipHostMalloc/copy/stream/event 调用点
+  gfx906_gemm*/gfx906_qsa*/...           # kernel 家族（模型无关，只收 device 指针与运行时 shape）
 plugins/shallow-infra-qwen4-core/
-  cpp/clevis_plugin_entry.cpp        # EngineRuntime 持有 VramManager 实例（W5 接入）
-  build_clevis_plugin.sh             # 已加：静态编译 engine/memory/*.cpp 并链接入 .so
-engine/build_engine.sh               # 已加：编译 engine/memory/*.cpp（g++；gpu_hip.cpp 用 hipcc）
+  cpp/clevis_plugin_entry.cpp            # EngineRuntime 持有 VramManager 实例/句柄（W5 接入）
+  build_clevis_plugin.sh                 # 已加：静态编译 memory/src/*.cpp 并链接入 .so
+engine/build_engine.sh                   # 已加：调用 memory/build_memory.sh 并链接 libshallow_infra_memory.a
 ```
 
-静态编译关系：`engine/memory/*.cpp` 同时编入 standalone engine 与 `shallow-infra-qwen4-core` 插件；
-`vram_platform_helper.cpp` 通过 `gfx906_memory_abi.h` 调用 helper 的 `si_hip_gfx906_mem_alloc/free/info`；
-helper 的 `gfx906_memory.cpp` 由 `plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh`（glob `gfx906_*.cpp`）编入 `libshallow_infra_hip_gfx906.so`。
+依赖方向（单向，无环）：`model adapter / engine` → `shallow-infra-memory` ← `backend plugin (IMemoryBackend)`。
+`memory/` 不 include `engine/`、`plugins/`、`configs/`、HIP；插件/engine 通过 `-I memory/include` 使用同一库。
+静态编译关系：`libshallow_infra_memory.a` 同时链接进 standalone engine 与 `shallow-infra-qwen4-core` 插件；
+helper `libshallow_infra_hip_gfx906.so` 的 `gfx906_memory.cpp` 提供 `IMemoryBackend` 实例工厂 `si_hip_gfx906_memory_backend()`。
 
-## 3. 接口（`engine/memory/vram_manager.hpp` + `vram_types.hpp`，冻结）
+## 3. 接口（`memory/include/shallow_infra/memory/`，冻结，namespace `si::memory`）
 
 ```cpp
-// 平台钩子：engine/memory/vram_platform_helper.cpp 绑定到 gfx906 helper C ABI
-struct VramPlatform { void* ctx; alloc; free; query; };
-VramPlatform vram_platform_helper();
+// 抽象物理后端（由 backend 插件实现：gfx906_memory.cpp；换卡只需换实现）
+class IMemoryBackend {
+  const char* name();
+  void* device_alloc(size_t);  bool device_free(void*, size_t);  bool memory_info(MemoryInfo*);
+  void* host_alloc(size_t, bool pinned);  bool host_free(void*, size_t);
+  bool h2d/d2h/d2d(void* dst, const void* src, size_t, void* stream);  bool memset_device(...);
+  void* stream_create(bool non_blocking);  bool stream_destroy/stream_sync/stream_wait_event/device_sync(...);
+  void* event_create(bool blocking);  bool event_destroy/event_record/event_wait/event_sync(...);
+  int event_query(void*);  // 1 ready / 0 pending / <0 error
+};
+// Backend 工厂（C ABI，gfx906_memory_abi.h）：void* si_hip_gfx906_memory_backend();
 
-// 预算计划：W5 启动时按 ModelSpec + hipMemGetInfo（16GB口径）构造
-struct VramPoolSpec { name; VramPurpose purpose; VramPoolKind kind; bytes; slot_bytes; alignment; };
-struct VramBudgetPlan { usable_bytes; reserve_bytes; pools; };
+// 运行时描述（来自 ModelConfig/StateLayout，不含模型常量）
+struct PoolSpec { name; Purpose purpose; PoolKind kind; bytes; slot_bytes; alignment; };
+struct BudgetPlan { usable_bytes; reserve_bytes; vector<PoolSpec> pools; };
+struct StateLayoutEntry { name; Purpose purpose; element_bytes; element_count; layer; alignment; slab; };
+struct StateLayout { model_name; model_family; vector<StateLayoutEntry> entries; total_bytes(); to_pool_specs(); };
 
-// 租约（控制面句柄 + 数据面指针 + Residency 元数据）
-struct VramLease { id; pool_index; slot_index; offset; bytes; ptr; generation;
-                   purpose; owner; session_id;
-                   layer; block_id; expert_id; state; dirty; };
+class VramManager {                       // 由 EngineRuntime 持有；多模块共享句柄/lease id
+  bool init(const BudgetPlan&, IMemoryBackend*, std::string* err);
+  bool init_from_layout(const StateLayout&, usable_bytes, reserve_bytes, IMemoryBackend*, std::string* err);
+  void shutdown();  bool initialized();  IMemoryBackend* backend();
 
-class VramManager {
-  static VramManager& instance();      // standalone engine / EngineRuntime 持有
-  bool init(const VramBudgetPlan&, const VramPlatform&, std::string* err);  // 一次性预分配所有池
-  void shutdown();
+  uint64_t alloc(Owner, Purpose, session_id, bytes, alignment=0);
+  uint64_t alloc_in_pool(pool_index, Owner, Purpose, session_id, bytes, alignment=0);
+  uint64_t alloc_slot(pool_index, Owner, session_id, slot_index=-1);
 
-  // 控制面分配（低频）：arena 子区间 / FixedSlot 单槽
-  uint64_t alloc(owner, purpose, session_id, bytes, alignment=0);
-  uint64_t alloc_in_pool(pool_index, owner, purpose, session_id, bytes, alignment=0);
-  uint64_t alloc_slot(pool_index, owner, session_id, slot_index=-1);
-
-  // 生命周期：refcount + fence 延迟回收
-  void retain(id);
-  bool release(id);                                  // 立即 retired（需已同步）
-  bool release_after(id, fence_event);               // 等 fence 完成才可回收（retire_after_event）
+  void retain(id);  bool release(id);  bool release_after(id, fence_event);
   size_t poll_reap(event_ready);  size_t reap_all();
 
   // Residency 状态机 + 迁移 ticket
   bool set_tag(id, layer, block_id, expert_id);
-  bool mark_dirty(id, dirty=true);  bool is_dirty(id) const;  ResidencyState residency(id) const;
+  bool mark_dirty(id, dirty=true);  bool is_dirty(id);  ResidencyState residency(id);
   bool activate(id);  bool deactivate(id);
-  bool begin_load(id, dma_event);   // READY/RESERVED -> LOADING ->（event ready）READY
-  bool begin_spill(id, dma_event);  // READY -> SPILLING ->（event ready）READY，清 dirty
-  size_t poll_transitions(event_ready);
+  bool begin_load(id, dma_event);  bool begin_spill(id, dma_event);  size_t poll_transitions(event_ready);
   uint64_t commit_speculative(id);  bool rollback_speculative(id, fence_event);
-  bool pin(id);  bool unpin(id);  bool pinned(id) const;  // PINNED 不可 spill/release
+  bool pin(id);  bool unpin(id);  bool pinned(id);
 
-  // 数据面直连/查询
+  bool lease_info(id, Lease*);  bool lease_valid(id);  uint64_t generation(id);  int32_t refcount(id);
   void* pool_base(pool_index);  size_t pool_bytes(pool_index);  int find_pool(name);
-  bool lease_info(id, VramLease*);  bool lease_valid(id);  uint64_t generation(id);  int32_t refcount(id);
-  void stats(VramStats*);   // 含 state_counts[ResidencyState::Count]
+  void stats(Stats*);   // 含 state_counts[ResidencyState::Count]
 };
 
-// Host backing 契约（host 状态页 / host expert tier canonical 副本；策略模块实现）
+// Host backing 契约（策略模块实现：host 页 / host expert tier / session state store）
 class HostBacking {
-  const char* name();
-  void* alloc_host(size_t bytes, bool pinned);  void free_host(void* ptr, size_t bytes);
-  uint64_t load_to_device(dst_lease_id, dst_offset, host_ptr, bytes);   // H2D on copy stream -> event
-  uint64_t store_from_device(host_ptr, src_lease_id, src_offset, bytes); // D2H on copy stream -> event
+  const char* name();  void* alloc_host(bytes, pinned);  void free_host(ptr, bytes);
+  uint64_t load_to_device(dst_lease_id, dst_offset, host_ptr, bytes);    // copy stream -> event
+  uint64_t store_from_device(host_ptr, src_lease_id, src_offset, bytes); // copy stream -> event
 };
 ```
 
-`VramPurpose`: StaticWeights / ExpertSlotPool / QsaKvPages / GdnStateSlots / IndexerCache / WorkspaceActivations / MtpTentative / UploadStaging / TestScratch / Custom。
-`VramOwner`: Engine / DeviceBackend / ExpertCache / PageManager / SessionManager / QsaIndexer / QsaAttention / Vec / Gdn / Ple / Mtp / Plugin / Test。
+`Purpose`: StaticWeights / ExpertSlotPool / KVCachePages / RecurrentStateSlots / IndexerCache / WorkspaceActivations / SpeculativeState / UploadStaging / TestScratch / Custom。
+`Owner`: Engine / DeviceBackend / ExpertCache / PageManager / SessionManager / Indexer / Attention / VectorOps / RecurrentOps / EmbeddingOps / Speculative / Plugin / Test。
 `ResidencyState`: FREE / RESERVED / LOADING / READY / ACTIVE / PINNED / EVICTING / SPILLING。
 
 ### 3.1 池布局（W5 启动时生成，数值来自 ModelSpec + 实测 16GB 口径）
@@ -120,11 +119,11 @@ class HostBacking {
 |---|---|---|---|
 | StaticWeights | Arena | 权重字节数（GGUF 元数据估算） | weights loader / matmul |
 | ExpertSlotPool | FixedSlot：slot = gate/up `ff×hidden` + down `hidden×ff` 量化字节 | 专家池预算 ÷ slot 大小（16GB 口径） | ExpertCache → `gpu_moe_grouped` |
-| QsaKvPages | FixedSlot：slot = `page_tokens*2*kv_dim*elem_bytes`（HBM 活跃页池） | 活跃页数 × slot（15.493 GiB 预算内） | PageManager → QSA attention |
-| GdnStateSlots | FixedSlot：slot = state+conv_hist 字节 | 并发 session 数 × slot | SessionManager → GDN step |
+| KVCachePages | FixedSlot：slot = `page_tokens*2*kv_dim*elem_bytes`（HBM 活跃页池） | 活跃页数 × slot（15.493 GiB 预算内） | PageManager → QSA attention |
+| RecurrentStateSlots | FixedSlot：slot = state+conv_hist 字节 | 并发 session 数 × slot | SessionManager → GDN step |
 | IndexerCache | Arena / FixedSlot | per-attn-layer raw tail + pooled k | QsaIndexer / SessionManager |
 | WorkspaceActivations | Arena | per-step 最大激活/scratch | 所有算子临时输出 |
-| MtpTentative | Arena / FixedSlot | MTP draft verify 块 tentative 状态与 COW 页 | PageManager/SessionManager / W5 |
+| SpeculativeState | Arena / FixedSlot | MTP draft verify 块 tentative 状态与 COW 页 | PageManager/SessionManager / W5 |
 | UploadStaging | Arena | 异步 H2D 暂存（pinned host，不占 HBM lease） | copy path |
 | TestScratch | Arena | 测试/兼容 `gpu_alloc` | 单测、W1 兼容层 |
 
@@ -140,19 +139,19 @@ class HostBacking {
 ## 5. 与 ExpertCache / PageManager / SessionManager 的边界
 
 - `ExpertCache`：启动从 `ExpertSlotPool` 拿 slot lease（`alloc_slot`）；装载时 `begin_load(slot, h2d_event)`→`poll_transitions`，淘汰时 `release_after(slot, marker_event)`；填 `GpuMoeGroupedArgs` 用 `lease.ptr`/pool base+slot*stride；不调 `hipMalloc/hipFree`。
-- `PageManager`：`QsaKvPages` 池（可每 attention 层一池）；COW 新页 `alloc_slot`；验证块期间 tentative 页 `mark_dirty` + `rollback_speculative(event)`/`commit_speculative`。
+- `PageManager`：`KVCachePages` 池（可每 attention 层一池）；COW 新页 `alloc_slot`；验证块期间 tentative 页 `mark_dirty` + `rollback_speculative(event)`/`commit_speculative`。
 - `SessionManager`：`GdnStateSlots` `alloc_slot`；session 销毁批量 `release_after`；GDN/indexer 状态可经 `HostBacking` spill/resume。
 - `ICopyBackend`（W4）真实 GPU 实现：`alloc/allocZero/free_buf` 走 VramManager lease（free → `release` + 边界 reap）；CPU mock 后端用 host 内存，不触 HIP。
 
 ## 6. DeviceBackend（W1）适配要求（更新：薄封装 C ABI）
 
-- **新增 `plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp`** 实现 `gfx906_memory_abi.h` 全部 20 个函数：
+- **新增 `plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp`**：实现 `IMemoryBackend`（`memory/include/shallow_infra/memory/backend.hpp`）并导出 `si_hip_gfx906_memory_backend()` 工厂，同时实现 `gfx906_memory_abi.h` 全部 20 个底层 C 函数：
   `si_hip_gfx906_mem_alloc/free/info`（`hipMalloc/hipFree/hipMemGetInfo`）、`mem_host_alloc/free`（`hipHostMalloc/hipHostFree`，pinned）、
   `mem_h2d/d2h/d2d/memset`（copy stream）、`stream_create/destroy/sync/wait_event/device_sync`、`event_create/destroy/record/wait/query/sync`。
   这是**整个新执行链唯一**出现 `hipMalloc/hipFree/hipHostMalloc/hipHostFree/hipMemGetInfo` 的文件。
 - **`engine/gpu_hip.cpp` 改为薄封装**：所有设备内存/流/事件/拷贝一律经 `gfx906_memory_abi.h` 的 C ABI 调用（`GpuHandle` 内保存 `void*` 流/事件句柄，不再直接写 `hipStreamSynchronize`/`hipEvent*`/`hipMemcpy`/`hipMalloc`）；文件内不得出现任何 `hip*` 运行时调用（`#include <hip/hip_runtime.h>` 也不需要）；仍用 hipcc 编译（链接 helper 即可）。
-- `gpu_alloc(h,n)` → `VramManager::instance().alloc(VramOwner::DeviceBackend, VramPurpose::TestScratch, 0, n, 256)`，保存 `ptr→lease_id` 映射返回 `lease.ptr`；`gpu_free` → `release()` + `reap_all()`（或边界回收）；`gpu_upload` → `gpu_alloc` + `mem_h2d`。
-- `gpu_create_hip`：若 `VramManager::instance().initialized()` 为 false（W1 单测），用 `vram_platform_helper().query()` 取 `(free,total)`，按 `usable = min(free, 15.493 GiB) - reserve` 初始化最小计划（TestScratch + WorkspaceActivations Arena 池）；W5 正式启动先 `init()` 完整计划，`gpu_create_hip` 看到已初始化则复用。
+- `gpu_alloc(h,n)` → `vram manager handle.alloc(VramOwner::DeviceBackend, VramPurpose::TestScratch, 0, n, 256)`，保存 `ptr→lease_id` 映射返回 `lease.ptr`；`gpu_free` → `release()` + `reap_all()`（或边界回收）；`gpu_upload` → `gpu_alloc` + `mem_h2d`。
+- `gpu_create_hip`：DeviceBackend 需要持有/引用进程级 `si::memory::VramManager`（由 engine 注入或取默认句柄）；若其 `initialized()` 为 false（W1 单测），用 `si_hip_gfx906_memory_backend()->memory_info()` 取 `(free,total)`，按 `usable = min(free, 15.493 GiB) - reserve` 调用 `init(minimal_plan, backend, &err)` 初始化最小计划（TestScratch + WorkspaceActivations Arena 池）；W5 正式启动先 `init()` 完整计划，已初始化则复用。
 - 内核文件（`gfx906_gemm*/qsa*/vec*/gdn*/moe*/ple*`）禁止任何 `hipMalloc/hipFree/hipHostMalloc/hipHostFree`；只读 `hipMemGetInfo` 仅允许在测试/benchmark 查询出现并须在报告说明。
 
 ## 7. 现有 `hipMalloc` 审计（2026-12-27 更新）
@@ -161,7 +160,7 @@ class HostBacking {
 |---|---|---|
 | `plugins/.../cpp/gfx906_memory.cpp`（新增，W1） | 规划为全栈唯一 `hipMalloc/hipFree/hipMemGetInfo/hipHost*` 及流/事件/拷贝调用点 | **W1 实现**；W6 grep 只允许此文件（新链路）+ 旧 v1 legacy |
 | `engine/gpu_hip.cpp`（W1 分支） | 目前直接 `hipMalloc/hipFree` 及直接 hip 流/事件 API | **W1 必须改为经 C ABI + VramManager**；改完后 grep `hip` 运行时调用为空 |
-| `engine/memory/vram_platform_helper.cpp`（新增） | 仅调用 `si_hip_gfx906_mem_alloc/free/info` C ABI | 保留（无 HIP 头） |
+| `memory/`（独立库 `shallow-infra-memory`） | 纯 C++17，无 HIP 头、无模型常量，只依赖 `IMemoryBackend` | 保留；`memory/tests/run_tests.sh` 验证 |
 | `engine/qwen4.cpp:549` | 旧 `ExpertSlotManager` 直接 `hipMalloc` | 旧 v1 `--gpu` 路径 legacy；W5 切换后不再调用/删除；新代码不得引用 |
 | `plugins/.../gfx906_kernels.cpp`、`gfx906_executor.cpp`、`gfx906_hip.cpp` | 旧 v1 插件自管 `hipMalloc/hipFree/hipHostMalloc` | legacy 白名单（旧 ABI 路径）；新 kernel 文件不得新增；W5 切换后清理 |
 | W2/W3/W4 新模块 | 无直接 `hipMalloc/hipFree`；W2/W3 测试用 `gpu_alloc`；W4 经 `ICopyBackend` | W1 收口后自动合规；W4 补真实 GPU `ICopyBackend` 走 VramManager；W6 复核 |
@@ -197,7 +196,7 @@ W6 grep 命令：`grep -rn 'hipMalloc\|hipFree\|hipHostMalloc\|hipHostFree\|hipM
 
 ### 8.4 分页 KV（PageManager）
 
-- 逻辑页 16-token（`ModelSpec.attention.page_tokens`，不是硬编码）；HBM 活跃页池 = `QsaKvPages` FixedSlot 池；host 页 = `HostBacking` host cold tier。
+- 逻辑页 16-token（`ModelSpec.attention.page_tokens`，不是硬编码）；HBM 活跃页池 = `KVCachePages` FixedSlot 池；host 页 = `HostBacking` host cold tier。
 - 页状态：`dirty`（本 session 写入未落盘）、`ref/lease`（被多 snapshot/COW 共享时 `retain`）、`generation`；COW 新页 `alloc_slot`；页表 `block_table`（device int32，双缓冲）的 H2D/D2D 更新必须与 copy event 排序（`gpu_event_wait_compute`）。
 - 页面置换：`Ready` 页按策略 `begin_spill(page, d2h_event)`→ 完成后 `release_after` 释放 HBM 页；需要时 `begin_load(page, h2d_event)` 调回；必须保证先写回后释放、页面数据不丢（`test_vram_residency` 覆盖 spill→reload 往返）。
 - MTP tentative 页：`begin_tentative` 期间 COW 分配的新页 `mark_dirty`；`commit_tentative` → `commit_speculative`；`rollback_tentative` → `rollback_speculative(page, fence)` 丢弃脏页（不 D2H、不污染原页），原页经 `retain` 保持；验收要求回滚后无脏页残留、页表恢复一致。
@@ -225,9 +224,11 @@ W6 grep 命令：`grep -rn 'hipMalloc\|hipFree\|hipHostMalloc\|hipHostFree\|hipM
 
 ## 9. 验证与门禁
 
-- CPU 单测（无需 GPU）：
-  `cd engine && g++ -O2 -std=c++17 -Wall -Wextra -I. memory/vram_manager.cpp tests/test_vram_manager.cpp -o /tmp/t1 && /tmp/t1` → `test_vram_manager: OK (56 checks)`；
-  `g++ -O2 -std=c++17 -Wall -Wextra -I. memory/vram_manager.cpp tests/test_vram_residency.cpp -o /tmp/t2 && /tmp/t2` → `test_vram_residency: OK (55 checks)`。
-- 编译门禁：`vram_platform_helper.cpp` 无 HIP 头、可 g++ 编译；`gpu_hip.cpp` 内无 `hip*` 运行时调用（仅经 C ABI）；`gfx906_memory.cpp` 存在于 helper 中且被编入 `.so`。
-- GPU 门禁（W5/W6）：启动日志打印 `hipMemGetInfo` 总/可用、预算、各池容量；`VramStats.pool_total_bytes <= usable_bytes`；token 循环内 `VramStats.alloc_calls` 不增长（只允许边界 `poll_reap`）；单测峰值显存 < 4 GiB；无独立 `hipMalloc/hipFree`（§7）。
-- W6 审核：静态 grep（hip 调用点分类）、`wc -l` 单文件体量、ModelSpec 硬编码扫描、16GB 口径扫描、Residency 语义与上述验收覆盖检查。
+- CPU 单测（无需 GPU/无需锁）：
+  `bash /home/wpp/shallow-infra/memory/tests/run_tests.sh` → `test_vram_manager: OK (59 checks)`、
+  `test_vram_residency: OK (55 checks)`（含 StateLayout→PoolSpec/init_from_layout、预算超限零分配、对齐/合并、
+  FixedSlot 复用 generation 递增、fence 未就绪不回收、Residency 全状态迁移、commit/rollback、evict+reload、
+  state_counts、shutdown 无泄漏）。
+- 编译门禁：`memory/include` 与 `memory/src` 无 HIP 头、无 Qwen4 常量（`grep -rn 'hip/\|qwen4\|2048\|248320' memory/` 为空/仅注释）；`memory/build_memory.sh` 产出 `libshallow_infra_memory.a`；engine 与 qwen4-core 插件构建脚本都链接同一库；helper 导出 `si_hip_gfx906_memory_backend` 与 `si_hip_gfx906_mem_*`。
+- GPU 门禁（W5/W6）：启动日志打印 `IMemoryBackend::memory_info()` 总/可用、预算、各池容量；`Stats.pool_total_bytes <= usable_bytes`；token 循环内 `Stats.alloc_calls` 不增长（只允许边界 `poll_reap`）；单测峰值显存 < 4 GiB；无独立 `hipMalloc/hipFree`（§7）。
+- W6 审核：静态 grep（hip 调用点分类）、`wc -l` 单文件体量、ModelSpec 硬编码扫描、16GB 口径扫描、Residency 语义与上述验收覆盖检查、库依赖方向检查（memory/ 不反向依赖 engine/plugins/model 常量）。

@@ -28,6 +28,15 @@
 extern "C" {
 #endif
 
+// --- IMemoryBackend factory (model-agnostic / backend-agnostic contract) ----
+// Returns a pointer to a si::memory::IMemoryBackend implementation backed by
+// this helper (declared as void* in C ABI; cast in C++).  Memory library and
+// model plugins never include HIP headers; swapping the GPU only replaces this
+// backend implementation.
+// Note: si::memory::IMemoryBackend is defined in memory/include/shallow_infra/
+// memory/backend.hpp — include that header before using the returned pointer.
+void * si_hip_gfx906_memory_backend(void);
+
 // --- Physical HBM (the only hipMalloc/hipFree site in the new chain) -------
 int si_hip_gfx906_mem_alloc(void ** out_ptr, size_t bytes);       // hipMalloc; 0 = ok
 int si_hip_gfx906_mem_free(void * ptr, size_t bytes);             // hipFree; 0 = ok

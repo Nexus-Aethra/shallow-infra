@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Build the Shallow Infra engine binary.
 #
-# Compiles every engine/*.cpp and engine/memory/*.cpp (one module per file:
-# model_spec, gpu_hip, gpu_gemm_ops, gpu_qsa_*, gpu_gdn_*, gpu_vec_*,
-# session_*, expert_*, memory/vram_*, ...).  engine/memory/ is the logical
-# VramManager module (model-agnostic, no HIP headers); physical HBM
-# allocation lives in the backend helper (gfx906_memory.cpp) behind the C ABI
-# gfx906_memory_abi.h.  gpu_hip.cpp is only a thin wrapper over that ABI.
+# Compiles every engine/*.cpp (one module per file: model_spec, gpu_hip,
+# gpu_gemm_ops, gpu_qsa_*, gpu_gdn_*, gpu_vec_*, session_*, expert_*, ...) and
+# links the standalone shallow-infra-memory library (memory/,
+# libshallow_infra_memory.a: model-agnostic, backend-agnostic VramManager that
+# depends only on IMemoryBackend).  Physical HBM allocation lives in the backend
+# helper (gfx906_memory.cpp) behind gfx906_memory_abi.h; gpu_hip.cpp is only a
+# thin wrapper over that ABI.
 #
 # Helper library resolution order:
 #   1. $SHALLOW_HIP_RUNTIME
@@ -44,6 +45,10 @@ done
 echo "using gfx906 helper: $HELPER"
 
 KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/cpp"
+MEM_INC="$WT_ROOT/memory/include"
+# Build the standalone shallow-infra-memory library (static archive).
+bash "$WT_ROOT/memory/build_memory.sh" "$WT_ROOT/build/memory"
+MEM_LIB="$WT_ROOT/build/memory/libshallow_infra_memory.a"
 OBJS=()
 shopt -s nullglob
 for src in *.cpp; do
@@ -51,24 +56,14 @@ for src in *.cpp; do
   obj="$OBJ/$name.o"
   rm -f "$obj"
   if [[ "$src" == "gpu_hip.cpp" ]]; then
-    "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
+    "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
     g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
-      -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
+      -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   fi
   OBJS+=("$obj")
 done
-# Logical memory module (VramManager): plain C++17, no HIP headers.
-for src in memory/*.cpp; do
-  name="${src%.cpp}"
-  name="${name//\//_}"
-  obj="$OBJ/$name.o"
-  rm -f "$obj"
-  g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
-    -I. -I./memory -I"$KERNEL_INC" -c "$src" -o "$obj"
-  OBJS+=("$obj")
-done
-g++ -O3 -fopenmp "${OBJS[@]}" \
+g++ -O3 -fopenmp "${OBJS[@]}" "$MEM_LIB" \
     -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
     -L"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" -lamdhip64 \
     -Wl,-rpath,"$HIP_RT" \

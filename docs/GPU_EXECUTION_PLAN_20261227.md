@@ -67,13 +67,14 @@
 - 测试要求：每个工作包的单测同时覆盖 Qwen4 参数与 `configs/tiny-synth.json`（或等价非 Qwen4 合成参数），证明动态适配；`engine/tests/test_model_spec.cpp` 作为配置加载/校验/逐层解析的基线单测。
 - 说明：旧 CPU 参考路径 `qwen4.cpp` 内部仍有 Qwen4 特化逻辑（作为正确性 oracle 保留）；GPU 执行链（本计划改造范围）不得新增任何模型硬编码，`ModelSpec` 是 GPU 侧唯一配置来源，并按 GGUF 元数据校验一致性。
 
-### 3.5 统一显存管理器（VramManager，两层落地，冻结）
+### 3.5 统一显存管理器（`shallow-infra-memory` 独立库，冻结）
 
-显存管理按“统一显存管理器”执行，详见 `docs/GPU_VRAM_MANAGER_20261227.md`。**不新开独立 Clevis 插件，也不整体塞进单一后端插件**：
-- **逻辑层**：`engine/memory/`（`vram_types.hpp`、`vram_manager.hpp/.cpp`、`vram_platform_helper.hpp/.cpp`）——模型无关 engine-core memory 模块：所有权账本、pool/slab、Block/Lease/generation、配额、迁移 ticket、Residency 状态机、统计，与 ExpertSlotManager/PageManager/SessionManager 对接；随 standalone engine 与 `shallow-infra-qwen4-core` 插件静态编译（`engine/build_engine.sh`、`plugins/shallow-infra-qwen4-core/build_clevis_plugin.sh` 已接入）；`EngineRuntime` 持有 VramManager 实例，后续 RPC 仅控制面查询/配置，热路径直达 device pointer。
-- **物理层**：`plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp`（C ABI `gfx906_memory_abi.h`）——唯一 `hipMalloc/hipFree/hipMemGetInfo/hipHostMalloc/hipHostFree` 与 copy stream/event/H2D/D2H/D2D/memset 调用点；engine `gpu_hip.cpp` 只做薄封装（不得直接调 hip* 运行时），`vram_platform_helper.cpp` 把 `VramPlatform` hooks 绑到 `si_hip_gfx906_mem_alloc/free/info`。
-- bundle 维持现有两个插件（backend-hip-gfx906 + qwen4-core）；后端插件模型无关，只提供设备物理能力；Session/Expert/KV 策略只在 engine 层。
-- 启动按 `ModelSpec` + 实测 **16GB 口径** HBM 预算（总 17163091968 B = 15.984 GiB，可用约 15.493 GiB，`hipMemGetInfo`/`rocm-smi --showmeminfo vram` 取值，禁止 showproductname 32GB 误标）预分配池：StaticWeights、ExpertSlotPool、QsaKvPages、GdnStateSlots、IndexerCache、WorkspaceActivations、MtpTentative、UploadStaging、TestScratch。
+显存管理按“统一显存管理器”执行，并收紧为**独立模型无关、后端无关 memory 模块库，但不新增 Clevis 插件**（详见 `docs/GPU_VRAM_MANAGER_20261227.md`）：
+- **独立库 `shallow-infra-memory`**：顶层 `memory/`（`include/shallow_infra/memory/{types,backend,vram_manager}.hpp`、`src/vram_manager.cpp`、`tests/`、`build_memory.sh` → `libshallow_infra_memory.a`），namespace `si::memory`。含 VramManager 所有权账本、pool/slab、Block/Lease/generation、迁移 ticket、配额/统计、状态机；**只依赖抽象 `IMemoryBackend`（alloc/free/copy/event/mem_info）与 `PoolSpec`/`StateLayout` 描述**，不含 Qwen4 常量、不含 HIP 头。
+- **后端可替换**：`shallow-infra-backend-hip-gfx906` 在 `gfx906_memory.cpp` 中实现 `IMemoryBackend`（导出 C 工厂 `si_hip_gfx906_memory_backend()`，并实现 `gfx906_memory_abi.h` 的 mem_*/stream_*/event_* 底层 C ABI）；换卡只需新增/替换 backend 实现，memory 库与模型插件不变。engine `gpu_hip.cpp` 只做薄封装（无 hip* 运行时调用）；其它模块禁止直接 `hipMalloc/hipFree`。
+- **模型侧只提供配置**：ModelConfig/StateLayout（`configs/qwen4-35b-a3b.json` 为 Qwen4 preset，`configs/tiny-synth.json` 为合成非 Qwen4 测试配置）；`shallow-infra-qwen4-core`、未来其它模型插件与 standalone engine 都链接同一 `libshallow_infra_memory.a`，共享 `EngineRuntime` 持有的 manager 句柄/lease id（`engine/build_engine.sh`、`plugins/shallow-infra-qwen4-core/build_clevis_plugin.sh` 已接入）。Session/Expert/KV 策略只在 engine/模型适配层，后端插件模型无关。
+- **bundle 仍只有现有两个 Clevis 插件**，不新增第三个；独立库是同进程直接调用、零 RPC、零热路径开销；若未来独立部署成插件只做控制面服务，不接管热路径。
+- 启动按 `ModelSpec` + 实测 **16GB 口径** HBM 预算（总 17163091968 B = 15.984 GiB，可用约 15.493 GiB，`IMemoryBackend::memory_info()`/`hipMemGetInfo`/`rocm-smi --showmeminfo vram` 取值，禁止 showproductname 32GB 误标）预分配池：StaticWeights、ExpertSlotPool、KVCachePages、RecurrentStateSlots、IndexerCache、WorkspaceActivations、SpeculativeState、UploadStaging、TestScratch。
 - 数据面直连：热路径只传 `lease.ptr`（device ptr+offset+size），kernel 直读，无每 token/每层分配，无管理器 RPC；控制面 host 侧元数据/tag/配额/延迟回收，alloc/free 只在 session 创建、页分配、专家装载等低频点。
 
 ### 3.6 迁移 / Residency / 置换（内存↔显存、分页 KV、专家置换）
@@ -86,7 +87,7 @@
 - **GDN/indexer 状态**：按 session/generation 支持 spill/resume 与 MTP double-buffer；**冷 indexer 跨 PCIe 扫描有性能风险，策略优先保持活跃长上下文 indexer 常驻 HBM**，禁止热路径逐页迁移 indexer。
 - **排序**：所有迁移走 copy stream + event 与 compute stream 排序；回写/回收用 `release_after(lease, compute_marker/event)` 防 UAF。
 - **验收追加**：session 释放无泄漏；MTP rollback 无脏页；页面置换（spill→release→reload）正确性；专家 eviction 与重载一致性；状态机负路径（PINNED/ACTIVE 拒绝 spill、fence 未就绪不 reap、超预算 init 零分配）。
-- 契约单测：`engine/tests/test_vram_manager.cpp`（56 checks：池/lease/预算/fence/reuse generation）、`engine/tests/test_vram_residency.cpp`（55 checks：LOADING/READY/ACTIVE/PINNED/SPILLING/EVICTING、commit/rollback、evict+reload、state_counts、shutdown 无泄漏）。
+- 契约单测（CPU，无需 GPU）：`bash memory/tests/run_tests.sh` → `test_vram_manager: OK (59 checks)`（含 StateLayout→PoolSpec/init_from_layout）、`test_vram_residency: OK (55 checks)`（LOADING/READY/ACTIVE/PINNED/SPILLING/EVICTING、commit/rollback、evict+reload、state_counts、shutdown 无泄漏）。
 
 ## 4. 并行工作包与文件所有权
 
