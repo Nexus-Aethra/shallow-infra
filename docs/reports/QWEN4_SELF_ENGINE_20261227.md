@@ -1,5 +1,7 @@
 # Qwen4 自研推理引擎（CPU 参考 + gfx906 HIP 热路径）— 2026-12-27
 
+> **2026-12-27 晚更新（优先阅读）**：本报告为白天的引擎首通记录。晚间已完成：① QSA indexer 张量名根因修复并在真实权重下激活（见 `QSA_INDEXER_20261227.md`）；② 专家静态前 N 层 `SI_GPU_EXPERT_LAYERS` 已被**预测驱动的动态专家槽位缓存**取代（该变量废弃，见 `DYNAMIC_EXPERT_CACHE_20261227.md`，注意区分预测策略与槽位管理、LRU 仅兜底）；③ 引擎已内嵌进纯 C++ qwen4-core 插件并完成 v11 Clevis RPC E2E（见 `CPP_PLUGIN_V11_QWEN4_CORE_20261227.md`）。**MTP 仍未实现**（见 `MTP_LANDING_PLAN_20261227.md`）。下文关于 `SI_GPU_EXPERT_LAYERS=all`、“QSA/MTP/动态缓存/RPC 待实现”的表述为当时状态，保留作历史，以晚间四份报告与 `docs/STATE.md` §4.5.1 为准。
+
 ## 结论
 
 - 位于 `/home/wpp/shallow-infra/engine/` 的 C++17 自研引擎已能在 Qwen4-35B-A3B（`qwen4exp`，UD-Q4_K_XL 两分片 GGUF）上完成真实前向与 greedy 生成；模型结构、量化反量化、tokenizer 全部为 Shallow Infra 自有代码，不链接/调用 ggml/llama.cpp。

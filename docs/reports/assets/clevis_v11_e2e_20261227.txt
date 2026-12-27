@@ -1,0 +1,167 @@
+Shallow Infra v11 Clevis E2E + engine verification transcript (2026-12-27 CST)
+Host: wpp-To-be-filled-by-O-E-M / 192.168.31.121, AMD Radeon Pro VII gfx906 16GB, ROCm 6.3.3 (/home/wpp/shallow-infra-p0/env.sh)
+Clevis host: /home/wpp/nexus/clevis/target/release/clevis-host (04:48 build, HostApi 9..=11; negotiated 11)
+Runtime dir: /home/wpp/shallow-infra-runtime/clevis (upgraded in place to v11 binaries + matching sys plugins; backup /tmp/rt-backup)
+Model: /home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL (2 shards)
+
+################## 1) RT plugin status + RPC E2E (/tmp/rt_e2e.log) ##################
+### plugin status (ids/state):
+nexusdb accepting 0.1.0
+cli-control accepting 0.1.0
+shallow-infra-backend-hip-gfx906 accepting 0.1.0
+shallow-infra-qwen4-core accepting 0.1.0
+### grants:
+{"ok":true,"plugin_id":"cli","service":"/shallow-infra/qwen4-core","effective":true}
+{"ok":true,"plugin_id":"cli","service":"/shallow-infra/backend-hip-gfx906","effective":true}
+### backend smoke:
+ok= True verify_ok= True max_abs_error= 0
+### begin_step:
+{"ok": true, "step": "begin", "seq_len": 0, "scheduling": "engine-internal-per-forward", "note": "begin_step is a compatibility ack; the expert slot state machine is driven inside forward()"}
+### generate 16:
+text= ' Paris. The capital of France is not London. Therefore, the capital of France'
+ids= [11751, 13, 561, 6511, 314, 9338, 369, 524, 6924, 13, 14833, 11, 279, 6511, 314, 9338]
+seq= 20 ms= 4469.9 ms/tok= 279.4
+qsa= {"indexer_layers": 10, "queries": 200, "pools_scored": 450, "cells_selected": 2100, "avg_cells_per_query": 10.5, "top_k_cells": 2048}
+expert.cum= {"overlap": 6400, "demand_hits": 4439, "demand_loads": 1961, "demand_hit_rate": 0.6936, "prefetch_hits": 12424, "prefetch_loads": 0, "prefetch_hit_rate": 1.0, "prefetch_dropped": 0, "evictions": 0, "evicted_next_predicted": 0, "inflight_demand_waits": 0}
+### kv_tentative JSON parse check:
+VALID JSON keys: ['external_shm', 'kv_layout', 'mtp_layers', 'nexus_map', 'note', 'ok', 'qsa_layers', 'seq_len', 'trunk_layers']
+qsa_layers= 10 nexus_map= False
+### nexus attach NOT_SUPPORTED:
+ok= False code= NOT_SUPPORTED
+### reset:
+{"ok": true, "seq_len": 0, "reset": true}
+### state:
+seq= 0 loaded= True
+
+################## 2) External sidecar prediction file run (16 tok GPU) ##################
+CMD: SI_EXPERT_PREDICT_FILE=/tmp/pred16.txt ./build/shallow-infra-engine --model-dir <M> --prompt 'The capital of France is' --max-tokens 16 --threads 10 --gpu --stats-out /tmp/extpred_stats.json
+[engine] loaded static expert prediction file: 40 layers
+[engine] generated ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+{
+    "expert": {
+        "enabled": true,
+        "predictor": "external_file",
+        "async_prefetch": true,
+        "slots_per_layer": 112,
+        "total_slots": 4480,
+        "free": 1992,
+        "loading": 0,
+        "ready": 2488,
+        "in_use": 0,
+        "resident_experts": 2488,
+        "inflight_uploads": 0,
+        "inflight_bytes": 0,
+        "completed_uploads": 613,
+        "gpu_bytes_used": 7473889280,
+        "gpu_calls_total": 26860,
+        "cpu_calls_total": 1840,
+        "prefetch_k": 16,
+        "steps": 20,
+        "cumulative": {
+            "overlap": 421,
+            "demand_hits": 4525,
+            "demand_loads": 1875,
+            "demand_hit_rate": 0.707,
+            "prefetch_hits": 12187,
+            "prefetch_loads": 613,
+            "prefetch_hit_rate": 0.9521,
+            "prefetch_dropped": 0,
+            "evictions": 0,
+            "evicted_next_predicted": 0,
+            "inflight_demand_waits": 0
+        },
+        "last_step": {
+            "step_id": 20,
+            "overlap": 19,
+            "demand_hits": 288,
+            "demand_loads": 32,
+            "prefetch_hits": 640,
+            "prefetch_loads": 0,
+            "prefetch_dropped": 0,
+            "evictions": 0,
+            "evicted_next": 0,
+            "working_set_guard": true
+        }
+    },
+    "qsa": {
+        "indexer_layers": 10,
+        "queries": 200,
+        "pools_scored": 450,
+        "cells_selected": 2100,
+        "avg_cells_per_query": 10.5,
+        "top_k_cells": 2048
+    }
+}
+
+################## 3) QSA indexer real-weight activation (16 tok GPU, default predictor) ##################
+{
+    "expert": {
+        "enabled": true,
+        "predictor": "recency",
+        "async_prefetch": true,
+        "slots_per_layer": 112,
+        "total_slots": 4480,
+        "free": 2519,
+        "loading": 0,
+        "ready": 1961,
+        "in_use": 0,
+        "resident_experts": 1961,
+        "inflight_uploads": 0,
+        "inflight_bytes": 0,
+        "completed_uploads": 0,
+        "gpu_bytes_used": 6376579072,
+        "gpu_calls_total": 26860,
+        "cpu_calls_total": 1840,
+        "prefetch_k": 16,
+        "steps": 20,
+        "cumulative": {
+            "overlap": 6400,
+            "demand_hits": 4439,
+            "demand_loads": 1961,
+            "demand_hit_rate": 0.6936,
+            "prefetch_hits": 12424,
+            "prefetch_loads": 0,
+            "prefetch_hit_rate": 1.0,
+            "prefetch_dropped": 0,
+            "evictions": 0,
+            "evicted_next_predicted": 0,
+            "inflight_demand_waits": 0
+        },
+        "last_step": {
+            "step_id": 20,
+            "overlap": 320,
+            "demand_hits": 285,
+            "demand_loads": 35,
+            "prefetch_hits": 640,
+            "prefetch_loads": 0,
+            "prefetch_dropped": 0,
+            "evictions": 0,
+            "evicted_next": 0,
+            "working_set_guard": true
+        }
+    },
+    "qsa": {
+        "indexer_layers": 10,
+        "queries": 200,
+        "pools_scored": 450,
+        "cells_selected": 2100,
+        "avg_cells_per_query": 10.5,
+        "top_k_cells": 2048
+    }
+}
+
+################## 4) CPU greedy32 baseline ids ##################
+generated ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338 369 524 6924 13 271 1919 369 264 2610 19214 37557 13 1049 10695 279 1304
+
+################## 5) Default dynamic expert pool 32 tok GPU (excerpt) ##################
+[engine] GPU gfx906 offload: 413 weight tensors, 2172.49 MB total (skipped=0); dynamic expert pool 4480 slots x 112/layer, budget 8192 MiB, async_prefetch=1
+[engine] generated ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338 369 524 6924 13 271 1919 369 264 2610 19214 37557 13 1049 10695 279 1304
+[engine] total 8496.5 ms
+	Average total size (kbytes): 0
+expert: {"predictor": "recency", "slots_per_layer": 112, "total_slots": 4480, "resident_experts": 2829, "gpu_bytes_used": 8196169728, "cumulative": {"overlap": 11520, "demand_hits": 8691, "demand_loads": 2829, "demand_hit_rate": 0.7544, "prefetch_hits": 22664, "prefetch_loads": 0, "prefetch_hit_rate": 1.0, "prefetch_dropped": 0, "evictions": 0, "evicted_next_predicted": 0, "inflight_demand_waits": 0}}
+
+################## 6) Cleanup after runs ##################
+clevis-host pids: []
+8080: [none]
+GPU[0]		: VRAM Total Used Memory (B): 97353728
+no KFD compute pids

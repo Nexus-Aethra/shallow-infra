@@ -4,13 +4,18 @@ Shallow Infra 是自研大模型推理框架项目（仓库名 `shallow-infra`�
 
 本目录用于长期集中记录 Shallow Infra 的架构设计、当前状态/中间变量与产物索引，避免信息只散落在 Bunny artifacts 中。
 
-## 当前阶段（截至 2026-12-26，v0.6）
+## 当前阶段（2026-12-27 晚更新；架构 v0.6）
 
+- **2026-12-27 晚进展（A1/A3/B/A4 完成，A2 未完成）**：
+  - **A1 QSA 稀疏 indexer**：修复真实张量名（点号分段）绑定，indexer 在真实权重下激活，16 token 与 CPU 逐 token 一致；`pos>=2048 抛错` 已移除，选择逻辑单测覆盖到 4096，但 **>2048 整模型 prefill 未做数值对拍**。见 `docs/reports/QSA_INDEXER_20261227.md`。
+  - **A3 预测驱动动态专家槽位缓存**：明确区分**预测策略**（CPU 异步 sidecar one-token-ahead，经 `set_expert_prediction`/`SI_EXPERT_PREDICT_FILE` 注入；内置 recency 仅兜底）与**槽位/搬运管理**（固定 GPU 槽预算 + 状态机 + copy-stream/event 异步完成 + current∪next 保护 + 最小置换；**LRU 仅预测 miss 时兜底 tie-break，不是主策略**）。外部预测文件实测 `predictor=external_file`、`prefetch_loads=613`、16 token 一致。见 `docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md`。
+  - **B/A4 纯 C++ 插件统一 + Clevis RPC**：`shallow-infra-qwen4-core` 的 Rust 实现迁移为内嵌引擎的纯 C++ Clevis 插件（11 RPC 不变），Rust 工程归档 `legacy/rust/`、构建不再依赖 Rust；两插件统一 **ABI v6 / HostApi `api_min=api_max=11`**（删除 legacy `1..=9/32`）。v11 host 下 RT 部署目录 E2E 通过：4 插件 accepting、backend smoke 误差 0、qwen4-core 生成 16 token 与 CPU 基线逐 token 一致。见 `docs/reports/CPP_PLUGIN_V11_QWEN4_CORE_20261227.md` 与 `docs/reports/assets/clevis_v11_e2e_20261227.txt`。
+  - **A2 MTP 多 token 推测解码：未实现/未验证**，仅有张量图、快照/回滚面与验收计划：`docs/reports/MTP_LANDING_PLAN_20261227.md`。
 - **架构 v0.6 已修订**：`docs/ARCHITECTURE.md` 在 v0.5 原文（复制自 `/home/wpp/.minimax/bunny/artifacts/inference-framework/ARCHITECTURE.md`，454,188 B / 2,197 行，sha256 `fb5114b0ba0f6d96db438c1d5339df119a3ff73d958dbcac6294fd496768ea82`）基础上于 `shallow-infra` 本地修订为 **v0.6**（488,311 B / 2,280 行，sha256 `976137939b773f5c295fc1df39ce09b0d4a028f03ea0c53e538f59e24b50a574`）：新增 **[I8] 专家兜底真实 PPL 实测（rawsub 破坏约为 skip+renorm 的 50–69%，推翻旧离线代理方向，rawsub 改第一候选、仍默认关）**与 **§5.9 长上下文 400K KV 分层 / MSA2-MFlashKV 借鉴（HBM–host RAM 两级、indexer key 常驻/量化、预取窗口；不做 SSD 级、不改现有 Qwen4 权重）**；bunny 副本仍为 v0.5、未同步。
 - **专家兜底真实 PPL 实验（2026-12-26，[I8]）**：MI50 上真实 Qwen4-35B-A3B-UD-Q4_K_XL + llama.cpp 模拟同掩码专家 miss（3%/7.5%/20% 槽）：rawsub PPL +2.61%/+7.28%/+24.26% vs skip+renorm +5.27%/+10.54%/+38.34%；局限（均匀随机 miss、rawsub 乐观上界、PPL/KL 非任务准确率、非 Shallow Infra 引擎实测）与过程见 `docs/reports/MOE_EXPERT_FALLBACK_REPORT.md`；专家兜底实验后曾用 `/home/wpp/launch_server.sh` 原样恢复（PID 150814，8080 `/health` ok）；**2026-12-26 起按用户要求默认关闭（已停止；无自启动项，仅按需 `/home/wpp/launch_server.sh` 启动）**。
 - **NexusDB P1 API**：用户自有仓库 `/home/wpp/nexus/NexusDB` 本地 worktree/分支 `feat/auto-20261225-462e21a1`（commit `33cdd59`）已推送并创建 **draft PR #76**（https://github.com/Nexus-Aethra/NexusDB/pull/76 ，OPEN/isDraft=true/base main/未合并；本地 main 仍 `2263b60`）。
 - **Clevis 多实例 + plugin-bridge**：PR #12 与 PR #13 已合并到 `feat/plugin-bridge`（merge `e1819b9`，PR #13 head `8489656`，HostApi v11 + per-v-kernel bridge worker 共存，复审 APPROVE，P0/P1/P2 全部修复）；PR #10（`feat/plugin-bridge` -> `main`）仍 OPEN；P6 全量迁移 / Windows 未开工。
-- **Shallow Infra 引擎本体**：`engine/` 已实现自研 Qwen4 前向引擎（自写 GGUF/mmaps/量化/tokenizer，不链接 ggml/llama.cpp），`--gpu` 走 gfx906 热路径，16-token greedy 输出与 llama.cpp 参考一致（`docs/reports/QWEN4_SELF_ENGINE_20261227.md`）；QSA 长上下文稀疏 indexer（>2048 token）、MTP、动态专家缓存、Clevis/`qwen4-core` RPC 集成仍待实现。
+- **Shallow Infra 引擎本体**：`engine/` 已实现自研 Qwen4 前向引擎（自写 GGUF/mmaps/量化/tokenizer，不链接 ggml/llama.cpp），`--gpu` 走 gfx906 热路径，16/32-token greedy 输出与 CPU 基线逐 token 一致（`docs/reports/QWEN4_SELF_ENGINE_20261227.md`）；QSA 稀疏 indexer 已接线（超长整模型对拍未做）、预测驱动动态专家槽位缓存已落地、Clevis/`qwen4-core` RPC 已 E2E；**MTP 多 token 推测解码仍未实现**（见上方 2026-12-27 晚进展与 `MTP_LANDING_PLAN_20261227.md`）。
 
 ## 文档索引
 
@@ -25,6 +30,11 @@ Shallow Infra 是自研大模型推理框架项目（仓库名 `shallow-infra`�
 | `docs/reports/MI50_ENV_AUDIT.md` | MI50 环境只读审计报告 |
 | `docs/reports/NEXUSDB_P1_API_REPORT.md` | NexusDB P1 API/事务/持久化/PLE 支撑实现报告 |
 | `docs/reports/PLUGIN_GROUP_SPIKE_REPORT.md` | 插件组 / 进程分裂 / 共享内存传输最小 spike 报告（原件 `plugin-group-spike/REPORT.md`） |
+| `docs/reports/QSA_INDEXER_20261227.md` | **2026-12-27 晚** QSA 稀疏 indexer 张量名修复、真实权重激活计数、边界单测与 >2048 未对拍边界 |
+| `docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md` | **2026-12-27 晚** 预测策略 vs 槽位/搬运层分离、外部 sidecar 注入与多模式 GPU 实测（LRU 仅兜底） |
+| `docs/reports/CPP_PLUGIN_V11_QWEN4_CORE_20261227.md` | **2026-12-27 晚** qwen4-core 纯 C++ 迁移、两插件 11..=11/ABI v6、v11 host RT 部署 E2E 与迁移边界 |
+| `docs/reports/MTP_LANDING_PLAN_20261227.md` | **2026-12-27 晚** MTP 未实现声明 + blk.40 张量图、快照/回滚面与 ≥3 draft greedy 验收计划 |
+| `docs/reports/assets/clevis_v11_e2e_20261227.txt` | 2026-12-27 晚 v11 Clevis E2E + 外部预测注入 + QSA 计数 + GPU 清理的原始 transcript |
 | `bundle.clevis` | Clevis 整合包声明：`bundle shallow-infra-bundle 0.1.0`，列出 HIP gfx906 后端与 Qwen4 core 两个插件 |
 | `.gitignore` | 排除本地敏感文件 `docs/SSH.md`、构建产物与 target/build 目录；仓库已推送至 https://github.com/Nexus-Aethra/shallow-infra |
 
@@ -51,5 +61,17 @@ Shallow Infra 是自研大模型推理框架项目（仓库名 `shallow-infra`�
 - 独立 C++17 引擎，自有 GGUF/量化/tokenizer/40 层 Qwen4 前向；不链接 ggml/llama.cpp。
 - 构建：`cd engine && ./build_engine.sh`（依赖 `shallow-infra-p0/env.sh` 的 hipcc/ROCM 与 `shallow-infra-runtime/hip-gfx906/libshallow_infra_hip_gfx906.so`）。
 - CPU 运行：`../build/shallow-infra-engine --model-dir /home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL --prompt "..." --max-tokens 16 --temp 0 --threads 10`
-- GPU 加速：追加 `--gpu`（非专家量化权重上传 HBM）；追加环境变量 `SI_GPU_EXPERT_LAYERS=all` 可静态上传可容纳的 routed expert 层（MI50 16 GB 实测 27 层，启动约 5.7 s）。
-- 当前限制：QSA 稀疏 indexer（>2048 token）、MTP、NexusDB/Clevis RPC 集成未接；详见 `docs/reports/QWEN4_SELF_ENGINE_20261227.md`。
+- GPU 加速：追加 `--gpu`（非专家量化权重上传 HBM）。专家走**预测驱动的动态槽位缓存**（不再有 `SI_GPU_EXPERT_LAYERS` 静态前 N 层；该变量已废弃并打印提示）：
+  - `SI_GPU_EXPERT_CACHE_MB`（默认 8192）/ `SI_GPU_EXPERT_SLOTS_PER_LAYER`（clamp 8..138，8192MiB 实测 112）控制固定槽预算；
+  - `SI_GPU_ASYNC_PREFETCH=0` 关异步拷贝（同步对照）；`SI_EXPERT_PREFETCH_K`（默认 16）为内置 recency 兜底候选数；`SI_EXPERT_PREDICTOR=none` 关预测；
+  - 外部 CPU 异步 sidecar 注入：`SI_EXPERT_PREDICT_FILE=<每行 layer:e1,e2,...>`（每步重放，统计 `predictor=external_file`），或引擎 API / Clevis RPC `set_expert_prediction`（`predictor=external`）；
+  - 预测策略只给候选集合，槽位状态机负责 admission/pin/最小置换/异步搬运，**LRU 仅在预测 miss/无预测时作淘汰 tie-break**；详见 `docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md`。
+  - `SI_QSA_DENSE=1` 强制全 cell（QSA 调试/参考）；`SI_DUMP_DIR` 导出中间张量。
+- 现状与限制：QSA indexer 已接线并在短上下文激活（>2048 选择逻辑有单测、未做超长整模型对拍）；MTP 多 token 推测解码未实现；Clevis RPC 由 `plugins/shallow-infra-qwen4-core` 内嵌提供（见下）；详见 `docs/reports/QWEN4_SELF_ENGINE_20261227.md` 与 20261227 晚四份报告。
+
+## Clevis 插件（plugins/，统一纯 C++ 标准）
+
+- `plugins/shallow-infra-backend-hip-gfx906/`：gfx906 HIP 后端插件（`smoke`/`microbench`/`executor_selftest`），纯 C++ 入口，**ABI v6、HostApi `api_min=api_max=11`**。
+- `plugins/shallow-infra-qwen4-core/`：内嵌自研引擎的 qwen4-core 插件，11 个 RPC（`info/state/reset/begin_step/end_step/step/kv_tentative/hip_info/nexus_map_attach/nexus_map_detach/upload_complete`），同样 **11..=11 / ABI v6**；纯 C++ 构建 `bash build_clevis_plugin.sh`（自动用 `clevis sdk generate --lang cpp` 生成头，已签入 `generated/cpp/`）。旧 Rust 实现归档于 `legacy/rust/`，**不再参与构建**。
+- 共享原生入口/线协议模板：`plugins/common/cpp/clevis_cpp_abi.hpp`（bincode v1、descriptor static_assert sizeof=104、`CLEVIS_CPP_PLUGIN_ENTRY` 宏）。
+- v11 host 端到端实测与 RT 部署/回滚说明：`docs/reports/CPP_PLUGIN_V11_QWEN4_CORE_20261227.md`。
