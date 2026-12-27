@@ -138,6 +138,13 @@ namespace si {
             ++chain->counters().predictor_submits;
         }
 
+        // W7-03: complete and release the previous token's prefetch H2D
+        // events for this layer before planning.  Without this the event
+        // markers for prefetched-but-not-yet-consumed slots are only reaped
+        // by demand hits, evictions or shutdown, so events_live grows with
+        // resident slots.  poll() is a non-blocking event query per loading
+        // slot and releases finished events in completeSlot().
+        cache->poll(il);
         const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
         ++chain->counters().w4_expert_plans;
         if (!cache->setAssignmentsHost(il, 1, ids.data(), ws.data()))

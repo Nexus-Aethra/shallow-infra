@@ -15,6 +15,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,6 +40,83 @@ std::vector<float> probsWithPeak(int peak, float peak_v = 0.9f) {
     p[peak] = peak_v;
     return p;
 }
+
+// Gates D2H completion events: eventReady() reports false until the test
+// releases the gate (or eventSync() drains it).  Counts teardown sync calls so
+// the destructor drain path (W7 issue c) is observable.
+class GateCopyBackend final : public ICopyBackend {
+public:
+    explicit GateCopyBackend(std::shared_ptr<ICopyBackend> inner)
+        : inner_(std::move(inner)) {}
+
+    void releaseAll() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        gated_.clear();
+    }
+    uint64_t syncCount() const { return sync_count_; }
+    uint64_t copySyncCount() const { return copy_sync_count_; }
+    uint64_t releaseCount() const { return release_count_; }
+    uint64_t readyPolls() const { return ready_polls_; }
+
+    const char * name() const override { return "gate"; }
+    void * alloc(size_t n) override { return inner_->alloc(n); }
+    void * allocZero(size_t n) override { return inner_->allocZero(n); }
+    void free_buf(void * p, size_t n) override { inner_->free_buf(p, n); }
+    uint64_t h2dAsync(void * d, const void * s, size_t n) override {
+        return inner_->h2dAsync(d, s, n);
+    }
+    uint64_t d2hAsync(void * d, const void * s, size_t n) override {
+        const uint64_t e = inner_->d2hAsync(d, s, n);
+        if (e) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            gated_.insert(e);
+        }
+        return e;
+    }
+    uint64_t d2dAsync(void * d, const void * s, size_t n) override {
+        return inner_->d2dAsync(d, s, n);
+    }
+    bool eventReady(uint64_t e) override {
+        ++ready_polls_;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (gated_.count(e)) return false;
+        return inner_->eventReady(e);
+    }
+    bool eventSync(uint64_t e) override {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            gated_.erase(e);
+        }
+        ++sync_count_;
+        return inner_->eventSync(e);
+    }
+    void eventRelease(uint64_t e) override {
+        ++release_count_;
+        std::lock_guard<std::mutex> lk(mtx_);
+        gated_.erase(e);
+        inner_->eventRelease(e);
+    }
+    bool eventWaitCompute(uint64_t e) override { return inner_->eventWaitCompute(e); }
+    bool eventWaitCopy(uint64_t e) override { return inner_->eventWaitCopy(e); }
+    bool copySync() override { ++copy_sync_count_; return inner_->copySync(); }
+    bool computeSync() override { return inner_->computeSync(); }
+    uint64_t computeMarker() override { return inner_->computeMarker(); }
+    void * computeStream() override { return inner_->computeStream(); }
+    void * copyStream() override { return inner_->copyStream(); }
+    uint64_t bytesLive() const override { return inner_->bytesLive(); }
+    uint64_t h2dBytes() const override { return inner_->h2dBytes(); }
+    uint64_t d2hBytes() const override { return inner_->d2hBytes(); }
+    uint64_t copyOps() const override { return inner_->copyOps(); }
+
+private:
+    std::shared_ptr<ICopyBackend> inner_;
+    std::mutex mtx_;
+    std::set<uint64_t> gated_;
+    std::atomic<uint64_t> sync_count_{0};
+    std::atomic<uint64_t> copy_sync_count_{0};
+    std::atomic<uint64_t> release_count_{0};
+    std::atomic<uint64_t> ready_polls_{0};
+};
 
 void test_topk_host_probs() {
     PredictorBridge br(makeCfg(), nullptr);
@@ -244,6 +324,74 @@ void test_ring_overflow_and_thread() {
     W4_CHECK(br3.latestPredictions().empty());
 }
 
+// W7 issue (b): while the D2H event is not ready the consumer must not reap
+// the slot (no torn payload read); once released it drains exactly once.
+void test_async_event_gate_orders_consumption() {
+    auto gate = std::make_shared<GateCopyBackend>(make_mock_copy_backend());
+    PredictorConfig cfg = makeCfg(32, 3);
+    cfg.consumer_poll_us = 2000;
+    PredictorBridge br(cfg, gate);
+    br.setProbabilityPredictor(std::make_unique<TopKArgmaxPredictor>(3));
+    br.start();
+
+    std::vector<float> host = probsWithPeak(5);
+    void * dev = gate->alloc(host.size() * sizeof(float));
+    const uint64_t up = gate->h2dAsync(dev, host.data(), host.size() * sizeof(float));
+    W4_CHECK(gate->eventSync(up));
+    W4_CHECK(br.submitAsync(11, 0, dev, 12, 0) != 0);
+
+    // Gate held: sidecar polls (ready_polls grows) but must not consume.
+    for (int i = 0; i < 20; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    W4_CHECK(gate->readyPolls() > 0);
+    W4_CHECK_EQ(br.stats().submitted, 1u);
+    W4_CHECK_EQ(br.stats().consumed, 0u);
+    W4_CHECK_EQ(gate->releaseCount(), 0u);
+
+    gate->releaseAll();
+    for (int i = 0; i < 100 && br.stats().consumed == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    W4_CHECK_EQ(br.stats().consumed, 1u);
+    W4_CHECK_EQ(gate->releaseCount(), 1u);
+
+    std::vector<uint16_t> top;
+    W4_CHECK(br.latestLayer(0, top));
+    W4_CHECK_EQ(top.size(), size_t(3));
+    W4_CHECK_EQ(top[0], uint16_t(5));
+
+    br.stop();
+    gate->free_buf(dev, host.size() * sizeof(float));
+}
+
+// W7 issue (c): destroying a bridge with a still-pending D2H event must wait
+// on the event and drain the copy stream before releasing the ring.
+void test_destructor_drains_pending_d2h() {
+    auto gate = std::make_shared<GateCopyBackend>(make_mock_copy_backend());
+    PredictorConfig cfg = makeCfg(32, 3);
+    cfg.consumer_poll_us = 2000;
+    std::vector<float> host = probsWithPeak(2);
+    void * dev = nullptr;
+    {
+        PredictorBridge br(cfg, gate);
+        br.start();
+        dev = gate->alloc(host.size() * sizeof(float));
+        const uint64_t up = gate->h2dAsync(dev, host.data(), host.size() * sizeof(float));
+        W4_CHECK(gate->eventSync(up));
+        const uint64_t sync_before_submit = gate->syncCount(); // H2D setup sync
+        W4_CHECK(br.submitAsync(12, 0, dev, 12, 0) != 0);
+        for (int i = 0; i < 20; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        W4_CHECK_EQ(br.stats().consumed, 0u);
+        // ~PredictorBridge runs stop() + per-event eventSync/release + copySync.
+        W4_CHECK_EQ(gate->syncCount(), sync_before_submit); // no sync before dtor
+    }
+    // Source buffer is released only after the bridge (and its pending D2H)
+    // is fully drained, matching the async-copy lifetime contract.
+    gate->free_buf(dev, host.size() * sizeof(float));
+    W4_CHECK_EQ(gate->syncCount(), 2u); // one H2D setup + one pending D2H drain
+    W4_CHECK_EQ(gate->releaseCount(), 1u);
+    W4_CHECK(gate->copySyncCount() >= 1u);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -251,6 +399,8 @@ int main(int argc, char ** argv) {
     (void)argv;
     test_topk_host_probs();
     test_async_and_f16();
+    test_async_event_gate_orders_consumption();
+    test_destructor_drains_pending_d2h();
     test_mock_source_and_slots();
     test_file_source_parsing_and_stream();
     test_fifo_source();

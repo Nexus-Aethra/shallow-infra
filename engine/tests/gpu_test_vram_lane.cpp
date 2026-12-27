@@ -22,7 +22,9 @@ constexpr size_t kGiB = 1024ull * 1024 * 1024;
 constexpr size_t kVramUsableCapBytes = 15ull * kGiB + (493ull * kGiB) / 1000ull;
 constexpr size_t kVramReserveBytes = 256ull * 1024 * 1024;
 constexpr size_t kTestScratchPoolBytes = 1024ull * 1024 * 1024;
-constexpr size_t kWorkspacePoolBytes = 128ull * 1024 * 1024;
+// 384 MiB: W2 attention N=2052 needs ~144.46 MiB of concurrently live
+// workspace buffers; keep headroom for indexer + test temporaries.
+constexpr size_t kWorkspacePoolBytes = 384ull * 1024 * 1024;
 
 sm::VramManager & test_manager() {
     static sm::VramManager vm;

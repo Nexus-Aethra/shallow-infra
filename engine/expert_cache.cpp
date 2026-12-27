@@ -109,7 +109,14 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         // H2D; this is one boundary wait per eviction, not a per-token sync).
         if (broker_.vram()) {
             const uint64_t compute_fence = be_->computeMarker();
-            if (compute_fence) be_->eventWaitCopy(compute_fence);
+            if (compute_fence && !be_->eventWaitCopy(compute_fence)) {
+                // Fail closed: if the copy stream cannot be ordered behind the
+                // compute marker, drain on the host instead of overwriting a
+                // slot the kernel may still be reading (W7-08).
+                if (!be_->eventSync(compute_fence))
+                    throw std::runtime_error(
+                        "ExpertCache: eviction compute fence wait failed");
+            }
             broker_.deactivate(vs.lease_gate);
             broker_.deactivate(vs.lease_up);
             broker_.deactivate(vs.lease_down);
@@ -144,6 +151,15 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
                 broker_.activate(s.lease_gate);
                 broker_.activate(s.lease_up);
                 broker_.activate(s.lease_down);
+            }
+            // Strict prefetch lifecycle hit: this resident generation was loaded
+            // by the prefetch path (demand==false) and is now consumed by demand.
+            // Count once, then flip provenance so later demand admissions of the
+            // same resident expert are plain demand_hits only.  This covers a
+            // prefetch load that is still Loading and drained just above.
+            if (!s.demand) {
+                ++p->stats.prefetch_hits;
+                ++plan.prefetch_hits;
             }
             s.state = ExpertSlotState::InUse;
             s.pins = 1;
@@ -187,8 +203,12 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         if (it != p->resident.end()) {
             ESlot & s = p->slots[static_cast<size_t>(it->second)];
             s.last_used_step = step;
-            ++p->stats.prefetch_hits;
-            ++plan.prefetch_hits;
+            // Planning-time prediction hit (residency overlap): the predicted
+            // non-current expert is already resident, so no prefetch H2D is
+            // needed.  This is deliberately NOT prefetch_hits (which counts a
+            // prefetch-loaded generation later consumed by demand).
+            ++p->stats.prediction_hits;
+            ++plan.prediction_hits;
             continue;
         }
 
@@ -207,6 +227,8 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         s.last_used_step = step;
         s.pins = 0;
         p->resident[e] = slot;
+        // The only counter for real prefetch H2D submissions; issueExpertLoad
+        // sets s.demand=false as the prefetch-origin provenance.
         ++p->stats.prefetch_loads;
         ++plan.prefetch_loads;
         issueExpertLoad(*p, e, slot, /*demand=*/false, plan);

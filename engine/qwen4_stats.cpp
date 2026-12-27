@@ -67,27 +67,38 @@ namespace si {
             const size_t total_slots =
                 cache.layerIds().size() * static_cast<size_t>(cache.config().slots_per_layer);
             const uint64_t demand_total = es.demand_hits + es.demand_loads;
-            const uint64_t prefetch_total = es.prefetch_hits + es.prefetch_loads;
             const double demand_hit_rate = demand_total
                 ? double(es.demand_hits) / double(demand_total) : 0.0;
-            const double prefetch_hit_rate = prefetch_total
-                ? double(es.prefetch_hits) / double(prefetch_total) : 0.0;
-            char buf[4096];
+            // Strict lifecycle yield: share of actual prefetch H2D loads that
+            // were later consumed by demand (prefetch_hits <= prefetch_loads).
+            const double prefetch_hit_rate = es.prefetch_loads
+                ? double(es.prefetch_hits) / double(es.prefetch_loads) : 0.0;
+            // Planning-funnel residency coverage: among predicted non-current
+            // candidates (already resident / prefetch-loaded / dropped), the
+            // share already resident at plan time (the former ambiguous metric
+            // that was reported as prefetch_hits=3874 with prefetch_loads=0).
+            const uint64_t planning_total =
+                es.prediction_hits + es.prefetch_loads + es.prefetch_dropped;
+            const double prediction_resident_rate = planning_total
+                ? double(es.prediction_hits) / double(planning_total) : 0.0;
+            char buf[6144];
             std::snprintf(buf, sizeof(buf),
                 "{\"enabled\":true,\"backend\":\"w4-expert-cache\","
                 "\"predictor\":\"runtime-bridge-topk-argmax+actual-feedback\","
                 "\"async_prefetch\":true,\"slots_per_layer\":%d,\"total_slots\":%zu,"
                 "\"gpu_bytes_used\":%llu,\"gpu_calls_total\":%llu,\"cpu_calls_total\":%llu,"
                 "\"prefetch_k\":%d,\"predictor_submits\":%llu,"
+                "\"prefetch_semantics\":\"strict-lifecycle-v2: prefetch_hits=demand hits on prefetch-loaded slots and is <= prefetch_loads; prediction_hits=predicted experts already resident at plan time; prefetch_loads=actual prefetch H2D submissions\","
                 "\"cumulative\":{\"demand_hits\":%llu,\"demand_loads\":%llu,"
                 "\"demand_hit_rate\":%.4f,\"prefetch_hits\":%llu,\"prefetch_loads\":%llu,"
-                "\"prefetch_hit_rate\":%.4f,\"prefetch_dropped\":%llu,\"evictions\":%llu,"
-                "\"evicted_next_predicted\":%llu,\"h2d_bytes\":%llu,"
+                "\"prefetch_hit_rate\":%.4f,\"prediction_hits\":%llu,"
+                "\"prediction_resident_rate\":%.4f,\"prefetch_dropped\":%llu,"
+                "\"evictions\":%llu,\"evicted_next_predicted\":%llu,\"h2d_bytes\":%llu,"
                 "\"slot_map_uploads\":%llu,\"assignment_uploads\":%llu,"
                 "\"device_bytes\":%llu},"
                 "\"predictor\":{\"submitted\":%llu,\"consumed\":%llu,\"published\":%llu,"
-                "\"compared\":%llu,\"hits\":%llu,\"prefetch_hits\":%llu,"
-                "\"prefetch_loads\":%llu,\"thread_running\":%s}}",
+                "\"compared\":%llu,\"hits\":%llu,\"dropped\":%llu,"
+                "\"thread_running\":%s}}",
                 cache.config().slots_per_layer, total_slots,
                 (unsigned long long)(gpu ? gpu_bytes_used(gpu) : 0),
                 (unsigned long long)gpu_calls_total,
@@ -98,6 +109,7 @@ namespace si {
                 (unsigned long long)es.demand_loads, demand_hit_rate,
                 (unsigned long long)es.prefetch_hits,
                 (unsigned long long)es.prefetch_loads, prefetch_hit_rate,
+                (unsigned long long)es.prediction_hits, prediction_resident_rate,
                 (unsigned long long)es.prefetch_dropped,
                 (unsigned long long)es.evictions,
                 (unsigned long long)es.evicted_next,
@@ -110,8 +122,7 @@ namespace si {
                 (unsigned long long)ps.published,
                 (unsigned long long)ps.compared,
                 (unsigned long long)ps.hits,
-                (unsigned long long)es.prefetch_hits,
-                (unsigned long long)es.prefetch_loads,
+                (unsigned long long)ps.dropped,
                 ps.thread_running ? "true" : "false");
             return std::string(buf);
         }

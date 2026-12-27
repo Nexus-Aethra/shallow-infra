@@ -107,6 +107,10 @@ ExpertCache::~ExpertCache() {
             broker_.freeArena(p.map_dev[b], map_bytes, p.map_lease[b], 0);
             p.map_dev[b] = nullptr;
         }
+        if (p.assign_event) {
+            be_->eventRelease(p.assign_event);
+            p.assign_event = 0;
+        }
         const size_t assign_bytes =
             static_cast<size_t>(p.assign_cap_tokens) * cfg_.top_k * sizeof(int32_t);
         broker_.freeArena(p.tok_exp_dev, assign_bytes, p.tok_exp_lease, 0);
@@ -359,7 +363,18 @@ uint64_t ExpertCache::waitForCompute(int layer) {
     for (ESlot & s : p->slots) {
         if (s.state != ExpertSlotState::Loading) continue;
         for (uint64_t ev : s.events) {
-            if (be_->eventWaitCompute(ev)) ++n;
+            if (be_->eventWaitCompute(ev)) {
+                ++n;
+                continue;
+            }
+            // Fail closed (W7-08): an event-wait failure must not silently let
+            // compute read a slot whose H2D is still in flight.  Fall back to a
+            // host sync of the same event; if the event is unknown, refuse.
+            if (!be_->eventSync(ev))
+                throw std::runtime_error(
+                    "ExpertCache: prefetch event wait failed at layer " +
+                    std::to_string(p->layer));
+            ++n;
         }
     }
     return n;
@@ -445,9 +460,17 @@ void ExpertCache::ensureAssignmentCapacity(LayerPool & p, int n_tokens) {
     const size_t bytes = elems * sizeof(int32_t);
     const size_t old_bytes =
         static_cast<size_t>(p.assign_cap_tokens) * cfg_.top_k * sizeof(int32_t);
-    const uint64_t fence = p.assign_event; // e2 is enqueued after e1
-    broker_.freeArena(p.tok_exp_dev, old_bytes, p.tok_exp_lease, fence);
-    broker_.freeArena(p.tok_w_dev, old_bytes, p.tok_w_lease, fence);
+    // Drain and release the previous assignment fence before retiring the
+    // old buffers: a lease whose fence event has been released can never be
+    // reported ready by poll_reap().  Capacity growth only happens on larger
+    // prefill batches, so this one boundary wait is not on the decode path.
+    if (p.assign_event) {
+        be_->eventSync(p.assign_event);
+        be_->eventRelease(p.assign_event);
+        p.assign_event = 0;
+    }
+    broker_.freeArena(p.tok_exp_dev, old_bytes, p.tok_exp_lease, 0);
+    broker_.freeArena(p.tok_w_dev, old_bytes, p.tok_w_lease, 0);
     p.tok_exp_lease = p.tok_w_lease = 0;
     broker_.poll(); // reap if the fence is already complete (CPU/fake events)
     p.tok_exp_dev = static_cast<int32_t *>(
@@ -464,11 +487,25 @@ bool ExpertCache::setAssignmentsHost(int layer, int n_tokens, const int32_t * ex
     LayerPool * p = pool(layer);
     if (!p || n_tokens <= 0 || !experts || !weights) return false;
     ensureAssignmentCapacity(*p, n_tokens);
+    // Release the previous token's assignment fence before overwriting it.
+    // The consumer already synced that event before the MoE kernel launch, and
+    // the copy stream is FIFO, so this cannot race with an in-flight H2D.
+    if (p->assign_event) {
+        be_->eventRelease(p->assign_event);
+        p->assign_event = 0;
+    }
     const size_t elems = static_cast<size_t>(n_tokens) * cfg_.top_k;
     const size_t bytes = elems * sizeof(int32_t);
     const uint64_t e1 = be_->h2dAsync(p->tok_exp_dev, experts, bytes);
     const uint64_t e2 = be_->h2dAsync(p->tok_w_dev, weights, bytes);
-    if (!e1 || !e2) return false;
+    if (!e1 || !e2) {
+        if (e1) be_->eventRelease(e1);
+        if (e2) be_->eventRelease(e2);
+        return false;
+    }
+    // e1 is enqueued before e2 on the same stream; e2 fences both copies, so
+    // the e1 marker is released immediately instead of leaking per call.
+    be_->eventRelease(e1);
     p->assign_event = e2;
     ++p->stats.assignment_uploads;
     return true;
@@ -480,11 +517,20 @@ bool ExpertCache::setAssignmentsDevice(int layer, int n_tokens,
     LayerPool * p = pool(layer);
     if (!p || n_tokens <= 0 || !experts_dev || !weights_dev) return false;
     ensureAssignmentCapacity(*p, n_tokens);
+    if (p->assign_event) {
+        be_->eventRelease(p->assign_event);
+        p->assign_event = 0;
+    }
     const size_t elems = static_cast<size_t>(n_tokens) * cfg_.top_k;
     const size_t bytes = elems * sizeof(int32_t);
     const uint64_t e1 = be_->d2dAsync(p->tok_exp_dev, experts_dev, bytes);
     const uint64_t e2 = be_->d2dAsync(p->tok_w_dev, weights_dev, bytes);
-    if (!e1 || !e2) return false;
+    if (!e1 || !e2) {
+        if (e1) be_->eventRelease(e1);
+        if (e2) be_->eventRelease(e2);
+        return false;
+    }
+    be_->eventRelease(e1);
     p->assign_event = e2;
     ++p->stats.assignment_uploads;
     return true;
@@ -595,6 +641,7 @@ ExpertCache::GlobalStats ExpertCache::globalStats() const {
         g.demand_loads += s.demand_loads;
         g.prefetch_hits += s.prefetch_hits;
         g.prefetch_loads += s.prefetch_loads;
+        g.prediction_hits += s.prediction_hits;
         g.evictions += s.evictions;
         g.evicted_next += s.evicted_next;
         g.skipped += s.skipped;
