@@ -1,0 +1,13 @@
+plugin shallow-infra-backend-hip-gfx906 0.1.0
+description gfx906-specific HIP backend adaptation plugin for Shallow Infra; probes MI50 HIP runtime and executes a gfx906-compiled validation kernel
+mount /shallow-infra/backend-hip-gfx906
+state 1
+concurrency 2
+
+provide /shallow-infra/backend-hip-gfx906 1 {
+  description gfx906-specific HIP backend probe and validation interface
+  rpc info(bytes) -> bytes
+  rpc smoke(bytes) -> bytes
+  rpc microbench(bytes) -> bytes
+  rpc executor_selftest(bytes) -> bytes
+}

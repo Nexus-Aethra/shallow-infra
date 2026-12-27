@@ -1,0 +1,185 @@
+#include "gguf.hpp"
+#include "qwen4.hpp"
+#include "tokenizer.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <system_error>
+#include <string>
+#include <vector>
+
+using namespace si;
+
+static void usage() {
+    std::fprintf(stderr,
+        "Usage: shallow-infra-engine --model-dir DIR --prompt TEXT [--max-tokens N] [--threads T]\n"
+        "                           [--ids id1,id2,...] [--verbose] [--temp F]\n"
+        "                           [--once] [--logits-out FILE] [--gpu]\n");
+}
+
+static int argmax(const std::vector<float> & v) {
+    int best = 0;
+    for (int i = 1; i < (int)v.size(); ++i) if (v[(size_t)i] > v[(size_t)best]) best = i;
+    return best;
+}
+
+static std::vector<int> parse_ids(const std::string & s) {
+    std::vector<int> out;
+    size_t p = 0;
+    while (p < s.size()) {
+        size_t q = s.find(',', p);
+        if (q == std::string::npos) q = s.size();
+        if (q > p) out.push_back(std::stoi(s.substr(p, q - p)));
+        p = q + 1;
+    }
+    return out;
+}
+
+int main(int argc, char ** argv) {
+    std::string model_dir;
+    std::string prompt;
+    std::string ids_str;
+    std::string logits_out;
+    int max_tokens = 8;
+    int threads = 0;
+    bool verbose = false;
+    bool once = false;
+    bool use_gpu = false;
+    float temp = 0.0f;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--model-dir") model_dir = next();
+        else if (a == "--prompt") prompt = next();
+        else if (a == "--ids") ids_str = next();
+        else if (a == "--max-tokens") max_tokens = std::stoi(next());
+        else if (a == "--threads") threads = std::stoi(next());
+        else if (a == "--temp") temp = std::stof(next());
+        else if (a == "--logits-out") logits_out = next();
+        else if (a == "--verbose") verbose = true;
+        else if (a == "--once") once = true;
+        else if (a == "--gpu") use_gpu = true;
+        else if (a == "--help" || a == "-h") { usage(); return 0; }
+        else throw std::runtime_error("unknown arg: " + a);
+    }
+    if (model_dir.empty() || (prompt.empty() && ids_str.empty())) { usage(); return 1; }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(model_dir, ec)) {
+        throw std::runtime_error("model-dir is not a directory: " + model_dir);
+    }
+    std::vector<std::string> files;
+    for (const auto & entry : fs::directory_iterator(model_dir, ec)) {
+        if (ec) break;
+        if (entry.is_regular_file(ec)) files.push_back(entry.path().string());
+    }
+    if (ec) throw std::runtime_error("cannot list model-dir: " + model_dir + ": " + ec.message());
+    std::sort(files.begin(), files.end());
+    std::vector<std::string> shards;
+    for (int i = 1; i <= 2; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "-0000%d-of-00002.gguf", i);
+        const std::string suffix(buf);
+        bool found = false;
+        for (const std::string & path : files) {
+            if (path.size() >= suffix.size() &&
+                path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                shards.push_back(path);
+                found = true;
+                break;
+            }
+        }
+        if (!found) throw std::runtime_error("missing GGUF shard *" + suffix + " in " + model_dir);
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    GgufModel model(shards);
+    Tokenizer tok(model);
+    Qwen4Engine engine(model, tok, threads, verbose, use_gpu);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (verbose) {
+        std::fprintf(stderr, "[engine] loaded vocab=%d layers=%d hidden=%d in %.0f ms\n",
+                     tok.vocab_size(), engine.config().n_layer, engine.config().hidden,
+                     std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+
+    std::vector<int> prompt_ids = !ids_str.empty() ? parse_ids(ids_str) : tok.encode(prompt);
+    if (prompt_ids.empty()) throw std::runtime_error("empty prompt");
+    if (verbose) {
+        std::fprintf(stderr, "[engine] prompt_ids:");
+        for (int id : prompt_ids) std::fprintf(stderr, " %d", id);
+        std::fprintf(stderr, "\n");
+    }
+
+    const std::vector<float> * last_logits = nullptr;
+    for (size_t i = 0; i < prompt_ids.size(); ++i) last_logits = &engine.forward(prompt_ids[i]);
+
+    if (once) {
+        int best = argmax(*last_logits);
+        std::printf("next_token=%d text=", best);
+        std::fwrite(tok.token_text(best).data(), 1, tok.token_text(best).size(), stdout);
+        std::printf("\n");
+        if (!logits_out.empty()) {
+            std::ofstream f(logits_out, std::ios::binary);
+            f.write((const char *)last_logits->data(), (std::streamsize)(last_logits->size() * sizeof(float)));
+        }
+        return 0;
+    }
+
+    std::vector<int> generated;
+    uint64_t rng = 0x123456789abcdefULL;
+    auto sample = [&](const std::vector<float> & lg) -> int {
+        if (temp <= 0.0f) return argmax(lg);
+        std::vector<std::pair<float, int>> v;
+        v.reserve(lg.size());
+        for (int i = 0; i < (int)lg.size(); ++i) v.emplace_back(lg[(size_t)i], i);
+        std::partial_sort(v.begin(), v.begin() + std::min<size_t>(v.size(), 64), v.end(),
+                          [](const auto & a, const auto & b) { return a.first > b.first; });
+        float mx = v[0].first;
+        double sum = 0.0;
+        std::vector<float> p(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            p[i] = std::exp((v[i].first - mx) / temp);
+            sum += p[i];
+        }
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        double r = double(rng >> 11) * (1.0 / 9007199254740992.0) * sum;
+        double acc = 0.0;
+        for (size_t i = 0; i < v.size(); ++i) {
+            acc += p[i];
+            if (r <= acc) return v[i].second;
+        }
+        return v.back().second;
+    };
+
+    for (int step = 0; step < max_tokens; ++step) {
+        int next = sample(*last_logits);
+        if (next == tok.eos_id()) break;
+        generated.push_back(next);
+        std::string text = tok.token_text(next);
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fflush(stdout);
+        if (step + 1 < max_tokens) last_logits = &engine.forward(next);
+    }
+    std::printf("\n");
+    if (verbose) {
+        std::fprintf(stderr, "[engine] generated ids:");
+        for (int id : generated) std::fprintf(stderr, " %d", id);
+        std::fprintf(stderr, "\n");
+        const auto t2 = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[engine] total %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(t2 - t0).count());
+    }
+    return 0;
+}

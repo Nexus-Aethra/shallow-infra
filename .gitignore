@@ -1,0 +1,10 @@
+# 本地敏感凭据（SSH 密码等），绝不提交/外传
+docs/SSH.md
+
+# 构建产物与本地运行文件
+build/
+**/target/
+**/build/
+*.o
+*.so
+*.pid

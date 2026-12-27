@@ -1,0 +1,75 @@
+{
+  "ok": true,
+  "passed": true,
+  "backend": "hip-gfx906",
+  "compiled_for": "gfx906",
+  "executor_abi": "v1",
+  "dual_line": {
+    "gpu_compute_line": "compute_stream",
+    "cpu_prefetch_line": "copy_stream",
+    "slot_map_generations": [
+      0,
+      1
+    ],
+    "slot_maps_double_buffered": true,
+    "assignments_double_buffered": true,
+    "compute_waited_prefetch_event": false,
+    "compute_waited_prefetch_generation_1": true
+  },
+  "host_mapping": {
+    "mode": "nexus_read_only_full_mmap",
+    "mapped_bytes": 4456448,
+    "file_bytes": 4456448,
+    "slot_bytes": 278528,
+    "host_register": "read_only"
+  },
+  "shape": {
+    "slots": 16,
+    "active_slots": 8,
+    "prefetch_slots": 8,
+    "experts": 32,
+    "tokens": 4,
+    "top_k": 8,
+    "rows": 128,
+    "cols": 2048,
+    "compute_repeat": 80
+  },
+  "async_upload": {
+    "prefetch_bytes": 2228224,
+    "copy_stream_bytes_per_sec": 7962493000.0,
+    "prefetch_slots": 8,
+    "prefetch_slot_map": true,
+    "prefetch_assignments": true
+  },
+  "accuracy": {
+    "phase1_max_abs_error": 3.541157e-06,
+    "phase2_max_abs_error": 3.616319e-06,
+    "tolerance": 0.002
+  },
+  "timing_ms": {
+    "prefetch": 0.27984,
+    "compute_generation_0": 6.363198,
+    "compute_start_to_prefetch_done": 0.12928,
+    "prefetch_overlapped_compute": true
+  },
+  "verification": {
+    "phase1_used_generation_0_map": true,
+    "phase1_uploaded_slots": [
+      0,
+      7
+    ],
+    "phase1_verified_experts": [
+      0,
+      7
+    ],
+    "phase2_uploaded_slots": [
+      8,
+      15
+    ],
+    "phase2_verified_experts": [
+      8,
+      15
+    ],
+    "prefetch_did_not_mutate_active_slots": true
+  }
+}
