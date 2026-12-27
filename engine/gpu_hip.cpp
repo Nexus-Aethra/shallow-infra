@@ -1,40 +1,47 @@
 // Shallow Infra — DeviceBackend v2 implementation for the gfx906 HIP backend.
 //
-// Organizer scaffold (2026-12-27): lifecycle, streams, device memory, copy
-// stream + event API, scratch workspace, stats, and the m==1 quantized GEMV
-// dispatch needed by the first GPU packages.  W1 owns this file from here on:
-// it extends gpu_matmul to m>1 GEMM and BF16/F32/F16 types, implements
-// gpu_moe_grouped, and may promote the compute stream to a dedicated
-// non-blocking stream (in which case all kernel launches in W1/W2/W3 kernel
-// wrappers take gpu_compute_stream(h) as their explicit stream argument).
+// W1 ownership (2026-12-27):
+//   * dedicated non-blocking compute stream (every W1 kernel launch takes
+//     gpu_compute_stream(h) explicitly); copy stream stays independent;
+//   * lifecycle / device memory / async copies + events / workspace arena /
+//     stats are maintained for real, with accurate byte and sync counters;
+//   * gpu_moe_grouped is implemented here (slot-pool validation + ABI launch
+//     + optional large-ff scratch);
+//   * gpu_matmul lives in gpu_matmul_ops.cpp and calls the stream-aware GEMM
+//     ABI in the gfx906 helper library.
 //
 // Compiled with hipcc; links the gfx906 kernel helper library
 // (libshallow_infra_hip_gfx906.so).
 #include "gpu.hpp"
+
+#include "quant.hpp"
+#include "gfx906_moe_grouped_abi.h"
 
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
 
-extern "C" {
-int si_hip_gfx906_gemv_q8_0_f32(const void * w, const float * x, float * y, int rows, int cols);
-int si_hip_gfx906_gemv_q4_K_f32(const void * w, const float * x, float * y, int rows, int cols);
-int si_hip_gfx906_gemv_q5_K_f32(const void * w, const float * x, float * y, int rows, int cols);
-int si_hip_gfx906_gemv_q6_K_f32(const void * w, const float * x, float * y, int rows, int cols);
-}
-
 namespace si {
 
 struct GpuHandle {
-    // compute_stream is the legacy default stream in the scaffold; W1 may move
-    // it to a dedicated non-blocking stream and pass it to every kernel.
+    // Dedicated non-blocking compute stream.  All matmul / grouped-MoE /
+    // future W2/W3 kernel launches are enqueued here with an explicit stream
+    // argument; the legacy null stream is never used by package code.
     hipStream_t compute_stream = nullptr;
+    // Independent non-blocking copy stream for async H2D/D2H/D2D.
     hipStream_t copy_stream = nullptr;
+
     uint64_t next_event = 1;
     std::unordered_map<uint64_t, hipEvent_t> events;
     std::unordered_map<void *, size_t> allocs;
     GpuBackendStats stats;
+
+    // Growable device scratch for gpu_moe_grouped when ff*4 exceeds the
+    // per-block shared-memory budget.  Registered in `allocs` for accounting
+    // and cleanup.  All use is stream-ordered on compute_stream.
+    void * moe_scratch = nullptr;
+    size_t moe_scratch_cap = 0;
 };
 
 struct GpuWorkspace {
@@ -61,7 +68,18 @@ inline void note_free(GpuHandle * h, void * p) {
     h->allocs.erase(it);
 }
 
-} // namespace
+inline void note_host_sync(GpuHandle * h) {
+    if (h) ++h->stats.host_syncs;
+}
+
+}  // namespace
+
+// Internal stats hook used by gpu_matmul_ops.cpp (which is compiled by g++ and
+// cannot see the GpuHandle definition).  One compute_ops count per successful
+// matmul / grouped / marker enqueue.
+void gpu_w1_note_compute_enqueue(GpuHandle * h) {
+    if (h) ++h->stats.compute_ops;
+}
 
 GpuHandle * gpu_create_hip(char * err, size_t err_cap) {
     int ndev = 0;
@@ -76,6 +94,13 @@ GpuHandle * gpu_create_hip(char * err, size_t err_cap) {
         return nullptr;
     }
     GpuHandle * h = new GpuHandle();
+    e = hipStreamCreateWithFlags(&h->compute_stream, hipStreamNonBlocking);
+    if (e != hipSuccess) {
+        if (err && err_cap)
+            std::snprintf(err, err_cap, "hipStreamCreate(compute) failed: %s", hipGetErrorString(e));
+        delete h;
+        return nullptr;
+    }
     // Dedicated copy stream for async H2D/D2H (weight prefetch, expert slots,
     // KV page fills).  Non-blocking so it never serializes with compute.
     if (hipStreamCreateWithFlags(&h->copy_stream, hipStreamNonBlocking) != hipSuccess)
@@ -85,10 +110,18 @@ GpuHandle * gpu_create_hip(char * err, size_t err_cap) {
 
 void gpu_destroy(GpuHandle * h) {
     if (!h) return;
-    for (auto & kv : h->events) hipEventDestroy(kv.second);
+    // Best-effort drain so in-flight work does not touch freed allocations.
+    if (h->compute_stream) (void)hipStreamSynchronize(h->compute_stream);
+    if (h->copy_stream) (void)hipStreamSynchronize(h->copy_stream);
+    for (auto & kv : h->events) (void)hipEventDestroy(kv.second);
     h->events.clear();
-    if (h->copy_stream) hipStreamDestroy(h->copy_stream);
-    if (h->compute_stream) hipStreamDestroy(h->compute_stream);
+    // Release any allocations still tracked (user buffers, workspace, scratch).
+    for (auto & kv : h->allocs) (void)hipFree(kv.first);
+    h->allocs.clear();
+    h->moe_scratch = nullptr;
+    h->moe_scratch_cap = 0;
+    if (h->copy_stream) (void)hipStreamDestroy(h->copy_stream);
+    if (h->compute_stream) (void)hipStreamDestroy(h->compute_stream);
     delete h;
 }
 
@@ -97,13 +130,13 @@ void * gpu_copy_stream(GpuHandle * h) { return h ? (void *)h->copy_stream : null
 
 bool gpu_compute_sync(GpuHandle * h) {
     if (!h) return false;
-    ++h->stats.host_syncs;
+    note_host_sync(h);
     return hipStreamSynchronize(h->compute_stream) == hipSuccess;
 }
 
 bool gpu_copy_sync(GpuHandle * h) {
     if (!h || !h->copy_stream) return h != nullptr;
-    ++h->stats.host_syncs;
+    note_host_sync(h);
     return hipStreamSynchronize(h->copy_stream) == hipSuccess;
 }
 
@@ -127,7 +160,7 @@ void * gpu_upload(GpuHandle * h, const void * host, size_t nbytes) {
     void * dev = nullptr;
     if (hipMalloc(&dev, nbytes) != hipSuccess) return nullptr;
     if (hipMemcpy(dev, host, nbytes, hipMemcpyHostToDevice) != hipSuccess) {
-        hipFree(dev);
+        (void)hipFree(dev);
         return nullptr;
     }
     note_alloc(h, dev, nbytes);
@@ -139,6 +172,8 @@ void * gpu_upload(GpuHandle * h, const void * host, size_t nbytes) {
 
 bool gpu_h2d_sync(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes) {
     if (!h || !dst_dev || !src_host || nbytes == 0) return false;
+    // Order against prior compute work that may read/write dst_dev.
+    note_host_sync(h);
     if (hipStreamSynchronize(h->compute_stream) != hipSuccess) return false;
     if (hipMemcpy(dst_dev, src_host, nbytes, hipMemcpyHostToDevice) != hipSuccess) return false;
     h->stats.h2d_bytes += nbytes;
@@ -148,6 +183,7 @@ bool gpu_h2d_sync(GpuHandle * h, void * dst_dev, const void * src_host, size_t n
 
 bool gpu_d2h_sync(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes) {
     if (!h || !dst_host || !src_dev || nbytes == 0) return false;
+    note_host_sync(h);
     if (hipStreamSynchronize(h->compute_stream) != hipSuccess) return false;
     if (hipMemcpy(dst_host, src_dev, nbytes, hipMemcpyDeviceToHost) != hipSuccess) return false;
     h->stats.d2h_bytes += nbytes;
@@ -157,6 +193,7 @@ bool gpu_d2h_sync(GpuHandle * h, void * dst_host, const void * src_dev, size_t n
 
 bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nbytes) {
     if (!h || !dst_dev || !src_dev || nbytes == 0) return false;
+    note_host_sync(h);
     if (hipStreamSynchronize(h->compute_stream) != hipSuccess) return false;
     if (hipMemcpy(dst_dev, src_dev, nbytes, hipMemcpyDeviceToDevice) != hipSuccess) return false;
     ++h->stats.copy_ops;
@@ -168,7 +205,7 @@ static uint64_t record_event_on(GpuHandle * h, hipStream_t stream) {
     hipEvent_t ev = nullptr;
     if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) return 0;
     if (hipEventRecord(ev, stream) != hipSuccess) {
-        hipEventDestroy(ev);
+        (void)hipEventDestroy(ev);
         return 0;
     }
     const uint64_t id = h->next_event++;
@@ -252,7 +289,7 @@ bool gpu_event_sync(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    ++h->stats.host_syncs;
+    note_host_sync(h);
     return hipEventSynchronize(it->second) == hipSuccess;
 }
 
@@ -260,7 +297,7 @@ void gpu_event_release(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return;
-    hipEventDestroy(it->second);
+    (void)hipEventDestroy(it->second);
     h->events.erase(it);
     h->stats.events_live = h->events.size();
 }
@@ -298,29 +335,80 @@ void gpu_workspace_destroy(GpuWorkspace * ws) {
     delete ws;
 }
 
-bool gpu_matmul(GpuHandle * h, const void * w_dev, int w_type, int rows, int cols,
-                int m, const float * x_dev, float * y_dev) {
-    if (!h || !w_dev || !x_dev || !y_dev || rows <= 0 || cols <= 0 || m <= 0) return false;
-    // Scaffold: m == 1 decode GEMV for the four GGUF quant types already
-    // implemented in gfx906_kernels.cpp.  W1 adds BF16/F32/F16, m > 1 GEMM and
-    // stream-aware launches.
-    if (m != 1) return false;
-    int rc = -1;
-    switch (w_type) {
-        case 8: rc = si_hip_gfx906_gemv_q8_0_f32(w_dev, x_dev, y_dev, rows, cols); break;
-        case 12: rc = si_hip_gfx906_gemv_q4_K_f32(w_dev, x_dev, y_dev, rows, cols); break;
-        case 13: rc = si_hip_gfx906_gemv_q5_K_f32(w_dev, x_dev, y_dev, rows, cols); break;
-        case 14: rc = si_hip_gfx906_gemv_q6_K_f32(w_dev, x_dev, y_dev, rows, cols); break;
-        default: return false;
+// ---------------------------------------------------------------------------
+// Grouped MoE expert GEMM (slot-pool layout from gpu.hpp)
+// ---------------------------------------------------------------------------
+
+bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
+    if (!h || !h->compute_stream) return false;
+    if (args.gate_slots == nullptr || args.up_slots == nullptr || args.down_slots == nullptr ||
+        args.slot_map == nullptr || args.token_experts == nullptr || args.token_weights == nullptr ||
+        args.x == nullptr || args.out == nullptr) {
+        return false;
     }
+    if (args.n_tokens <= 0 || args.top_k <= 0 || args.n_slots <= 0 || args.n_experts <= 0 ||
+        args.hidden <= 0 || args.ff <= 0) {
+        return false;
+    }
+    if (args.w_type != 8 && args.w_type != 12 && args.w_type != 13 && args.w_type != 14)
+        return false;
+
+    // Strict GGUF layout validation: stride = quant_row_bytes(cols) * rows.
+    size_t rb_gu = 0, rb_d = 0;
+    try {
+        rb_gu = type_row_bytes(static_cast<GgufType>(args.w_type), static_cast<size_t>(args.hidden));
+        rb_d = type_row_bytes(static_cast<GgufType>(args.w_type), static_cast<size_t>(args.ff));
+    } catch (...) {
+        return false;
+    }
+    const size_t expect_gu = static_cast<size_t>(args.ff) * rb_gu;
+    const size_t expect_d = static_cast<size_t>(args.hidden) * rb_d;
+    if (args.slot_stride_gate_up != expect_gu || args.slot_stride_down != expect_d)
+        return false;
+
+    // Large-ff fallback scratch (per-assignment h[ff] vectors).  The common
+    // case (ff*4 <= 32 KiB) uses dynamic shared memory inside the kernel.
+    SiGfxMoeGroupedArgs a{};
+    a.gate_slots = args.gate_slots;
+    a.up_slots = args.up_slots;
+    a.down_slots = args.down_slots;
+    a.slot_map = args.slot_map;
+    a.token_experts = args.token_experts;
+    a.token_weights = args.token_weights;
+    a.w_type = args.w_type;
+    a.n_tokens = args.n_tokens;
+    a.top_k = args.top_k;
+    a.n_slots = args.n_slots;
+    a.n_experts = args.n_experts;
+    a.hidden = args.hidden;
+    a.ff = args.ff;
+    a.slot_stride_gate_up = args.slot_stride_gate_up;
+    a.slot_stride_down = args.slot_stride_down;
+    a.x = args.x;
+    a.out = args.out;
+
+    const size_t lds_bytes = static_cast<size_t>(args.ff) * sizeof(float);
+    if (lds_bytes > 32u * 1024u) {
+        const size_t need = static_cast<size_t>(args.n_tokens) * args.top_k * lds_bytes;
+        if (need > h->moe_scratch_cap) {
+            if (h->moe_scratch) {
+                gpu_free(h, h->moe_scratch, h->moe_scratch_cap);
+                h->moe_scratch = nullptr;
+                h->moe_scratch_cap = 0;
+            }
+            void * p = gpu_alloc(h, need);
+            if (!p) return false;
+            h->moe_scratch = p;
+            h->moe_scratch_cap = need;
+        }
+        a.scratch = h->moe_scratch;
+        a.scratch_bytes = h->moe_scratch_cap;
+    }
+
+    const int rc = si_hip_gfx906_moe_grouped_on_stream(h->compute_stream, &a);
     if (rc != 0) return false;
     ++h->stats.compute_ops;
     return true;
-}
-
-bool gpu_moe_grouped(GpuHandle *, const GpuMoeGroupedArgs &) {
-    // W1 implements the grouped MoE GEMM (see gpu.hpp contract).
-    return false;
 }
 
 bool gpu_stats(const GpuHandle * h, GpuBackendStats * out) {
