@@ -39,8 +39,9 @@ if [[ ! -f "$HELPER" ]]; then
   bash "$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh"
 fi
 
-echo "==> compiling gpu_hip.cpp (hipcc)"
-hipcc -O3 -fPIC -std=c++17 -I. -I"$KERNEL_INC" -c gpu_hip.cpp -o "$GPU_OBJ"
+echo "==> compiling gpu_hip.cpp (thin C ABI + si::memory wrapper, g++)"
+g++ -O3 -fPIC -std=c++17 -I. -I"$WT_ROOT/memory/include" -I"$KERNEL_INC" \
+  -c gpu_hip.cpp -o "$GPU_OBJ"
 
 W4_SRCS=(
   kv_page_store.cpp
@@ -58,6 +59,7 @@ W4_SRCS=(
   vram_lease.cpp
   vram_plan_builder.cpp
   vram_host_backing.cpp
+  gpu_matmul_ops.cpp
 )
 
 # test_vram_w4_integration drives the real si::memory::VramManager state
