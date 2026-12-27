@@ -1,0 +1,110 @@
+#include "qwen4_impl.hpp"
+
+namespace si {
+// Equivalent method definitions moved from the former monolithic qwen4.cpp.
+
+    int Qwen4Engine::Impl::ple_hist_len() const { return (cfg.ple_conv_k - 1) * cfg.ple_ngram; }
+
+    void Qwen4Engine::Impl::reset_state() {
+        for (auto & g : gdn_states) {
+            g.conv_hist.assign((size_t)gdn_conv_channels() * (cfg.ssm_conv_k - 1), 0.0f);
+            g.ssm.assign((size_t)cfg.n_ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim, 0.0f);
+        }
+        for (auto & q : qsa_states) {
+            q.k_cache.clear();
+            q.v_cache.clear();
+            q.idx_raw.clear();
+            q.idx_pools.clear();
+            q.idx_queries = 0;
+            q.idx_selected_cells_total = 0;
+            q.idx_pools_total = 0;
+        }
+        ple_hist.assign((size_t)hc_dim * ple_hist_len(), 0.0f);
+        mixed_.assign((size_t)hc_dim, 0.0f);
+        history.clear();
+        pos = 0;
+        logits.clear();
+        trunk_res_hist.clear();
+        mtp_qsa = QsaState{};
+        mtp_pos = 0;
+        mtp_h.clear();
+        mtp_logits.clear();
+    }
+
+    const std::vector<float> & Qwen4Engine::Impl::forward(int token_id) {
+        const auto t0 = std::chrono::steady_clock::now();
+        // QSA now supports long context via block indexer sparse selection;
+        // SI_QSA_DENSE=1 forces the full dense cell list (debug/reference).
+        begin_token_experts();
+        std::vector<float> emb((size_t)cfg.hidden);
+        dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
+                       (size_t)cfg.hidden, emb.data());
+        std::vector<float> res((size_t)hc_dim);
+        for (int c = 0; c < cfg.hc; ++c) {
+            std::memcpy(res.data() + (size_t)c * cfg.hidden, emb.data(),
+                        (size_t)cfg.hidden * sizeof(float));
+        }
+        std::vector<float> ple_emb;
+        compute_ple_emb(token_id, ple_emb);
+
+        cur_.resize((size_t)cfg.hidden);
+        std::vector<float> inject;
+        for (int il = 0; il < cfg.n_layer; ++il) {
+            const LayerW & L = layers[(size_t)il];
+            if (il == cfg.ple_layer) apply_ple(res, ple_emb);
+
+            hc_mix(res, L.hc_attn, inject, "attn", il);
+            cur_ = mixed_;
+            std::vector<float> block = L.recr
+                ? gdn_forward(L, il)
+                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il);
+            hc_combine(res, block, inject);
+
+            hc_mix(res, L.hc_ffn, inject, "ffn", il);
+            cur_ = mixed_;
+            block = moe_forward(L, il);
+            hc_combine(res, block, inject);
+        }
+        end_token_experts();
+
+        // h_nextn source for MTP: wide HC residual after the final trunk layer,
+        // before the output HC head. Indexed by the position just processed.
+        trunk_res_hist.push_back(res);
+
+        HcW head;
+        head.norm = head_norm;
+        head.head_down = head_down;
+        head.up = head_up;
+        hc_mix(res, head, inject, "head", -1); // result in mixed_
+        dump("result_norm", -1, mixed_.data(), mixed_.size());
+        logits.resize(output_weight->rows());
+        if (runtime_ && chain) {
+            if (!chain->matvec(device_tensor(*output_weight), output_weight->type,
+                                output_weight->rows(), output_weight->ne0(),
+                                mixed_.data(), logits.data()))
+                throw std::runtime_error("W1 lm_head matvec failed");
+        } else {
+            matvec(*output_weight, mixed_.data(), logits.data());
+        }
+        dump("result_output", -1, logits.data(), logits.size());
+        if (qsa_dump_on() && qsa_dump_pos.count(pos)) {
+            const std::string lp = qsa_dump_dir + "/logits_p" + std::to_string(pos) + ".f32";
+            FILE * lf = std::fopen(lp.c_str(), "wb");
+            if (lf) { std::fwrite(logits.data(), sizeof(float), logits.size(), lf); std::fclose(lf); }
+        }
+
+        history.push_back(token_id);
+        ++pos;
+        if (verbose) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::fprintf(stderr, "[engine] token=%d pos=%d forward_ms=%.1f gpu_calls=%llu cpu_calls=%llu\n",
+                         token_id, pos - 1, ms,
+                         (unsigned long long)gpu_calls, (unsigned long long)cpu_calls);
+            gpu_calls = 0;
+            cpu_calls = 0;
+        }
+        return logits;
+    }
+
+} // namespace si

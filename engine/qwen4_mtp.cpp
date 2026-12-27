@@ -1,0 +1,277 @@
+#include "qwen4_impl.hpp"
+
+namespace si {
+// Equivalent method definitions moved from the former monolithic qwen4.cpp.
+
+    Qwen4Engine::Impl::TargetSnapshot Qwen4Engine::Impl::snapshot_target() const {
+        TargetSnapshot s;
+        s.gdn = gdn_states;
+        s.qsa = qsa_states;
+        s.ple_hist = ple_hist;
+        s.history = history;
+        s.logits = logits;
+        s.pos = pos;
+        s.res_hist = trunk_res_hist;
+        return s;
+    }
+
+    void Qwen4Engine::Impl::restore_target(const TargetSnapshot & s) {
+        gdn_states = s.gdn;
+        qsa_states = s.qsa;
+        ple_hist = s.ple_hist;
+        history = s.history;
+        logits = s.logits;
+        pos = s.pos;
+        trunk_res_hist = s.res_hist;
+    }
+
+    // One blk.40 MTP step. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
+    // the trunk post-layer residual for the boundary call, or the previous MTP
+    // h_next residual for autoregressive draft calls. Returns draft logits.
+    const std::vector<float> & Qwen4Engine::Impl::mtp_run(int token_id, const std::vector<float> & h_in) {
+        const int H = cfg.hidden;
+        const int HC = hc_dim;
+
+        std::vector<float> emb((size_t)H);
+        dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
+                      (size_t)H, emb.data());
+        std::vector<float> e_norm((size_t)H);
+        rmsnorm(emb.data(), mtp.enorm, H, cfg.rms_eps, e_norm.data());
+
+        // nextn.hnorm is one RMS over the full 8192-wide HC residual, then the
+        // result is viewed as hc=4 streams of hidden=2048.
+        std::vector<float> h_norm((size_t)HC);
+        rmsnorm(h_in.data(), mtp.hnorm, HC, cfg.rms_eps, h_norm.data());
+
+        // Per stream: eh_in = concat(e_norm[H], h_norm_c[H]) (2H=4096), then
+        // eh_proj [4096,2048] -> one 2048 residual slice. Layout matches the
+        // ggml concat+reshape: four contiguous 4096 blocks, block c = [e;h_c].
+        std::vector<float> res_hc((size_t)HC);
+        std::vector<float> eh((size_t)(2 * H));
+        std::vector<float> proj((size_t)H);
+        for (int c = 0; c < cfg.hc; ++c) {
+            std::memcpy(eh.data(), e_norm.data(), (size_t)H * sizeof(float));
+            std::memcpy(eh.data() + H, h_norm.data() + (size_t)c * H,
+                        (size_t)H * sizeof(float));
+            matvec(*mtp.eh_proj, eh.data(), proj.data());
+            std::memcpy(res_hc.data() + (size_t)c * H, proj.data(),
+                        (size_t)H * sizeof(float));
+        }
+
+        // Full blk.40 block: HC-attn -> QSA (private cache) -> HC-FFN -> MoE.
+        // No PLE and no GDN in the MTP graph (mirrors llama.cpp graph_mtp).
+        std::vector<float> inject;
+        hc_mix(res_hc, mtp.layer.hc_attn, inject, "mtp_attn", 40);
+        cur_ = mixed_;
+        std::vector<float> block = qsa_forward(mtp.layer, mtp_qsa, mtp_pos, 40);
+        hc_combine(res_hc, block, inject);
+
+        hc_mix(res_hc, mtp.layer.hc_ffn, inject, "mtp_ffn", 40);
+        cur_ = mixed_;
+        block = moe_forward(mtp.layer, 40); // il=40 => CPU experts (not slot-managed)
+        hc_combine(res_hc, block, inject);
+
+        mtp_h = res_hc;
+        ++mtp_pos;
+
+        // nextn HC head (same structure as the trunk output head), then the
+        // shared lm_head output.weight.
+        hc_mix(res_hc, mtp.head, inject, "mtp_head", 40); // result in mixed_
+        mtp_logits.resize(output_weight->rows());
+        matvec(*output_weight, mixed_.data(), mtp_logits.data());
+        return mtp_logits;
+    }
+
+    // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
+    // speculative suffix on rollback; replays missing prefix positions using the
+    // stored trunk residuals (the graph_mtp "prefill with target h" semantics).
+    uint64_t Qwen4Engine::Impl::mtp_seed_to(int target_len) {
+        const int kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const int idim = cfg.indexer_head_dim;
+        const int kp = mtp.layer.qsa.kpool > 0 ? mtp.layer.qsa.kpool : cfg.compress_ratio;
+        uint64_t seeded = 0;
+        if (mtp_pos > target_len) {
+            mtp_qsa.k_cache.resize((size_t)target_len * kv_dim);
+            mtp_qsa.v_cache.resize((size_t)target_len * kv_dim);
+            mtp_qsa.idx_raw.resize((size_t)target_len * idim);
+            mtp_qsa.idx_pools.resize((size_t)(target_len / kp) * idim);
+            mtp_pos = target_len;
+        }
+        while (mtp_pos < target_len) {
+            const int i = mtp_pos;
+            mtp_run(history[(size_t)i], trunk_res_hist[(size_t)i]);
+            ++seeded;
+        }
+        return seeded;
+    }
+
+    std::vector<int> Qwen4Engine::Impl::generate_greedy_mtp(const std::vector<int> & prompt_ids,
+                                         int max_tokens, int D, MtpStats * st) {
+        const auto wall0 = std::chrono::steady_clock::now();
+        std::vector<int> out;
+
+        // Fallback: no MTP weights -> plain authoritative greedy loop.
+        if (!mtp.ok) {
+            for (int id : prompt_ids) forward(id);
+            while ((int)out.size() < max_tokens) {
+                int nx = argmax_vec(logits);
+                if (nx == tok.eos_id()) break;
+                out.push_back(nx);
+                if ((int)out.size() < max_tokens) forward(nx);
+            }
+            if (st) {
+                st->enabled = 0;
+                st->final_pos = pos;
+                st->total_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - wall0).count();
+            }
+            return out;
+        }
+
+        D = std::max(1, D);
+        uint64_t mtp_fwd = 0, tgt_fwd = 0, seed_fwd = 0;
+        double mtp_ms = 0.0, tgt_ms = 0.0;
+        uint64_t proposed = 0, accepted = 0;
+        int rounds = 0;
+
+        auto now_ms = []() {
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        for (int id : prompt_ids) {
+            const double a = now_ms();
+            forward(id);
+            tgt_ms += now_ms() - a;
+            ++tgt_fwd;
+        }
+
+        const int eos = tok.eos_id();
+        while ((int)out.size() < max_tokens) {
+            ++rounds;
+            const int y0 = argmax_vec(logits);
+
+            // Align MTP cache to the prefix excluding the last processed token;
+            // the boundary MTP call below re-processes that token with trunk h.
+            {
+                const double a = now_ms();
+                seed_fwd += mtp_seed_to(pos - 1);
+                mtp_ms += now_ms() - a;
+            }
+
+            // Boundary call: last processed token + its trunk residual -> m0.
+            {
+                const double a = now_ms();
+                mtp_run(history[(size_t)(pos - 1)], trunk_res_hist[(size_t)(pos - 1)]);
+                ++mtp_fwd;
+                mtp_ms += now_ms() - a;
+            }
+
+            // Autoregressive draft chain: feed y0 then each draft, feeding back
+            // the previous MTP h_next. Produces d1..dD (predictions for the next
+            // D positions after y0).
+            std::vector<int> drafts;
+            drafts.reserve((size_t)D);
+            int feed = y0;
+            for (int j = 0; j < D; ++j) {
+                const double a = now_ms();
+                const std::vector<float> & lg = mtp_run(feed, mtp_h);
+                ++mtp_fwd;
+                mtp_ms += now_ms() - a;
+                const int d = argmax_vec(lg);
+                drafts.push_back(d);
+                feed = d;
+            }
+
+            // Transactional target verification.  Each candidate feed owns a
+            // W4 SessionManager/PageManager tentative transaction: a matching
+            // draft commits its KV page/device-state writes, while the first
+            // mismatch rolls that feed back and restores the host target
+            // snapshot.  Accepted prefix pages therefore stay canonical and a
+            // rejected tail leaves no dirty/COW page behind.
+            std::vector<TargetSnapshot> snaps;
+            snaps.reserve((size_t)D);
+            std::vector<int> outs;
+            outs.reserve((size_t)D);
+            int feed_tok = y0;
+            int a = 0;
+            for (int j = 1; j <= D; ++j) {
+                snaps.push_back(snapshot_target());
+                SessionManager * sessions = runtime_ ? runtime_->sessions() : nullptr;
+                const int sid = runtime_ ? runtime_->sessionId() : -1;
+                bool tx_open = sessions && sid >= 0 && sessions->beginTentative(sid);
+
+                const double t0 = now_ms();
+                const std::vector<float> & lg = forward(feed_tok);
+                ++tgt_fwd;
+                tgt_ms += now_ms() - t0;
+                const int out_id = argmax_vec(lg);
+                outs.push_back(out_id);
+                const bool match = out_id == drafts[(size_t)(j - 1)];
+
+                if (match) {
+                    ++a;
+                    if (tx_open) sessions->commitTentative(sid);
+                } else {
+                    if (tx_open) sessions->rollbackTentative(sid);
+                    restore_target(snaps.back());
+                    break;
+                }
+                if (j < D) feed_tok = drafts[(size_t)(j - 1)];
+            }
+
+            proposed += (uint64_t)D;
+            accepted += (uint64_t)a;
+
+            // On rejection logits were restored to the pre-feed boundary, so
+            // pending is the rejected candidate/feed token and is processed
+            // authoritatively outside the tentative transaction.  On full
+            // acceptance pending is the next token after the verified block.
+            const int pending = argmax_vec(logits);
+            {
+                const double t = now_ms();
+                forward(pending);
+                ++tgt_fwd;
+                tgt_ms += now_ms() - t;
+            }
+
+            out.push_back(y0);
+            for (int j = 1; j <= a; ++j) out.push_back(drafts[(size_t)(j - 1)]);
+
+            bool hit_eos = false;
+            for (int id : out)
+                if (id == eos) { hit_eos = true; break; }
+            if (hit_eos) {
+                std::vector<int> clean;
+                for (int id : out) {
+                    if (id == eos) break;
+                    clean.push_back(id);
+                }
+                out.swap(clean);
+                break;
+            }
+        }
+
+        if ((int)out.size() > max_tokens) out.resize(max_tokens);
+        const double total_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - wall0).count();
+
+        if (st) {
+            st->enabled = 1;
+            st->draft_d = D;
+            st->rounds = rounds;
+            st->drafts_proposed = proposed;
+            st->drafts_accepted = accepted;
+            st->acceptance_rate = proposed ? double(accepted) / double(proposed) : 0.0;
+            st->mtp_forwards = mtp_fwd;
+            st->target_forwards = tgt_fwd;
+            st->seed_forwards = seed_fwd;
+            st->mtp_ms = mtp_ms;
+            st->target_ms = tgt_ms;
+            st->total_ms = total_ms;
+            st->final_pos = pos;
+        }
+        return out;
+    }
+
+} // namespace si

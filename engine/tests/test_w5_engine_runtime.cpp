@@ -5,6 +5,7 @@
 // W4 session+page COW.  Full GGUF/Qwen4 output comparison is driven by
 // run_w5_tests.sh.
 #include "../engine_runtime.hpp"
+#include "../gpu_runner.hpp"
 #include "../gpu_vec.hpp"
 
 #include <cmath>
@@ -111,6 +112,44 @@ void test_w3_rmsnorm(EngineRuntime & rt) {
     if (yd) gpu_free(h, yd, y.size() * sizeof(float));
 }
 
+void test_chain_logits(EngineRuntime & rt) {
+    std::printf("== model-agnostic GpuChainRunner tiny-synth logits boundary ==\n");
+    const ModelSpec & spec = rt.spec();
+    const int H = spec.hidden;
+    const int V = spec.vocab_size;
+    check(H > 0 && V > 0, "tiny-synth spec provides hidden and vocab geometry");
+    GpuChainRunner runner(&rt);
+
+    std::vector<float> x(H), w(static_cast<size_t>(V) * H), y(V, 0.0f), expected(V, 0.0f);
+    for (int i = 0; i < H; ++i) x[i] = 0.25f + 0.002f * (i % 31);
+    // Deterministic small projection.  This is not a Qwen4 tensor: geometry is
+    // read from the tiny-synth preset and the same runner path is used by Qwen4.
+    for (int v = 0; v < V; ++v) {
+        for (int h = 0; h < H; ++h) {
+            w[static_cast<size_t>(v) * H + h] =
+                0.001f * static_cast<float>(((v * 17 + h * 31) % 101) - 50);
+        }
+    }
+    for (int v = 0; v < V; ++v) {
+        double acc = 0.0;
+        for (int h = 0; h < H; ++h)
+            acc += double(w[static_cast<size_t>(v) * H + h]) * x[h];
+        expected[v] = static_cast<float>(acc);
+    }
+
+    void * wd = runner.constant(w.data(), w.size() * sizeof(float));
+    check(wd != nullptr, "GpuChainRunner uploads tiny-synth F32 output projection");
+    const bool ok = wd && runner.matvec(wd, GgufType::F32, V, H, x.data(), y.data());
+    check(ok, "GpuChainRunner.matvec produces tiny-synth logits");
+    double max_abs = 0.0;
+    for (int v = 0; v < V; ++v)
+        max_abs = std::max(max_abs, std::abs(double(y[v]) - expected[v]));
+    std::printf("  logits max_abs=%.9g\n", max_abs);
+    check(max_abs < 2e-4, "tiny-synth chain logits match CPU reference");
+    check(runner.counters().w1_matvec == 1, "chain counter records one W1 matvec");
+    check(runner.counters().host_staging_bytes > 0, "chain records host staging bytes");
+}
+
 void test_w4_cow(EngineRuntime & rt) {
     std::printf("== W4 PageManager COW + SessionManager tentative rollback/commit ==\n");
     PageManager * pm = rt.pageManagerForLayer(2);
@@ -118,6 +157,18 @@ void test_w4_cow(EngineRuntime & rt) {
     check(pm != nullptr, "tiny-synth attention layer 2 PageManager exists");
     check(sm != nullptr && sm->activeCount() >= 1, "W4 session 0 allocated");
     if (!pm || !sm) return;
+
+    {
+        GpuChainRunner runner(&rt);
+        const W4SplitKvView view = runner.bindSplitKv(pm);
+        const AttentionSpec attn = resolved_attention(rt.spec(), rt.spec().layers.at(2));
+        const int expected_stride = attn.page_tokens * 2 * attn.kv_dim();
+        check(view.k_pool != nullptr && view.v_pool != nullptr,
+              "GpuChainRunner binds W4 interleaved K/V pool");
+        check(view.page_tokens == attn.page_tokens && view.kv_dim == attn.kv_dim() &&
+              view.page_stride_elems == expected_stride,
+              "W4 KV geometry follows tiny-synth config");
+    }
 
     const int sid = 0;
     const int pages = pm->ensureTokens(sid, 8);
@@ -191,6 +242,7 @@ int main(int argc, char ** argv) {
 
     test_w1_f32_matmul(rt);
     test_w3_rmsnorm(rt);
+    test_chain_logits(rt);
     test_w4_cow(rt);
 
     rt.poll();

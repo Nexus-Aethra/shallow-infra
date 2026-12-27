@@ -20,7 +20,7 @@ HELPER="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
 MEM_LIB="$ROOT/build/memory/libshallow_infra_memory.a"
 BUILD_DIR="$ROOT/build/w5"
 BIN_DIR="$BUILD_DIR/bin"
-LOG_DIR="$BUILD_DIR/logs"
+LOG_DIR="$ROOT/build/w5-logs"
 LOCK="/home/wpp/si-wt/.gpu_test.lock"
 QWEN_MODEL="${SI_W5_QWEN_MODEL:-/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL}"
 BASELINE_OUT="${SI_W5_BASELINE_OUT:-/home/wpp/si-wt/baseline/cpu_base16.out}"
@@ -97,6 +97,7 @@ if [[ "${SI_W5_SKIP_QWEN:-0}" != "1" ]]; then
       exit 21
     fi
     echo "PASS: Qwen4 generated ids match baseline"
+    python3 "$ROOT/engine/tests/check_w5_stats.py" "$LOG_DIR/qwen_gpu_stats.json"
 
     if [[ "${SI_W5_SKIP_MTP:-0}" != "1" ]]; then
       echo "== [gpu] Qwen4 MTP smoke =="
@@ -108,6 +109,17 @@ if [[ "${SI_W5_SKIP_QWEN:-0}" != "1" ]]; then
         --mtp-stats-out "$LOG_DIR/qwen_mtp_stats_out.json" \
         >"$LOG_DIR/qwen_mtp.out" 2>"$LOG_DIR/qwen_mtp.err"
       echo "PASS: MTP process exited 0"
+      if [[ -f "$BASELINE_OUT" ]]; then
+        diff -u "$BASELINE_OUT" "$LOG_DIR/qwen_mtp.out" >"$LOG_DIR/qwen_mtp_baseline.diff"
+      fi
+      if ! grep -qF "generated ids: $EXPECTED_IDS" "$LOG_DIR/qwen_mtp.err" && \
+         ! grep -qF "[mtp] ids: $EXPECTED_IDS" "$LOG_DIR/qwen_mtp.err"; then
+        echo "FAIL: MTP expected ids not found: $EXPECTED_IDS"
+        grep -E "\[mtp\] ids:" "$LOG_DIR/qwen_mtp.err" || true
+        exit 22
+      fi
+      python3 "$ROOT/engine/tests/check_w5_stats.py" \
+        "$LOG_DIR/qwen_gpu_stats.json" "$LOG_DIR/qwen_mtp_stats_out.json" "$EXPECTED_IDS"
       grep -E "\[mtp\] ids:|drafts_|acceptance" "$LOG_DIR/qwen_mtp.err" | tail -20 || true
     fi
   fi
@@ -119,6 +131,12 @@ rocm-smi --showmeminfo vram | tee "$LOG_DIR/rocm_after.txt"
 
 echo "== hygiene =="
 source "$P0_ENV" 2>/dev/null || true
+USED_AFTER="$(awk '/VRAM Total Used Memory/{print $NF; exit}' "$LOG_DIR/rocm_after.txt" 2>/dev/null || true)"
+echo "post-run VRAM used bytes: ${USED_AFTER:-unknown} (baseline 88506368, tolerance +256MiB)"
+if [[ -n "$USED_AFTER" ]] && ! awk -v u="$USED_AFTER" 'BEGIN{exit !(u <= 88506368 + 268435456)}'; then
+  echo "WARNING: VRAM did not return near baseline"
+  RUN_RC=1
+fi
 rocm-smi --showpids 2>&1 | tee "$LOG_DIR/rocm_pids_after.log" || true
 if pgrep -af '[s]hallow-infra-engine|[t]est_w5_engine_runtime'; then
   echo "WARNING: residual W5 process"

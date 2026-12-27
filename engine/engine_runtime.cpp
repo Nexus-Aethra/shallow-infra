@@ -611,6 +611,24 @@ std::string EngineRuntime::statsJson() const {
             << ",\"assignment_uploads\":" << es.assignment_uploads
             << ",\"device_bytes\":" << es.device_bytes << "}";
     }
+    uint64_t pm_cow_pages = 0, pm_begins = 0, pm_rollbacks = 0;
+    uint64_t pm_h2d = 0, pm_d2h = 0, pm_truncations = 0;
+    for (const auto & pm : page_managers_) {
+        if (!pm) continue;
+        const auto & ps = pm->stats();
+        pm_cow_pages += ps.cow_pages;
+        pm_begins += ps.tentative_begins;
+        pm_rollbacks += ps.tentative_rollbacks;
+        pm_h2d += ps.h2d_bytes;
+        pm_d2h += ps.d2h_bytes;
+        pm_truncations += ps.truncations;
+    }
+    out << ",\"page_cache\":{\"cow_pages\":" << pm_cow_pages
+        << ",\"tentative_begins\":" << pm_begins
+        << ",\"tentative_rollbacks\":" << pm_rollbacks
+        << ",\"h2d_bytes\":" << pm_h2d
+        << ",\"d2h_bytes\":" << pm_d2h
+        << ",\"truncations\":" << pm_truncations << "}";
     out << '}';
     return out.str();
 }
