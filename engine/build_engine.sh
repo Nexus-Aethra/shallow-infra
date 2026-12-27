@@ -1,15 +1,37 @@
 #!/usr/bin/env bash
+# Build the Shallow Infra engine binary.
+#
+# Compiles every engine/*.cpp (one module per file: model_spec, gpu_hip,
+# gpu_gemm_ops, gpu_qsa_*, gpu_gdn_*, gpu_vec_*, session_*, ...).  gpu_hip.cpp
+# is the only engine source compiled with hipcc; all other engine sources are
+# plain C++17 that call the DeviceBackend API (engine/gpu.hpp) and the kernel
+# C ABI headers shared from the backend plugin tree.
+#
+# Helper library resolution order:
+#   1. $SHALLOW_HIP_RUNTIME
+#   2. this worktree's plugin build: plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906
+#   3. shared runtime dir: /home/wpp/shallow-infra-runtime/hip-gfx906
 set -euo pipefail
 cd "$(dirname "$0")"
-mkdir -p ../build
+ENG_DIR="$(pwd)"
+WT_ROOT="$(cd .. && pwd)"
+OBJ="$WT_ROOT/build/obj"
+mkdir -p "$OBJ"
 if [[ -f /home/wpp/shallow-infra-p0/env.sh ]]; then
   # shellcheck disable=SC1091
   source /home/wpp/shallow-infra-p0/env.sh
 fi
-HIP_RT="${SHALLOW_HIP_RUNTIME:-/home/wpp/shallow-infra-runtime/hip-gfx906}"
+WT_HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906"
+if [[ -n "${SHALLOW_HIP_RUNTIME:-}" ]]; then
+  HIP_RT="$SHALLOW_HIP_RUNTIME"
+elif [[ -f "$WT_HELPER_DIR/libshallow_infra_hip_gfx906.so" ]]; then
+  HIP_RT="$WT_HELPER_DIR"
+else
+  HIP_RT="/home/wpp/shallow-infra-runtime/hip-gfx906"
+fi
 HELPER="$HIP_RT/libshallow_infra_hip_gfx906.so"
 if [[ ! -f "$HELPER" ]]; then
-  echo "missing gfx906 helper: $HELPER (build plugin HIP helper with plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh and deploy to SHALLOW_HIP_RUNTIME)" >&2
+  echo "missing gfx906 helper: $HELPER (build it with plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh)" >&2
   exit 1
 fi
 for sym in si_hip_gfx906_gemv_q8_0_f32 si_hip_gfx906_gemv_q4_K_f32 si_hip_gfx906_gemv_q5_K_f32 si_hip_gfx906_gemv_q6_K_f32; do
@@ -18,17 +40,28 @@ for sym in si_hip_gfx906_gemv_q8_0_f32 si_hip_gfx906_gemv_q4_K_f32 si_hip_gfx906
     exit 1
   fi
 done
-mkdir -p ../build/obj
-g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra -I. \
-    -c main.cpp -o ../build/obj/main.o
-g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra -I. \
-    -c qwen4.cpp -o ../build/obj/qwen4.o
-"${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -c gpu_hip.cpp -o ../build/obj/gpu_hip.o
-g++ -O3 -fopenmp ../build/obj/main.o ../build/obj/qwen4.o ../build/obj/gpu_hip.o \
+echo "using gfx906 helper: $HELPER"
+
+KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/cpp"
+OBJS=()
+shopt -s nullglob
+for src in *.cpp; do
+  name="${src%.cpp}"
+  obj="$OBJ/$name.o"
+  rm -f "$obj"
+  if [[ "$src" == "gpu_hip.cpp" ]]; then
+    "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
+  else
+    g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
+      -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
+  fi
+  OBJS+=("$obj")
+done
+g++ -O3 -fopenmp "${OBJS[@]}" \
     -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
     -L"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" -lamdhip64 \
     -Wl,-rpath,"$HIP_RT" \
     -Wl,-rpath,"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" \
     -Wl,-rpath,"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib64" \
-    -o ../build/shallow-infra-engine
-echo "built: $(cd .. && pwd)/build/shallow-infra-engine"
+    -o "$WT_ROOT/build/shallow-infra-engine"
+echo "built: $WT_ROOT/build/shallow-infra-engine"
