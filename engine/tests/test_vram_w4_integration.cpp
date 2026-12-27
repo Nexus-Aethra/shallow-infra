@@ -25,8 +25,10 @@
 #include "fake_backend.hpp"
 #include "w4_test_util.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace si;
@@ -117,6 +119,125 @@ bool checkPattern(const void * base, size_t bytes, int tag) {
         if (b[i] != static_cast<uint8_t>((i * 131 + tag * 17) & 0xFF)) return false;
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Recording copy backend: host-memory copies with an ordered event log and
+// optionally delayed event readiness, used to assert cross-stream ordering
+// (compute marker -> copy wait -> D2H; H2D -> compute wait) and fence-gated
+// completion without a real GPU.
+// ---------------------------------------------------------------------------
+class OrderBackend final : public ICopyBackend {
+public:
+    struct Rec { std::string op; uint64_t ev; };
+    std::vector<Rec> recs;
+    std::unordered_set<uint64_t> pending;
+    bool delay_h2d = false;
+    bool delay_d2h = false;
+    bool delay_d2d = false;
+
+    uint64_t next_id = 1;
+    uint64_t live_bytes_ = 0;
+    uint64_t h2d_bytes_ = 0, d2h_bytes_ = 0, ops_ = 0;
+
+    void markReady(uint64_t ev) { pending.erase(ev); }
+
+    int findIdx(const std::string & op, uint64_t ev = 0, int from = 0) const {
+        for (size_t i = static_cast<size_t>(std::max(0, from)); i < recs.size(); ++i)
+            if (recs[i].op == op && (ev == 0 || recs[i].ev == ev))
+                return static_cast<int>(i);
+        return -1;
+    }
+    // True when op1/ev1 is logged strictly before op2/ev2.
+    bool ordered(const std::string & op1, uint64_t ev1,
+                 const std::string & op2, uint64_t ev2) const {
+        const int i1 = findIdx(op1, ev1);
+        const int i2 = findIdx(op2, ev2, i1 + 1);
+        return i1 >= 0 && i2 > i1;
+    }
+
+    const char * name() const override { return "order"; }
+
+    void * alloc(size_t n) override {
+        if (!n) return nullptr;
+        void * p = std::aligned_alloc(256, n);
+        if (p) live_bytes_ += n;
+        return p;
+    }
+    void * allocZero(size_t n) override {
+        if (!n) return nullptr;
+        void * p = std::calloc(1, n);
+        if (p) live_bytes_ += n;
+        return p;
+    }
+    void free_buf(void * p, size_t n) override {
+        if (!p) return;
+        live_bytes_ -= n;
+        std::free(p);
+    }
+
+    uint64_t h2dAsync(void * dst, const void * src, size_t n) override {
+        if (!dst || !src || !n) return 0;
+        std::memcpy(dst, src, n);
+        const uint64_t ev = next_id++;
+        recs.push_back({"h2d", ev});
+        h2d_bytes_ += n; ++ops_;
+        if (delay_h2d) pending.insert(ev);
+        return ev;
+    }
+    uint64_t d2hAsync(void * dst, const void * src, size_t n) override {
+        if (!dst || !src || !n) return 0;
+        std::memcpy(dst, src, n);
+        const uint64_t ev = next_id++;
+        recs.push_back({"d2h", ev});
+        d2h_bytes_ += n; ++ops_;
+        if (delay_d2h) pending.insert(ev);
+        return ev;
+    }
+    uint64_t d2dAsync(void * dst, const void * src, size_t n) override {
+        if (!dst || !src || !n) return 0;
+        std::memcpy(dst, src, n);
+        const uint64_t ev = next_id++;
+        recs.push_back({"d2d", ev});
+        ++ops_;
+        if (delay_d2d) pending.insert(ev);
+        return ev;
+    }
+
+    bool eventReady(uint64_t ev) override { return ev != 0 && !pending.count(ev); }
+    bool eventSync(uint64_t ev) override {
+        if (!ev) return false;
+        pending.erase(ev);
+        recs.push_back({"sync", ev});
+        return true;
+    }
+    void eventRelease(uint64_t ev) override {
+        if (ev) recs.push_back({"release", ev});
+    }
+    bool eventWaitCompute(uint64_t ev) override {
+        if (!ev) return false;
+        recs.push_back({"waitCompute", ev});
+        return true;
+    }
+    bool eventWaitCopy(uint64_t ev) override {
+        if (!ev) return false;
+        recs.push_back({"waitCopy", ev});
+        return true;
+    }
+    bool copySync() override { recs.push_back({"copySync", 0}); return true; }
+    bool computeSync() override { recs.push_back({"computeSync", 0}); return true; }
+    uint64_t computeMarker() override {
+        const uint64_t ev = next_id++;
+        recs.push_back({"marker", ev});
+        return ev;
+    }
+    void * computeStream() override { return reinterpret_cast<void *>(1); }
+    void * copyStream() override { return reinterpret_cast<void *>(2); }
+
+    uint64_t bytesLive() const override { return live_bytes_; }
+    uint64_t h2dBytes() const override { return h2d_bytes_; }
+    uint64_t d2hBytes() const override { return d2h_bytes_; }
+    uint64_t copyOps() const override { return ops_; }
+};
 
 // ---------------------------------------------------------------------------
 // 1. Budget rejection => zero allocations
@@ -744,6 +865,218 @@ void test_session_mtp_tentative_vram() {
     W4_CHECK_EQ(st.used_bytes, 0u);
 }
 
+// ---------------------------------------------------------------------------
+// 10. Cross-stream ordering for PageManager eviction D2H and prefetch H2D,
+//     plus fence-gated lease release through VramLeaseBroker.
+// ---------------------------------------------------------------------------
+void test_page_stream_order() {
+    ModelSpec spec;
+    std::string err;
+    W4_CHECK(loadTiny(spec, err));
+    VramPlanResult r;
+    W4_CHECK(buildTiny(r, err, 1, 3, 3));
+    VmCtx ctx;
+    W4_CHECK(ctx.init(r));
+    auto be = std::make_shared<OrderBackend>();
+
+    PageManagerConfig cfg;
+    cfg.page_tokens = 8;
+    cfg.kv_dim = 128;
+    cfg.kv_elem_bytes = 4;
+    cfg.max_logical_pages = 64;
+    cfg.active_pool_pages = 3;
+    cfg.host_cold_pages = 4;
+    cfg.layer_id = 2;
+    PageManager pm(cfg, be, &ctx.vm);
+    W4_CHECK(pm.createTable(0));
+    W4_CHECK_EQ(pm.ensureTokens(0, 24), 3);
+    for (int lp = 0; lp < 3; ++lp) {
+        const int p = pm.physicalPage(0, lp);
+        fillPattern(static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                        static_cast<size_t>(p) * pm.pageBytes(),
+                    pm.pageBytes(), 10 + lp);
+    }
+
+    // Growth to 4 pages evicts lp0: compute marker -> copy-stream wait -> D2H
+    // -> boundary sync before the physical slot is recycled.
+    be->recs.clear();
+    W4_CHECK_EQ(pm.ensureTokens(0, 32), 4);
+    const int m = be->findIdx("marker");
+    W4_CHECK(m >= 0);
+    const uint64_t marker_ev = be->recs[m].ev;
+    W4_CHECK(be->recs[m + 1].op == "waitCopy");
+    W4_CHECK_EQ(be->recs[m + 1].ev, marker_ev);
+    const int d2h_i = be->findIdx("d2h", 0, m + 2);
+    W4_CHECK(d2h_i > m + 1);
+    const uint64_t d2h_ev = be->recs[d2h_i].ev;
+    W4_CHECK(be->ordered("d2h", d2h_ev, "sync", d2h_ev));
+    W4_CHECK_EQ(pm.stats().evictions_to_host, 1);
+    W4_CHECK(pm.waitCopies());
+
+    // Prefetch lp0 back: H2D is enqueued, then compute stream waits on it.
+    // With the event delayed, pollCopies must keep the page Loading and must
+    // not recycle/reuse it until the event signals.
+    be->delay_h2d = true;
+    auto ops = pm.prefetchPlan(0, {0});
+    W4_CHECK_EQ(ops.size(), size_t(1));
+    auto applied = pm.applyCopies(std::move(ops));
+    W4_CHECK_EQ(applied.size(), size_t(1));
+    const uint64_t h2d_ev = applied[0].event;
+    W4_CHECK(h2d_ev != 0);
+    W4_CHECK(be->ordered("h2d", h2d_ev, "waitCompute", h2d_ev));
+    W4_CHECK(!be->eventReady(h2d_ev));
+    W4_CHECK(!pm.pollCopies());
+    W4_CHECK_EQ(pm.stats().loading_pages, 1u);
+
+    be->markReady(h2d_ev);
+    W4_CHECK(pm.pollCopies());
+    W4_CHECK_EQ(pm.stats().loading_pages, 0u);
+    W4_CHECK(pm.waitCopies());
+    const int np = pm.physicalPage(0, 0);
+    W4_CHECK(np >= 0);
+    W4_CHECK(checkPattern(static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                              static_cast<size_t>(np) * pm.pageBytes(),
+                          pm.pageBytes(), 10));
+    be->delay_h2d = false;
+}
+
+void test_broker_fence_gated_release() {
+    ModelSpec spec;
+    std::string err;
+    W4_CHECK(loadTiny(spec, err));
+    VramPlanResult r;
+    W4_CHECK(buildTiny(r, err, 1, 3, 3));
+    VmCtx ctx;
+    W4_CHECK(ctx.init(r));
+    auto be = std::make_shared<OrderBackend>();
+    VramLeaseBroker broker(&ctx.vm, be.get());
+
+    const std::string pool = vram_pool::expertGate(0);
+    uint64_t lid = 0;
+    void * ptr = broker.acquireSlot(pool, mem::Owner::ExpertCache, 0, 0, &lid,
+                                    0, -1, 1);
+    W4_CHECK(ptr != nullptr && lid != 0);
+    // Fresh slot leases are Ready; release_after only rejects Active/Pinned.
+    // Simulate the expert eviction fence: a compute marker that is still
+    // pending.  The lease must stay retired-but-unreaped and its slot pinned
+    // in the manager until the fence event becomes ready.
+    const uint64_t fence = be->computeMarker();
+    be->pending.insert(fence);
+    broker.releaseSlot(lid, fence);
+    broker.poll();
+    W4_CHECK(!broker.leaseReaped(lid));
+    uint64_t lid2 = 0;
+    W4_CHECK(broker.acquireSlot(pool, mem::Owner::ExpertCache, 0, 0, &lid2) == nullptr);
+
+    be->markReady(fence);
+    broker.poll();
+    W4_CHECK(broker.leaseReaped(lid));
+    W4_CHECK(broker.acquireSlot(pool, mem::Owner::ExpertCache, 0, 0, &lid2) != nullptr);
+    broker.releaseSlot(lid2, 0);
+    broker.poll();
+}
+
+// ---------------------------------------------------------------------------
+// 11. ExpertCache eviction fence (copy stream waits compute marker) and
+//     reload compute wait (waitForCompute call site).
+// ---------------------------------------------------------------------------
+void test_expert_stream_order() {
+    ModelSpec spec;
+    std::string err;
+    W4_CHECK(loadTiny(spec, err));
+    VramPlanResult r;
+    W4_CHECK(buildTiny(r, err, 1, 4, 3));
+    VmCtx ctx;
+    W4_CHECK(ctx.init(r));
+    auto be = std::make_shared<OrderBackend>();
+
+    ExpertCacheConfig cfg;
+    cfg.layer_ids = {0};
+    cfg.num_experts = 12;
+    cfg.top_k = 3;
+    cfg.hidden = 192;
+    cfg.expert_ff = 96;
+    cfg.w_type = 8;
+    cfg.slots_per_layer = 3;
+    ExpertCache cache(cfg, be, &ctx.vm);
+    ExpertHostTier tier = makeExpertTier(cache, 12);
+    cache.setHostSource(0, tier.src);
+
+    // Prefetch {2,3} while demand {1} fills slot 0: the two prefetched slots
+    // stay Loading; planLayer must arm compute waits for their H2D events.
+    std::vector<uint16_t> pred23{2, 3};
+    cache.planLayer(0, {1}, &pred23);
+    int waits = 0;
+    for (const auto & rec : be->recs) {
+        if (rec.op != "h2d") continue;
+        const int w = be->findIdx("waitCompute", rec.ev, be->findIdx("h2d", rec.ev) + 1);
+        if (w >= 0) ++waits;
+    }
+    W4_CHECK(waits >= 6); // 2 experts x 3 matrices
+    cache.poll(0);
+    cache.endStep();
+
+    // Demand eviction of a Ready victim: marker -> waitCopy(marker) -> H2D
+    // replacement, so the copy stream cannot overwrite weights before MoE
+    // compute finishes reading them.
+    be->recs.clear();
+    cache.planLayer(0, {4}, nullptr);
+    const int m = be->findIdx("marker");
+    W4_CHECK(m >= 0);
+    const uint64_t marker_ev = be->recs[m].ev;
+    W4_CHECK(be->recs[m + 1].op == "waitCopy");
+    W4_CHECK_EQ(be->recs[m + 1].ev, marker_ev);
+    W4_CHECK(be->findIdx("h2d", 0, m + 2) > m + 1);
+    cache.poll(0);
+    cache.endStep();
+}
+
+// ---------------------------------------------------------------------------
+// 12. MTP commit releases shadow leases fenced by the shadow D2D event
+//     (boundary drain + event fence; never fence 0).
+// ---------------------------------------------------------------------------
+void test_mtp_commit_stream_fence() {
+    ModelSpec spec;
+    std::string err;
+    W4_CHECK(loadTiny(spec, err));
+    VramPlanResult r;
+    W4_CHECK(buildTiny(r, err, 1, 4, 3));
+    VmCtx ctx;
+    W4_CHECK(ctx.init(r));
+    auto be = std::make_shared<OrderBackend>();
+
+    SessionManagerConfig sc;
+    sc.max_sessions = 1;
+    SessionManager sm(spec, be, sc, &ctx.vm);
+    const int a = sm.createSession();
+    W4_CHECK(a >= 0);
+    W4_CHECK(sm.allocDeviceStates(a));
+
+    W4_CHECK(sm.beginTentative(a));
+    std::vector<uint64_t> shadow_events;
+    for (const auto & rec : be->recs)
+        if (rec.op == "d2d") shadow_events.push_back(rec.ev);
+    W4_CHECK(!shadow_events.empty());
+    // Verify compute stream is ordered after every shadow copy at begin.
+    for (uint64_t ev : shadow_events)
+        W4_CHECK(be->ordered("d2d", ev, "waitCompute", ev));
+
+    be->recs.clear();
+    W4_CHECK(sm.commitTentative(a));
+    // Commit boundary drains each shadow event before fenced release.
+    for (uint64_t ev : shadow_events)
+        W4_CHECK(be->ordered("sync", ev, "release", ev));
+    mem::Stats st{};
+    ctx.vm.stats(&st);
+    const mem::PoolStats * tp = poolStats(st, vram_pool::kTentative());
+    W4_CHECK(tp && tp->live_leases == 0u);
+
+    W4_CHECK(sm.destroySession(a));
+    ctx.vm.stats(&st);
+    W4_CHECK_EQ(st.live_leases, 0u);
+    W4_CHECK_EQ(st.used_bytes, 0u);
+}
+
 } // namespace
 
 int main() {
@@ -757,5 +1090,9 @@ int main() {
     test_expert_pool_leases_vram();
     test_session_spill_resume_vram();
     test_session_mtp_tentative_vram();
+    test_page_stream_order();
+    test_broker_fence_gated_release();
+    test_expert_stream_order();
+    test_mtp_commit_stream_fence();
     return w4test::finish("test_vram_w4_integration");
 }
