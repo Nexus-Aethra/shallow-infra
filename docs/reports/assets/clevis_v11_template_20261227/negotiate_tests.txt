@@ -1,0 +1,23 @@
+# Clevis strict HostApi 11-only negotiation tests (release, toolchain 1.101.0)
+# Clevis HEAD: 1b652201f89404b988d9a91892deb0fe977bf693
+
+===== clevis-core: descriptor_accepts_only_v11_and_rejects_legacy_and_future_ranges =====
+running 1 test
+test loader::tests::descriptor_accepts_only_v11_and_rejects_legacy_and_future_ranges ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+===== clevis-plugin-sdk: full test binary summary + v11 named tests =====
+running 6 tests
+test kernel::tests::sdk_declares_v11_only_and_host_rejects_legacy_ranges ... ok
+test macros::tests::exported_descriptor_uses_v11_sdk_api_range ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

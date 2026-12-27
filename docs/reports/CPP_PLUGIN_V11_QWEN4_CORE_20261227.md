@@ -1,5 +1,7 @@
 # 纯 C++ qwen4-core 插件 + HostApi v11 统一（B/A4）— 2026-12-27
 
+> **【2026-12-27 深夜更新：本报告为阶段历史记录，部分口径已被取代】** Clevis 侧已合并严格 **HostApi 11-only（ABI 6）** 与官方统一 C++ 模板（`1b652201`）：手写 `plugins/common/cpp/clevis_cpp_abi.hpp` 已删除并逐字节替换为官方 `clevis_plugin.hpp`（提交 `2b58a6b`）；host/CLI/sys 已从 `1b652201` 重建（不再是本文记录的 04:48 “9..=11” 临时二进制），新增第 5 个系统插件 `plugin-bridge`，5 插件 E2E 全部通过并已清理。最新结论、线格式（`Option<T>` 单字节 u8 / 枚举·Result u32）与证据以 **`CLEVIS_CPP_TEMPLATE_V11_ALIGN_20261227.md`** 为准；本文保留迁移过程与早期 RT 部署细节。
+
 ## 结论
 
 - `shallow-infra-qwen4-core` 的 **Rust `cdylib` 实现已移除并迁移为纯 C++17 Clevis 插件**：`plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp` 静态内嵌自研 Qwen4 引擎（`engine/qwen4.cpp` + `engine/gpu_hip.cpp`，不链接 ggml/llama.cpp、不使用 cargo/Rust），保留 `plugin.clevis` 的 **11 个 RPC** 与接口 hash `0xc9e42ece4010bdd0`。
