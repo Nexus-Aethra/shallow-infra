@@ -34,8 +34,8 @@ if [[ ! -f "$MEM_LIB" ]]; then
   bash "$WT_ROOT/memory/build_memory.sh"
 fi
 
-if [[ ! -f "$HELPER" ]]; then
-  echo "==> building gfx906 helper library"
+if [[ ! -f "$HELPER" ]] || ! nm -D "$HELPER" 2>/dev/null | grep -q "si_hip_gfx906_memory_backend"; then
+  echo "==> building gfx906 helper library (missing or stale: memory ABI symbol absent)"
   bash "$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh"
 fi
 
@@ -85,26 +85,78 @@ done
 
 if [[ "${1:-}" == "--gpu" ]]; then
   echo "==> GPU smoke under flock /home/wpp/si-wt/.gpu_test.lock"
+  # Capture the smoke rc explicitly: under `set -e` a non-zero smoke must not
+  # skip the mandatory hygiene checks below.
+  GPU_RC=0
+  set +e
   flock -w 3600 /home/wpp/si-wt/.gpu_test.lock bash -c \
     "W4_GPU_TEST=1 '$BIN_DIR/test_expert_cache' ../configs"
-  echo "==> GPU cleanup check"
-  if command -v rocm-smi >/dev/null 2>&1; then
-    rocm-smi --showpids || true
-  fi
-  if pgrep -a -x shallow-infra-engine; then
-    echo "!! leftover shallow-infra-engine process"
+  GPU_RC=$?
+  set -e
+  echo "==> GPU smoke rc=${GPU_RC}"
+  if [[ "$GPU_RC" -ne 0 ]]; then
+    echo "!! W4 GPU smoke FAILED (rc=${GPU_RC})"
     FAIL=1
+  else
+    echo "OK: W4 GPU smoke passed"
+  fi
+
+  # ---- Mandatory hygiene: ALWAYS run, even after a smoke failure ----------
+  HYGIENE_FAIL=0
+  echo "==> GPU hygiene check"
+
+  if command -v rocm-smi >/dev/null 2>&1; then
+    PID_OUT="$(rocm-smi --showpids 2>&1 || true)"
+    echo "${PID_OUT}"
+    # Clean idle host prints "No KFD PIDs"; a data row starts with a numeric PID.
+    if echo "${PID_OUT}" | grep -Eq '^[[:space:]]*[0-9]+[[:space:]]+'; then
+      echo "!! KFD PIDs still present after smoke"
+      HYGIENE_FAIL=1
+    else
+      echo "OK: No KFD PIDs"
+    fi
+
+    VRAM_OUT="$(rocm-smi --showmeminfo vram 2>&1 || true)"
+    echo "${VRAM_OUT}"
+    USED_B="$(echo "${VRAM_OUT}" | awk '/Used Memory/ {print $NF; exit}' | tr -dc '0-9')"
+    if [[ -n "${USED_B}" ]]; then
+      echo "VRAM used=${USED_B} B (idle baseline ~97353728 B)"
+      # Tolerate driver/desktop noise up to 256 MiB above the measured baseline.
+      if (( USED_B > 97353728 + 268435456 )); then
+        echo "!! VRAM used did not return to baseline (leaked allocations?)"
+        HYGIENE_FAIL=1
+      else
+        echo "OK: VRAM usage at baseline"
+      fi
+    else
+      echo "!! could not parse rocm-smi VRAM used bytes"
+      HYGIENE_FAIL=1
+    fi
+  else
+    echo "!! rocm-smi not found; cannot verify KFD PIDs / VRAM"
+    HYGIENE_FAIL=1
+  fi
+
+  # Bracket pattern avoids matching this pgrep / the runner shell itself.
+  if pgrep -af '[s]hallow-infra-engine'; then
+    echo "!! leftover shallow-infra-engine process"
+    HYGIENE_FAIL=1
   else
     echo "OK: no shallow-infra-engine process"
   fi
+
   if ss -ltnp 2>/dev/null | grep -q ':8080'; then
     echo "!! port 8080 is listening (llama-server must stay off)"
-    FAIL=1
+    HYGIENE_FAIL=1
   else
     echo "OK: :8080 not listening"
   fi
-  if command -v rocm-smi >/dev/null 2>&1; then
-    rocm-smi --showmeminfo vram || true
+
+  if [[ "$HYGIENE_FAIL" -ne 0 ]]; then
+    echo "!! GPU hygiene FAILED"
+    FAIL=1
+  else
+    echo "OK: GPU hygiene clean"
   fi
 fi
 

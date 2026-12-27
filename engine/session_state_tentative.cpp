@@ -100,8 +100,10 @@ bool SessionManager::beginTentative(int id) {
                                           mem::Purpose::SpeculativeState);
         if (!shadow) {
             be_->copySync();
-            for (auto & s : snap->shadows)
+            for (auto & s : snap->shadows) {
                 broker_.freeArena(s.dev, s.bytes, s.lease, 0);
+                if (s.copy_event) be_->eventRelease(s.copy_event);
+            }
             snap.reset();
             for (PageManager * pm : pm_by_ordinal_)
                 if (pm) pm->rollbackTentative(id);
@@ -111,14 +113,16 @@ bool SessionManager::beginTentative(int id) {
         if (!ev) {
             be_->copySync();
             broker_.freeArena(shadow, bytes, slease, 0);
-            for (auto & s : snap->shadows)
+            for (auto & s : snap->shadows) {
                 broker_.freeArena(s.dev, s.bytes, s.lease, 0);
+                if (s.copy_event) be_->eventRelease(s.copy_event);
+            }
             snap.reset();
             for (PageManager * pm : pm_by_ordinal_)
                 if (pm) pm->rollbackTentative(id);
             return false;
         }
-        snap->shadows.push_back({shadow, bytes, live, slease});
+        snap->shadows.push_back({shadow, bytes, live, slease, ev});
         events.push_back(ev);
     }
     // Order the verify compute stream after every shadow copy; no per-page
@@ -140,11 +144,18 @@ bool SessionManager::commitTentative(int id) {
     for (auto & s : st->snapshot_->shadows) {
         if (broker_.vram() && s.lease != 0) {
             // Shadow snapshots are discarded: commit_speculative clears dirty
-            // and bumps generation, then the Arena lease is released.
+            // and bumps generation, then the Arena lease is released.  The
+            // release is fence-gated by the shadow D2D event (never fence 0):
+            // at the verify-block boundary drain that copy so the fence is
+            // immediately reapable, then release the event token.
             broker_.commitSpeculative(s.lease);
-            broker_.freeArena(s.dev, s.bytes, s.lease, 0);
+            if (s.copy_event) be_->eventSync(s.copy_event);
+            broker_.freeArena(s.dev, s.bytes, s.lease, s.copy_event);
+            broker_.poll();
+            if (s.copy_event) be_->eventRelease(s.copy_event);
         } else {
             broker_.freeArena(s.dev, s.bytes, 0, 0);
+            if (s.copy_event) be_->eventRelease(s.copy_event);
         }
     }
     broker_.poll();
@@ -192,6 +203,12 @@ bool SessionManager::rollbackTentative(int id) {
         restore_events[i] = ev;
         if (ev) be_->eventWaitCompute(ev);
     }
+    // Verify-block boundary drain: the restore D2D must complete before the
+    // shadow Arena lease is reaped and its event token released.  The fence
+    // is still passed to rollbackSpeculative so the release path is
+    // event-gated (no fence=0); the sync only makes the fence ready now.
+    for (uint64_t ev : restore_events)
+        if (ev) be_->eventSync(ev);
     for (size_t i = 0; i < snap->shadows.size(); ++i) {
         auto & s = snap->shadows[i];
         const uint64_t fence = restore_events[i];
@@ -202,6 +219,10 @@ bool SessionManager::rollbackTentative(int id) {
         }
     }
     broker_.poll();
+    for (size_t i = 0; i < snap->shadows.size(); ++i) {
+        if (restore_events[i]) be_->eventRelease(restore_events[i]);
+        if (snap->shadows[i].copy_event) be_->eventRelease(snap->shadows[i].copy_event);
+    }
     return true;
 }
 

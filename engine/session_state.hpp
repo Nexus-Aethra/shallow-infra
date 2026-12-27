@@ -250,7 +250,8 @@ private:
         void * dev = nullptr;
         size_t bytes = 0;
         void * live = nullptr;
-        uint64_t lease = 0; // w4_mtp_tentative Arena lease (0 = mock backend)
+        uint64_t lease = 0;      // w4_mtp_tentative Arena lease (0 = mock backend)
+        uint64_t copy_event = 0; // shadow D2D event; fence for commit/rollback release
     };
     struct Snapshot {
         int pos = 0;

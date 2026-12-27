@@ -5,16 +5,25 @@
 // also runs a small real-MI50 smoke test (must be wrapped in the GPU flock).
 #include "../expert_cache.hpp"
 #include "../gpu.hpp"
+#include "../gpu_vram_inject.hpp"
 #include "../kv_page_store.hpp"
 #include "../page_manager.hpp"
+#include "../session_state.hpp"
+#include "../vram_plan_builder.hpp"
+
+#include "gfx906_memory_abi.h"
+#include "shallow_infra/memory/vram_manager.hpp"
 
 #include "w4_test_util.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
 
 using namespace si;
@@ -351,102 +360,242 @@ void test_slot_map_double_buffer_inflight() {
 // Real MI50 smoke test (W4_GPU_TEST=1).
 // ---------------------------------------------------------------------------
 void gpu_smoke() {
+    using namespace si;
+    namespace mem = si::memory;
+
+    // ------------------------------------------------------------------
+    // Real gfx906 physical backend + a small tiny-synth budget plan.
+    // The plan is clamped to live free HBM via IMemoryBackend::memory_info()
+    // on the 16 GB MI50 (planning cap 15.493 GiB + a small driver reserve).
+    // The SAME VramManager is injected into gpu_hip, GpuCopyBackend,
+    // ExpertCache, PageManager and SessionManager.
+    // ------------------------------------------------------------------
+    auto * backend = reinterpret_cast<mem::IMemoryBackend *>(
+        si_hip_gfx906_memory_backend());
+    if (!backend) {
+        std::printf("W4_GPU_SMOKE SKIP: si_hip_gfx906_memory_backend() null\n");
+        return;
+    }
+    mem::MemoryInfo mi{};
+    if (!backend->memory_info(&mi)) {
+        std::printf("W4_GPU_SMOKE SKIP: memory_info failed\n");
+        return;
+    }
+    std::printf("W4_GPU_SMOKE: backend=%s total=%zu B (%.3f GiB) free=%zu B (%.3f GiB)\n",
+                backend->name(), mi.total_bytes, mi.total_bytes / 1073741824.0,
+                mi.free_bytes, mi.free_bytes / 1073741824.0);
+
+    ModelSpec spec;
+    std::string serr;
+    if (!w4test::loadSpec("../configs", "tiny-synth.json", spec, serr)) {
+        std::printf("W4_GPU_SMOKE SKIP: load tiny-synth failed: %s\n", serr.c_str());
+        return;
+    }
+
+    constexpr size_t kMi50PlanningCap = 16635482079ull; // 15.493 GiB
+    constexpr size_t kSmokeReserve = 256ull * 1024 * 1024;
+    VramPlanParams pp;
+    pp.max_sessions = 1;
+    pp.kv_pages_per_layer = 3;   // matches PageManager active_pool_pages
+    pp.expert_slots_per_layer = 3;
+    pp.expert_w_type = 8;        // Q8_0, matches ExpertCache cfg
+    pp.control_bytes = 4ull * 1024 * 1024;
+    pp.include_workspace = false;
+    pp.include_staging = false;
+    pp.mtp_tentative_bytes = 4ull * 1024 * 1024;
+    pp.include_mtp_tentative = true;
+    pp.reserve_bytes = kSmokeReserve;
+    pp.usable_bytes = std::min(mi.free_bytes, kMi50PlanningCap);
+
+    VramPlanResult plan;
+    if (!buildVramBudgetPlan(spec, pp, &plan, &serr)) {
+        std::printf("W4_GPU_SMOKE SKIP: plan build failed: %s\n", serr.c_str());
+        return;
+    }
+    mem::VramManager vm;
+    std::string verr;
+    if (!vm.init(plan.plan, backend, &verr)) {
+        std::printf("W4_GPU_SMOKE SKIP: VramManager init failed: %s\n", verr.c_str());
+        return;
+    }
+    size_t plan_total = 0;
+    for (const auto & ps : plan.plan.pools) plan_total += ps.bytes;
+    std::printf("W4_GPU_SMOKE: VramManager init pools=%zu pool_total=%zu B\n",
+                plan.plan.pools.size(), plan_total);
+
+    // Inject BEFORE gpu_create_hip so gpu_hip reuses this manager instead of
+    // self-initialising its W1 test-scratch fallback.
+    gpu_set_vram_manager(&vm);
     char err[256] = {0};
     GpuHandle * h = gpu_create_hip(err, sizeof(err));
     if (!h) {
         std::printf("W4_GPU_SMOKE SKIP: gpu_create_hip failed: %s\n", err);
+        gpu_set_vram_manager(nullptr);
+        vm.shutdown();
         return;
     }
-    std::printf("W4_GPU_SMOKE: GpuHandle created\n");
-    std::shared_ptr<ICopyBackend> be = make_gpu_copy_backend(h);
+    std::printf("W4_GPU_SMOKE: GpuHandle created (compute+copy streams)\n");
+
+    std::shared_ptr<ICopyBackend> be = make_gpu_copy_backend(h, &vm);
     W4_CHECK(be != nullptr);
 
-    // ---- ExpertCache: real H2D upload + readback + event completion ----
-    ExpertCacheConfig cfg;
-    cfg.layer_ids = {0};
-    cfg.num_experts = 12;
-    cfg.top_k = 3;
-    cfg.hidden = 192;
-    cfg.expert_ff = 96;
-    cfg.w_type = 0; // F32 for byte-exact smoke
-    cfg.slots_per_layer = 2;
-    ExpertCache cache(cfg, be);
-    HostTier tier = makeTier(cache, 12);
-    cache.setHostSource(0, tier.src);
+    {
+        // ---- ExpertCache: real H2D upload + readback, evict/reload spin ----
+        ExpertCacheConfig cfg;
+        cfg.layer_ids = {0};
+        cfg.num_experts = 12;
+        cfg.top_k = 3;
+        cfg.hidden = 192;
+        cfg.expert_ff = 96;
+        cfg.w_type = 8; // Q8_0 byte-exact smoke (copies are opaque bytes)
+        cfg.slots_per_layer = 3;
+        ExpertCache cache(cfg, be, &vm);
+        HostTier tier = makeTier(cache, 12);
+        cache.setHostSource(0, tier.src);
 
-    LayerExpertPlan plan = cache.planLayer(0, {0, 1}, nullptr);
-    W4_CHECK_EQ(plan.demand_loads, size_t(2));
-    W4_CHECK(cache.poll(0));
-    const uint64_t map_ev = cache.flushSlotMapAsync(0);
-    W4_CHECK(map_ev != 0);
-    W4_CHECK(be->eventSync(map_ev));
-    W4_CHECK(cache.pollSlotMap(0));
+        LayerExpertPlan plan0 = cache.planLayer(0, {0, 1}, nullptr);
+        W4_CHECK_EQ(plan0.demand_loads, size_t(2));
+        W4_CHECK(cache.poll(0));
+        cache.endStep(); // release demand pins: slots become evictable Ready
+        const uint64_t map_ev = cache.flushSlotMapAsync(0);
+        W4_CHECK(map_ev != 0);
+        W4_CHECK(be->eventSync(map_ev));
+        W4_CHECK(cache.pollSlotMap(0));
 
-    GpuMoeGroupedArgs args{};
-    cache.buildMoeArgs(0, 1, nullptr, nullptr, args);
-    const size_t stride = cache.gateUpStride();
-    std::vector<uint8_t> got(stride);
-    const int slot0 = cache.slotOfExpert(0, 0);
-    W4_CHECK(slot0 == 0);
-    W4_CHECK(gpu_d2h_sync(h, got.data(),
-                          static_cast<const uint8_t *>(args.gate_slots) +
-                              static_cast<size_t>(slot0) * stride,
-                          stride));
-    W4_CHECK(std::memcmp(got.data(), tier.gate.data(), stride) == 0);
-    std::printf("W4_GPU_SMOKE: expert gate slot round-trip OK (%zu bytes)\n", stride);
+        GpuMoeGroupedArgs args{};
+        cache.buildMoeArgs(0, 1, nullptr, nullptr, args);
+        const size_t stride = cache.gateUpStride();
+        std::vector<uint8_t> got(stride);
+        const int slot0 = cache.slotOfExpert(0, 0);
+        W4_CHECK(slot0 == 0);
+        W4_CHECK(gpu_d2h_sync(h, got.data(),
+                              static_cast<const uint8_t *>(args.gate_slots) +
+                                  static_cast<size_t>(slot0) * stride,
+                              stride));
+        W4_CHECK(std::memcmp(got.data(), tier.gate.data(), stride) == 0);
+        std::printf("W4_GPU_SMOKE: expert gate slot round-trip OK (%zu bytes)\n", stride);
 
-    // ---- PageManager: real eviction D2H + prefetch H2D round-trip ----
-    PageManagerConfig pc;
-    pc.page_tokens = 8;
-    pc.kv_dim = 128;
-    pc.kv_elem_bytes = 4;
-    pc.max_logical_pages = 16;
-    pc.active_pool_pages = 3;
-    pc.host_cold_pages = 2;
-    PageManager pm(pc, be);
-    pm.createTable(0);
-    W4_CHECK_EQ(pm.ensureTokens(0, 24), 3);
-    for (int lp = 0; lp < 3; ++lp) {
-        const int32_t p = pm.physicalPage(0, lp);
-        std::vector<uint8_t> host(pm.pageBytes());
-        for (size_t i = 0; i < host.size(); ++i)
-            host[i] = static_cast<uint8_t>((lp * 7 + i * 13) & 0xFF);
-        W4_CHECK(gpu_h2d_sync(h,
-                              static_cast<uint8_t *>(pm.poolDevicePtr()) +
-                                  static_cast<size_t>(p) * pm.pageBytes(),
-                              host.data(), host.size()));
+        // Evict 0,1 with 3,4,5 (marker/copy-wait fence + fenced lease release),
+        // then reload expert 0 and verify bytes + generation bump on real HBM.
+        const uint64_t gen_before = cache.slotLeaseGeneration(0, slot0);
+        cache.planLayer(0, {3, 4, 5}, nullptr);
+        cache.endStep();
+        W4_CHECK_EQ(cache.slotOfExpert(0, 0), -1);
+        cache.planLayer(0, {0}, nullptr);
+        cache.endStep();
+        const int slot0b = cache.slotOfExpert(0, 0);
+        W4_CHECK(slot0b >= 0);
+        W4_CHECK(cache.slotLeaseGeneration(0, slot0b) > gen_before);
+        (void)cache.waitForCompute(0); // W5 boundary API must stay callable
+        cache.buildMoeArgs(0, 1, nullptr, nullptr, args);
+        W4_CHECK(gpu_d2h_sync(h, got.data(),
+                              static_cast<const uint8_t *>(args.gate_slots) +
+                                  static_cast<size_t>(slot0b) * stride,
+                              stride));
+        W4_CHECK(std::memcmp(got.data(),
+                             tier.gate.data() + static_cast<size_t>(0) * stride,
+                             stride) == 0);
+        std::printf("W4_GPU_SMOKE: expert evict/reload migration OK (gen bumped)\n");
+
+        // ---- PageManager: D2H eviction + H2D prefetch round-trip ----------
+        PageManagerConfig pc;
+        pc.page_tokens = 8;
+        pc.kv_dim = 128;
+        pc.kv_elem_bytes = 4;
+        pc.max_logical_pages = 64;
+        pc.active_pool_pages = 3;
+        pc.host_cold_pages = 4;
+        pc.layer_id = 2;
+        PageManager pm(pc, be, &vm);
+        pm.createTable(0);
+        W4_CHECK_EQ(pm.ensureTokens(0, 24), 3);
+        for (int lp = 0; lp < 3; ++lp) {
+            const int32_t p = pm.physicalPage(0, lp);
+            std::vector<uint8_t> host(pm.pageBytes());
+            for (size_t i = 0; i < host.size(); ++i)
+                host[i] = static_cast<uint8_t>((lp * 7 + i * 13) & 0xFF);
+            W4_CHECK(gpu_h2d_sync(h,
+                                  static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                                      static_cast<size_t>(p) * pm.pageBytes(),
+                                  host.data(), host.size()));
+        }
+        // Grow to 4 pages: lp0 evicted D2H to host (compute->copy ordering).
+        W4_CHECK_EQ(pm.ensureTokens(0, 32), 4);
+        W4_CHECK(pm.waitCopies());
+        W4_CHECK_EQ(pm.stats().evictions_to_host, 1);
+        W4_CHECK(pm.physicalPage(0, 0) < 0);
+        auto ops = pm.prefetchPlan(0, {0});
+        W4_CHECK_EQ(ops.size(), size_t(1));
+        W4_CHECK(ops[0].kind == PageCopyKind::H2D);
+        pm.applyCopies(std::move(ops));
+        W4_CHECK(pm.waitCopies());
+        const int32_t np = pm.physicalPage(0, 0);
+        W4_CHECK(np >= 0);
+        std::vector<uint8_t> got_page(pm.pageBytes());
+        W4_CHECK(gpu_d2h_sync(h, got_page.data(),
+                              static_cast<const uint8_t *>(pm.poolDevicePtr()) +
+                                  static_cast<size_t>(np) * pm.pageBytes(),
+                              pm.pageBytes()));
+        bool ok = true;
+        for (size_t i = 0; i < pm.pageBytes(); ++i)
+            if (got_page[i] != static_cast<uint8_t>((0 * 7 + i * 13) & 0xFF)) ok = false;
+        W4_CHECK(ok);
+        std::printf("W4_GPU_SMOKE: page evict/prefetch round-trip OK (%zu bytes)\n",
+                    pm.pageBytes());
+
+        const uint64_t bt = pm.flushBlockTableAsync(0);
+        W4_CHECK(bt != 0);
+        W4_CHECK(be->eventSync(bt));
+        W4_CHECK(pm.pollBlockTable(0));
+
+        // ---- SessionManager: real spill/resume + MTP commit fence ---------
+        SessionManagerConfig sc;
+        sc.max_sessions = 1;
+        SessionManager sm(spec, be, sc, &vm);
+        const int sid = sm.createSession();
+        W4_CHECK(sid >= 0);
+        W4_CHECK(sm.allocDeviceStates(sid));
+        void * gdn = sm.gdnStateDev(sid, 0);
+        W4_CHECK(gdn != nullptr);
+        std::vector<uint8_t> pat(4096);
+        for (size_t i = 0; i < pat.size(); ++i) pat[i] = static_cast<uint8_t>(0x5A ^ (i & 0xFF));
+        W4_CHECK(gpu_h2d_sync(h, gdn, pat.data(), pat.size()));
+
+        W4_CHECK(sm.spillSessionState(sid, true));
+        W4_CHECK_EQ(sm.sessionLeaseCount(sid), 0u);
+        W4_CHECK(sm.resumeSessionState(sid));
+        void * gdn2 = sm.gdnStateDev(sid, 0);
+        W4_CHECK(gdn2 != nullptr);
+        std::vector<uint8_t> got_gdn(pat.size());
+        W4_CHECK(gpu_d2h_sync(h, got_gdn.data(), gdn2, pat.size()));
+        W4_CHECK(std::memcmp(got_gdn.data(), pat.data(), pat.size()) == 0);
+        std::printf("W4_GPU_SMOKE: session GDN spill/resume round-trip OK (%zu bytes)\n",
+                    pat.size());
+
+        // MTP tentative shadow D2D + commit fenced release on real streams.
+        W4_CHECK(sm.beginTentative(sid));
+        W4_CHECK(sm.commitTentative(sid));
+
+        W4_CHECK(sm.destroySession(sid));
     }
-    // Grow to 4 pages: lp0 evicted D2H to host.
-    W4_CHECK_EQ(pm.ensureTokens(0, 32), 4);
-    W4_CHECK(pm.waitCopies());
-    W4_CHECK_EQ(pm.stats().evictions_to_host, 1);
-    W4_CHECK(pm.physicalPage(0, 0) < 0);
-    auto ops = pm.prefetchPlan(0, {0});
-    W4_CHECK_EQ(ops.size(), size_t(1));
-    W4_CHECK(ops[0].kind == PageCopyKind::H2D);
-    pm.applyCopies(std::move(ops));
-    W4_CHECK(pm.waitCopies());
-    const int32_t np = pm.physicalPage(0, 0);
-    W4_CHECK(np >= 0);
-    std::vector<uint8_t> got_page(pm.pageBytes());
-    W4_CHECK(gpu_d2h_sync(h, got_page.data(),
-                          static_cast<const uint8_t *>(pm.poolDevicePtr()) +
-                              static_cast<size_t>(np) * pm.pageBytes(),
-                          pm.pageBytes()));
-    bool ok = true;
-    for (size_t i = 0; i < pm.pageBytes(); ++i)
-        if (got_page[i] != static_cast<uint8_t>((0 * 7 + i * 13) & 0xFF)) ok = false;
-    W4_CHECK(ok);
-    std::printf("W4_GPU_SMOKE: page evict/prefetch round-trip OK (%zu bytes)\n",
-                pm.pageBytes());
 
-    // Block table upload on real copy stream.
-    const uint64_t bt = pm.flushBlockTableAsync(0);
-    W4_CHECK(bt != 0);
-    W4_CHECK(be->eventSync(bt));
-    W4_CHECK(pm.pollBlockTable(0));
-
+    be.reset();
     gpu_destroy(h);
+    gpu_set_vram_manager(nullptr);
+
+    // Every module lease must be gone and HBM accounting back to zero before
+    // the manager frees its pools.
+    mem::Stats st{};
+    vm.stats(&st);
+    W4_CHECK_EQ(st.live_leases, 0u);
+    W4_CHECK_EQ(st.used_bytes, 0u);
+    vm.shutdown();
+
+    mem::MemoryInfo after{};
+    if (backend->memory_info(&after)) {
+        std::printf("W4_GPU_SMOKE: after shutdown free=%zu B (baseline ~97353728 B used)\n",
+                    after.free_bytes);
+    }
     std::printf("W4_GPU_SMOKE: OK\n");
 }
 

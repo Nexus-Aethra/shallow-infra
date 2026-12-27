@@ -99,17 +99,29 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         for (uint64_t ev : vs.events) be_->eventRelease(ev);
         vs.events.clear();
         // VRAM mode: the host expert tier is canonical, so an evicted GPU
-        // slot is dropped (no writeback).  Victims are Ready (copies already
-        // completed and events released); release after fence 0 and reap at
-        // once so the same cache slot can be re-leased with a new generation.
+        // slot is dropped (no writeback).  Cross-stream fence: the compute
+        // stream may still be running the MoE kernels that read these weights.
+        // Record a compute marker and make the copy stream wait for it before
+        // the replacement H2D overwrites the slot; fence-gate the lease
+        // releases with the same marker.  The slot is re-acquired immediately
+        // by the load issued below, so drain the marker at this planning
+        // boundary before re-acquiring (demand loads already host-drain their
+        // H2D; this is one boundary wait per eviction, not a per-token sync).
         if (broker_.vram()) {
+            const uint64_t compute_fence = be_->computeMarker();
+            if (compute_fence) be_->eventWaitCopy(compute_fence);
             broker_.deactivate(vs.lease_gate);
             broker_.deactivate(vs.lease_up);
             broker_.deactivate(vs.lease_down);
-            broker_.releaseSlot(vs.lease_gate, 0);
-            broker_.releaseSlot(vs.lease_up, 0);
-            broker_.releaseSlot(vs.lease_down, 0);
+            broker_.releaseSlot(vs.lease_gate, compute_fence);
+            broker_.releaseSlot(vs.lease_up, compute_fence);
+            broker_.releaseSlot(vs.lease_down, compute_fence);
             broker_.poll();
+            if (compute_fence) {
+                if (!be_->eventReady(compute_fence)) be_->eventSync(compute_fence);
+                broker_.poll(); // reap the fence-ready leases so hint alloc succeeds
+                be_->eventRelease(compute_fence);
+            }
             vs.lease_gate = vs.lease_up = vs.lease_down = 0;
         }
     };
@@ -203,6 +215,13 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     std::fill(p->map_host.begin(), p->map_host.end(), -1);
     for (const auto & kv : p->resident)
         p->map_host[static_cast<size_t>(kv.first)] = kv.second;
+
+    // 4) Cross-stream ordering for reloads: arm the compute stream wait for
+    //    every still-loading (prefetch) expert H2D.  Demand loads were already
+    //    host-drained in issueExpertLoad().  W5 must additionally call
+    //    waitForCompute(layer) at the MoE launch boundary if it polled slots
+    //    to Ready between planLayer and launch (the method is idempotent).
+    waitForCompute(layer);
 
     return plan;
 }

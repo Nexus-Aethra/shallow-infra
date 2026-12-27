@@ -262,9 +262,16 @@ int PageManager::evictVictim(int protected_session) {
     int host_slot = host_store_.allocSlot();
     if (host_slot >= 0) {
         // Offload D2H; the physical page is recycled only after completion.
+        // Cross-stream ordering: the copy stream must not read the page until
+        // all prior compute-stream writes (attention/KV kernels) have been
+        // recorded past the compute marker.  The marker wait is enqueued on
+        // the copy stream before the D2H itself.
         const size_t off = static_cast<size_t>(best) * page_bytes_;
+        const uint64_t marker = be_->computeMarker();
+        if (marker) be_->eventWaitCopy(marker);
         uint64_t ev = be_->d2hAsync(host_store_.data(host_slot),
                                    static_cast<uint8_t *>(pool_dev_) + off, page_bytes_);
+        if (marker) be_->eventRelease(marker); // wait is retained by the copy stream
         if (!ev) {
             host_store_.freeSlot(host_slot);
             return -1;
@@ -555,6 +562,8 @@ std::vector<PageCopyOp> PageManager::applyCopies(std::vector<PageCopyOp> ops) {
         if (op.executed) continue;
         if (op.kind == PageCopyKind::H2D && op.host_src && op.dev_dst) {
             op.event = be_->h2dAsync(op.dev_dst, op.host_src, op.bytes);
+            // The compute stream must not read this page until the H2D lands.
+            if (op.event) be_->eventWaitCompute(op.event);
             stats_.h2d_bytes += op.bytes;
             if (op.phys_page >= 0) {
                 PhysPage & pp = phys_[op.phys_page];
@@ -565,7 +574,11 @@ std::vector<PageCopyOp> PageManager::applyCopies(std::vector<PageCopyOp> ops) {
                     broker_.beginLoad(pp.lease_id, op.event);
             }
         } else if (op.kind == PageCopyKind::D2H && op.dev_src && op.host_dst) {
+            // Same compute -> copy ordering as the LRU eviction path.
+            const uint64_t marker = be_->computeMarker();
+            if (marker) be_->eventWaitCopy(marker);
             op.event = be_->d2hAsync(op.host_dst, op.dev_src, op.bytes);
+            if (marker) be_->eventRelease(marker);
             stats_.d2h_bytes += op.bytes;
             if (op.phys_page >= 0) {
                 PhysPage & pp = phys_[op.phys_page];
@@ -575,6 +588,8 @@ std::vector<PageCopyOp> PageManager::applyCopies(std::vector<PageCopyOp> ops) {
             }
         } else if (op.kind == PageCopyKind::D2D_COW && op.dev_src && op.dev_dst) {
             op.event = be_->d2dAsync(op.dev_dst, op.dev_src, op.bytes);
+            // COW destination is read by compute after the copy completes.
+            if (op.event) be_->eventWaitCompute(op.event);
             if (op.phys_page >= 0) {
                 PhysPage & pp = phys_[op.phys_page];
                 pp.event = op.event;
@@ -600,21 +615,24 @@ bool PageManager::pollCopies() {
             continue;
         }
         const uint64_t ev = pp.event;
-        be_->eventRelease(ev);
         pp.event = 0;
         if (pp.copy_to_host) {
             // D2H eviction finished: cold copy is valid; recycle physical page.
             if (pp.owner_session >= 0 && pp.logical_page >= 0 && pp.host_slot >= 0)
                 cold_index_[coldKey(pp.owner_session, pp.logical_page)] = pp.host_slot;
             if (broker_.vram() && pp.lease_id != 0) {
-                // SPILL ticket completed above (dirty cleared); drop the HBM
-                // lease after the now-ready event and reap so the slot is
-                // reusable with a fresh generation.
+                // SPILL ticket completed above (dirty cleared).  The D2H event
+                // is the release fence: release_after records it and poll()
+                // reaps only because eventReady(ev) was observed at the top of
+                // this loop; the event token stays alive until the reap.  The
+                // slot then returns with a fresh generation.
                 const uint64_t lid = pp.lease_id;
-                broker_.releaseSlot(lid, 0);
+                broker_.releaseSlot(lid, ev);
                 broker_.poll();
+                be_->eventRelease(ev);
                 pp = PhysPage{};
             } else {
+                be_->eventRelease(ev);
                 const int host_slot = pp.host_slot;
                 pp = PhysPage{};
                 pp.host_slot = host_slot; // host slot remains owned by cold tier
@@ -622,7 +640,12 @@ bool PageManager::pollCopies() {
             }
             free_list_.push_back(p);
         } else {
-            // H2D prefetch or D2D COW finished.
+            // H2D prefetch or D2D COW finished.  Arm the compute-stream wait at
+            // the completion boundary as well (the wait was also enqueued when
+            // the copy was issued), so no kernel can read the page before the
+            // copy event signals.
+            be_->eventWaitCompute(ev);
+            be_->eventRelease(ev);
             if (pp.host_slot >= 0) {
                 host_store_.freeSlot(pp.host_slot);
                 pp.host_slot = -1;
