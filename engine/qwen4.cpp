@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <string>
 #include <numeric>
 #include <stdexcept>
@@ -224,6 +225,14 @@ struct Qwen4Engine::Impl {
     int ple_hist_len() const { return (cfg.ple_conv_k - 1) * cfg.ple_ngram; }
     bool dump_enabled = false;
     std::string dump_dir;
+    // QSA selection cross-check instrumentation (off unless SI_QSA_DUMP_DIR
+    // and SI_QSA_DUMP_POS are set). Writes raw f32/i32 binaries at chosen
+    // trunk positions so an external llama.cpp oracle can compare the exact
+    // indexer query/pool/score/top-k/cell selection.
+    std::string qsa_dump_dir;
+    std::set<int> qsa_dump_pos;
+    int qsa_topk_override = 0; // SI_QSA_TOPK_CELLS; 0 = GGUF indexer.top_k
+    bool qsa_dump_on() const { return !qsa_dump_dir.empty() && !qsa_dump_pos.empty(); }
     bool use_gpu = false;
     GpuHandle * gpu = nullptr;
     std::unordered_map<const uint8_t *, void *> gpu_weights;
@@ -359,6 +368,27 @@ struct Qwen4Engine::Impl {
         }
         const char * dd = std::getenv("SI_DUMP_DIR");
         if (dd && *dd) { dump_enabled = true; dump_dir = dd; }
+        if (const char * qd = std::getenv("SI_QSA_DUMP_DIR")) {
+            if (*qd) qsa_dump_dir = qd;
+        } else if (dump_enabled) {
+            qsa_dump_dir = dump_dir;
+        }
+        if (const char * qp = std::getenv("SI_QSA_DUMP_POS")) {
+            std::string s(qp);
+            size_t p = 0;
+            while (p < s.size()) {
+                size_t q = s.find(',', p);
+                if (q == std::string::npos) q = s.size();
+                if (q > p) {
+                    try { qsa_dump_pos.insert(std::stoi(s.substr(p, q - p))); }
+                    catch (...) {}
+                }
+                p = q + 1;
+            }
+        }
+        if (const char * tk = std::getenv("SI_QSA_TOPK_CELLS")) {
+            if (*tk) qsa_topk_override = std::atoi(tk);
+        }
         parse_config();
         bind_weights();
         bind_mtp();
@@ -708,13 +738,15 @@ struct Qwen4Engine::Impl {
             cells += q.idx_selected_cells_total;
             pools += q.idx_pools_total;
         }
+        const int eff_topk = qsa_topk_override > 0 ? qsa_topk_override : cfg.indexer_top_k;
         char buf[512];
         std::snprintf(buf, sizeof(buf),
             "{\"indexer_layers\":%zu,\"queries\":%llu,\"pools_scored\":%llu,"
-            "\"cells_selected\":%llu,\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d}",
+            "\"cells_selected\":%llu,\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d,"
+            "\"top_k_override\":%d}",
             qsa_states.size(), (unsigned long long)queries, (unsigned long long)pools,
             (unsigned long long)cells, queries ? double(cells) / double(queries) : 0.0,
-            cfg.indexer_top_k);
+            eff_topk, qsa_topk_override);
         return std::string(buf);
     }
 
@@ -1294,12 +1326,31 @@ struct Qwen4Engine::Impl {
             const float iscale = 1.0f / std::sqrt(float(idim));
             score_index_pools(iq.data(), inh, idim, st.idx_pools.data(), n_pool,
                              iscale, scores);
-            const int n_top = std::min(n_pool, cfg.indexer_top_k / kp);
+            const int topk_cells = qsa_topk_override > 0 ? qsa_topk_override : cfg.indexer_top_k;
+            const int n_top = std::min(n_pool, topk_cells / kp);
             std::vector<int> pools = select_top_pools(scores, n_top);
             cells = build_selected_cells(n, kp, pools);
             ++st.idx_queries;
             st.idx_pools_total += (uint64_t)n_pool;
             st.idx_selected_cells_total += (uint64_t)cells.size();
+
+            if (qsa_dump_on() && il < cfg.n_layer && qsa_dump_pos.count(position)) {
+                const std::string base = qsa_dump_dir + "/qsa_p" +
+                                         std::to_string(position) + "_L" + std::to_string(il) + "_";
+                auto wrf = [&](const std::string & suf, const float * d, size_t cnt) {
+                    FILE * f = std::fopen((base + suf).c_str(), "wb");
+                    if (f) { std::fwrite(d, sizeof(float), cnt, f); std::fclose(f); }
+                };
+                auto wri = [&](const std::string & suf, const int * d, size_t cnt) {
+                    FILE * f = std::fopen((base + suf).c_str(), "wb");
+                    if (f) { std::fwrite(d, sizeof(int), cnt, f); std::fclose(f); }
+                };
+                wrf("q.f32", iq.data(), iq.size());
+                wrf("pools_all.f32", st.idx_pools.data(), (size_t)n_pool * idim);
+                wrf("scores.f32", scores.data(), scores.size());
+                wri("pools_sel.i32", pools.data(), pools.size());
+                wri("cells.i32", cells.data(), cells.size());
+            }
         } else {
             cells.resize((size_t)n);
             std::iota(cells.begin(), cells.end(), 0);
@@ -1521,6 +1572,11 @@ struct Qwen4Engine::Impl {
         logits.resize(output_weight->rows());
         matvec(*output_weight, mixed_.data(), logits.data());
         dump("result_output", -1, logits.data(), logits.size());
+        if (qsa_dump_on() && qsa_dump_pos.count(pos)) {
+            const std::string lp = qsa_dump_dir + "/logits_p" + std::to_string(pos) + ".f32";
+            FILE * lf = std::fopen(lp.c_str(), "wb");
+            if (lf) { std::fwrite(logits.data(), sizeof(float), logits.size(), lf); std::fclose(lf); }
+        }
 
         history.push_back(token_id);
         ++pos;

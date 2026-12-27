@@ -20,7 +20,7 @@ using namespace si;
 static void usage() {
     std::fprintf(stderr,
         "Usage: shallow-infra-engine --model-dir DIR --prompt TEXT [--max-tokens N] [--threads T]\n"
-        "                           [--ids id1,id2,...] [--verbose] [--temp F]\n"
+        "                           [--ids id1,id2,...] [--ids-file FILE] [--verbose] [--temp F]\n"
         "                           [--once] [--logits-out FILE] [--gpu]\n"
         "                           [--mtp D] [--mtp-stats-out FILE]\n");
 }
@@ -35,7 +35,7 @@ static std::vector<int> parse_ids(const std::string & s) {
     std::vector<int> out;
     size_t p = 0;
     while (p < s.size()) {
-        size_t q = s.find(',', p);
+        size_t q = s.find_first_of(", \t\n\r", p);
         if (q == std::string::npos) q = s.size();
         if (q > p) out.push_back(std::stoi(s.substr(p, q - p)));
         p = q + 1;
@@ -47,6 +47,7 @@ int main(int argc, char ** argv) {
     std::string model_dir;
     std::string prompt;
     std::string ids_str;
+    std::string ids_file;
     std::string logits_out;
     std::string stats_out;
     int max_tokens = 8;
@@ -67,6 +68,7 @@ int main(int argc, char ** argv) {
         if (a == "--model-dir") model_dir = next();
         else if (a == "--prompt") prompt = next();
         else if (a == "--ids") ids_str = next();
+        else if (a == "--ids-file") ids_file = next();
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--temp") temp = std::stof(next());
@@ -122,6 +124,13 @@ int main(int argc, char ** argv) {
                      std::chrono::duration<double, std::milli>(t1 - t0).count());
     }
 
+    if (!ids_file.empty()) {
+        std::ifstream f(ids_file);
+        if (!f) throw std::runtime_error("cannot open --ids-file: " + ids_file);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        ids_str = ss.str();
+    }
     std::vector<int> prompt_ids = !ids_str.empty() ? parse_ids(ids_str) : tok.encode(prompt);
     if (prompt_ids.empty()) throw std::runtime_error("empty prompt");
     if (verbose) {
