@@ -112,8 +112,16 @@ struct LayerExpertPlan {
     std::vector<int> evicted_experts;
     size_t demand_hits = 0;
     size_t demand_loads = 0;
+    // Strict lifecycle prefetch hits within this plan: demand admissions served
+    // by a resident generation that was loaded through the prefetch path and had
+    // not yet been demand-consumed (one-shot per prefetch load).
     size_t prefetch_hits = 0;
+    // Actual async prefetch H2D loads issued in this plan (missing resident).
     size_t prefetch_loads = 0;
+    // Planning-time prediction hits: a predicted non-current expert was already
+    // resident, so no prefetch copy was needed (residency overlap / coverage,
+    // NOT a lifecycle prefetch hit).  Distinct from prefetch_hits above.
+    size_t prediction_hits = 0;
     size_t evictions = 0;
     size_t evicted_next = 0;
     size_t skipped = 0;
@@ -135,9 +143,26 @@ using ExpertVictimPolicy =
                       const std::vector<uint16_t> & current,
                       const std::vector<uint16_t> & predicted)>;
 
+// Prefetch accounting semantics (W7-Predictor closure, 2026-12-28):
+//   * prediction_hits — prefetch-planning outcome: a predicted expert outside
+//     the current working set was already resident, so no H2D was issued.  This
+//     is "prediction/residency overlap" and can be large even when
+//     prefetch_loads == 0 (the predicted set is covered by the resident pool).
+//   * prefetch_loads  — prefetch-planning outcome: a predicted non-current
+//     expert was missing and a real asynchronous prefetch H2D was issued.
+//   * prefetch_dropped— predicted but missing and no evictable slot.
+//     Planning funnel identity (deduped predicted candidates outside current):
+//       prediction_hits + prefetch_loads + prefetch_dropped == candidates.
+//   * prefetch_hits   — STRICT lifecycle yield: a later demand admission found
+//     a resident slot whose current generation was loaded by the prefetch
+//     path (ESlot::demand == false) and had not been demand-consumed yet.  It
+//     is a subset of demand_hits, is counted at most once per prefetch load,
+//     and therefore always satisfies prefetch_hits <= prefetch_loads.  A
+//     prefetch load evicted before demand never counts as a hit.
 struct ExpertLayerStats {
     uint64_t demand_hits = 0, demand_loads = 0;
     uint64_t prefetch_hits = 0, prefetch_loads = 0;
+    uint64_t prediction_hits = 0;
     uint64_t evictions = 0, evicted_next = 0, skipped = 0, prefetch_dropped = 0;
     uint64_t h2d_bytes = 0;
     uint64_t slot_map_uploads = 0;
@@ -226,6 +251,7 @@ public:
     struct GlobalStats {
         uint64_t demand_hits = 0, demand_loads = 0;
         uint64_t prefetch_hits = 0, prefetch_loads = 0;
+        uint64_t prediction_hits = 0; // see ExpertLayerStats semantics above
         uint64_t evictions = 0, evicted_next = 0, skipped = 0;
         uint64_t prefetch_dropped = 0, h2d_bytes = 0;
         uint64_t slot_map_uploads = 0, assignment_uploads = 0;
@@ -240,6 +266,11 @@ private:
         uint32_t pins = 0;
         uint64_t generation = 0;
         uint64_t last_used_step = 0;
+        // Load-origin provenance for the current resident generation:
+        // false = issued by the prefetch path (issueExpertLoad demand=false),
+        // true  = issued by the demand path OR admitted by a resident demand
+        // hit (planLayer flips it to true after counting a strict prefetch_hit).
+        // Read by the demand resident-hit branch to classify prefetch_hits.
         bool demand = false;
         std::vector<uint64_t> events; // one per matrix copy
         uint64_t lease_gate = 0;      // VramManager leases per matrix
