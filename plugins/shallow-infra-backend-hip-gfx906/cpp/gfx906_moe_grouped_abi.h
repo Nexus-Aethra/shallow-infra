@@ -14,7 +14,8 @@
 // For every (t,k) with a resident slot the kernel computes, on `stream`:
 //   g = gate_slot . x[t]; u = up_slot . x[t]; h = silu(g) * u;
 //   out[t] += w[t,k] * (down_slot . h)
-// `out` is zeroed by the launcher (stream-ordered memset) before the kernel.
+// The caller must zero `out` (e.g. si_hip_gfx906_mem_memset on the same stream)
+// before this launch; the kernel only performs the atomic combine.
 // The launch is fully asynchronous; no host/device sync is performed.
 #pragma once
 

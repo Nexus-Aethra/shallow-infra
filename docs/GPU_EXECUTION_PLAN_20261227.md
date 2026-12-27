@@ -16,6 +16,7 @@
 - `docs/SSH.md` 是敏感文件：禁止读取、复制、提交或在回复/报告中提及。
 - 高速开发期统一最新 ABI/标准，不做旧接口兼容；所有新 RPC/插件改动遵守 Clevis HostApi v11 / ABI 6。
 - 单台 MI50：多个 agent 可以并行写代码/编译，但 GPU 实际运行测试必须串行协调，避免显存争用。
+- **显存口径（2026-12-27 紧急纠正）**：`rocm-smi --showmeminfo vram` 实测 `VRAM Total Memory (B): 17163091968` = **15.984 GiB（16GB 卡）**，空闲基线 `97353728 B`，可用约 **15.493 GiB**；`rocm-smi --showproductname` 的 “Radeon Instinct MI50 32GB” 是 ROCm 产品系列/SKU 误标，不代表实际显存。所有显存预算、expert cache slot 数、HBM 分配与验收（含既有 8 GiB expert 预算等）一律按 **16GB / 15.493 GiB 可用**口径并现场用 `hipMemGetInfo` / `rocm-smi --showmeminfo vram` 取值；禁止用 showproductname 的 32GB 字段推导。
 - **禁止硬编码模型参数（2026-12-27 追加）**：GPU kernel / backend / op 封装 / session、page、expert 设施 / engine runner 的层数、hidden、head 数、KV/GQA 组数、head_dim、rope 参数、SSM(GDN) 头数/state dim/conv_k/group_count、专家数/top-k/FF、HC、PLE、MTP、Vocab、量化与布局 stride 一律从运行时 `si::ModelSpec` 与每次调用的 shape/stride 读取；通用代码中不得出现 Qwen4 专有常量（30/10/40 层、32/16/128/256/2048、256 专家等）。kernel 按运行时 shape/stride/grid 启动；只允许基于通用参数的模板特化/分档（如 head_dim 64/128/256）并保留通用 fallback，不得绑定 Qwen4 专有分支。
 - **文件规范与拆分（2026-12-27 追加）**：按模块/职责拆分源码与头文件（device backend、quant gemm、float gemm、grouped moe、qsa indexer、qsa attention、gdn、vector fusion、ple、session/page、expert cache、predictor bridge、mtp 等各自独立文件），控制单文件体量（建议 ≤ 500–700 行，硬上限 ~900 行），禁止把大量 kernel 或集成逻辑堆进 `gfx906_kernels.cpp`、`gfx906_executor.cpp`、`qwen4.cpp` 等现有大文件；新增公共接口保持清晰命名和 include 边界。详见 `docs/GPU_WORK_CONVENTIONS_20261227.md`。
 

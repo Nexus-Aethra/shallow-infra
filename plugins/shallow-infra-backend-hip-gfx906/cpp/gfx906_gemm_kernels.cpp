@@ -15,6 +15,7 @@
 
 #include "gfx906_gemm_abi.h"
 #include "gfx906_quant_common.h"
+#include "gfx906_memory_abi.h"
 
 #include <hip/hip_runtime.h>
 
@@ -194,10 +195,8 @@ extern "C" int si_hip_gfx906_qgemm_on_stream(
 
 extern "C" int si_hip_gfx906_device_meminfo(size_t * free_bytes, size_t * total_bytes) {
     if (free_bytes == nullptr || total_bytes == nullptr) return -1001;
-    size_t fb = 0, tb = 0;
-    const hipError_t err = hipMemGetInfo(&fb, &tb);
-    if (err != hipSuccess) return -1000 - static_cast<int>(err);
-    *free_bytes = fb;
-    *total_bytes = tb;
-    return 0;
+    // Read-only query forwarded to the single physical-layer implementation
+    // (gfx906_memory.cpp); this kernel translation unit never calls the
+    // HIP allocation/query runtime directly.
+    return si_hip_gfx906_mem_info(free_bytes, total_bytes);
 }

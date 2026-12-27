@@ -42,8 +42,9 @@ int si_hip_gfx906_fgemm_on_stream(
     const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, int m, size_t row_bytes);
 
-// Runtime device memory query (hipMemGetInfo), used by tests/benchmarks to
-// print the real VRAM budget.  Returns 0 on success.
+// Runtime device memory query forwarded to the gfx906_memory C ABI
+// (si_hip_gfx906_mem_info, the sole physical capacity-query site); used by
+// tests/benchmarks to print the real VRAM budget.  Returns 0 on success.
 int si_hip_gfx906_device_meminfo(size_t * free_bytes, size_t * total_bytes);
 
 #ifdef __cplusplus

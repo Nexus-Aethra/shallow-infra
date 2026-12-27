@@ -175,10 +175,8 @@ extern "C" int si_hip_gfx906_moe_grouped_on_stream(
 
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
 
-    // Zero the accumulation output on the same stream before the atomics.
-    const size_t out_bytes = static_cast<size_t>(a->n_tokens) * a->hidden * sizeof(float);
-    hipError_t err = hipMemsetAsync(a->out, 0, out_bytes, stream);
-    if (err != hipSuccess) return -1000 - static_cast<int>(err);
-
+    // The accumulation output is zeroed by the engine layer through the
+    // gfx906_memory C ABI (si_hip_gfx906_mem_memset) on the same compute
+    // stream before this launch; this kernel only performs the atomic combine.
     return launch_kind(stream, kind, *a, rb_gu, rb_d, launch_lds, use_lds);
 }

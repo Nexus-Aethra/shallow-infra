@@ -2,11 +2,16 @@
 # W1 device backend test runner (MI50 / gfx906).
 #
 # 1. Builds the gfx906 helper .so (all cpp/gfx906_*.cpp, globbed by the plugin
-#    build script).
-# 2. Compiles the W1 engine objects (gpu_hip.cpp with hipcc; the g++-only
-#    matmul dispatcher and model_spec).
+#    build script), including the physical gfx906_memory C ABI and the
+#    si::memory::IMemoryBackend adapter + si_hip_gfx906_memory_backend factory.
+# 2. Builds the standalone shallow-infra-memory static library (top-level
+#    memory/, libshallow_infra_memory.a) and the W1 engine objects (gpu_hip.cpp
+#    is a g++-compiled thin wrapper with NO HIP headers; matmul dispatcher and
+#    model_spec are g++ too).
 # 3. Builds and runs, under the shared exclusive GPU flock:
-#      test_device_backend  (streams/events/workspace/stats)
+#      memory/tests/test_vram_manager   (CPU, 59 checks, fake backend)
+#      memory/tests/test_vram_residency (CPU, 55 checks, fake backend)
+#      test_device_backend  (streams/events/workspace/stats + VramManager lease)
 #      test_gemm_ops         (Q8/Q4_K/Q5_K/Q6_K + F32/F16/BF16, m=1..32)
 #      test_gemm_ops bench   (m=1 and m=16/32 2048^2 microbenchmarks)
 #      test_moe_grouped      (slot-pool grouped MoE correctness)
@@ -20,6 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="$(cd "$ENGINE_DIR/.." && pwd)"
 PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-hip-gfx906"
+MEM_DIR="$ROOT/memory"
 BUILD_DIR="$ROOT/build/w1"
 LOG_DIR="$BUILD_DIR/logs"
 LOCK="${W1_GPU_LOCK:-/home/wpp/si-wt/.gpu_test.lock}"
@@ -39,16 +45,33 @@ mkdir -p "$BUILD_DIR" "$LOG_DIR"
 cd "$ENGINE_DIR"
 
 SO="$PLUGIN_DIR/build/hip-gfx906/libshallow_infra_hip_gfx906.so"
-INC="-I. -I$PLUGIN_DIR/cpp"
+MEM_LIB="$BUILD_DIR/memory/libshallow_infra_memory.a"
+INC="-I. -I$PLUGIN_DIR/cpp -I$MEM_DIR/include"
 LINK="-L$PLUGIN_DIR/build/hip-gfx906 -lshallow_infra_hip_gfx906 -L$ROCM_PATH/lib -lamdhip64 \
       -Wl,-rpath,$PLUGIN_DIR/build/hip-gfx906 -Wl,-rpath,$ROCM_PATH/lib"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "== [1/4] helper .so =="
+  echo "== [1/4] helper .so (gfx906_memory C ABI + IMemoryBackend factory) =="
   bash "$PLUGIN_DIR/build_hip_gfx906.sh" "$PLUGIN_DIR/build/hip-gfx906" 2>&1 | tee "$LOG_DIR/helper_build.log"
+  echo "-- exported memory symbols --"
+  nm -D --defined-only "$SO" 2>/dev/null | grep -E 'si_hip_gfx906_mem_|si_hip_gfx906_memory_backend' \
+    | tee "$LOG_DIR/helper_memory_exports.txt" || true
+  if ! nm -D --defined-only "$SO" 2>/dev/null | grep -q 'si_hip_gfx906_mem_alloc'; then
+    echo "helper .so missing si_hip_gfx906_mem_alloc export (gfx906_memory.cpp not built?)" >&2
+    exit 2
+  fi
+  if ! nm -D --defined-only "$SO" 2>/dev/null | grep -q 'si_hip_gfx906_memory_backend'; then
+    echo "helper .so missing si_hip_gfx906_memory_backend factory export" >&2
+    exit 2
+  fi
 
-  echo "== [2/4] engine objects =="
-  hipcc -O3 -fPIC -std=c++17 $INC -c gpu_hip.cpp -o "$BUILD_DIR/gpu_hip.o" \
+  echo "== [2/4] shallow-infra-memory static library + engine objects =="
+  bash "$MEM_DIR/build_memory.sh" "$BUILD_DIR/memory" 2>&1 | tee "$LOG_DIR/memory_build.log"
+
+  # gpu_hip.cpp is a host-side thin wrapper over the gfx906_memory C ABI and the
+  # si::memory ledger (no HIP headers), so plain g++ is sufficient and proves
+  # there is no HIP runtime dependency in this TU.
+  g++ -O2 -std=c++17 -Wall -Wextra $INC -c gpu_hip.cpp -o "$BUILD_DIR/gpu_hip.o" \
     2>&1 | tee "$LOG_DIR/gpu_hip_build.log"
   g++ -O2 -std=c++17 -Wall -Wextra $INC -c gpu_matmul_ops.cpp -o "$BUILD_DIR/gpu_matmul_ops.o" \
     2>&1 | tee "$LOG_DIR/gpu_matmul_ops_build.log"
@@ -57,19 +80,30 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 fi
 
 [[ -f "$SO" ]] || { echo "missing $SO (run without --skip-build)" >&2; exit 2; }
+[[ -f "$MEM_LIB" ]] || { echo "missing $MEM_LIB (run without --skip-build)" >&2; exit 2; }
 
 build_test() {
   local name="$1"
   echo "== build $name =="
   g++ -O2 -std=c++17 -Wall -Wextra $INC \
     "tests/${name}.cpp" "$BUILD_DIR/gpu_hip.o" "$BUILD_DIR/gpu_matmul_ops.o" "$BUILD_DIR/model_spec.o" \
-    $LINK -o "$BUILD_DIR/${name}" 2>&1 | tee "$LOG_DIR/${name}_build.log"
+    "$MEM_LIB" $LINK -o "$BUILD_DIR/${name}" 2>&1 | tee "$LOG_DIR/${name}_build.log"
+}
+
+build_cpu_test() {
+  local name="$1"
+  echo "== build $name (CPU, memory/tests) =="
+  g++ -O2 -std=c++17 -Wall -Wextra -I"$MEM_DIR/include" -I"$MEM_DIR/tests" \
+    "$MEM_DIR/tests/${name}.cpp" "$MEM_LIB" \
+    -o "$BUILD_DIR/${name}" 2>&1 | tee "$LOG_DIR/${name}_build.log"
 }
 
 echo "== [3/4] test binaries =="
 build_test test_device_backend
 build_test test_gemm_ops
 build_test test_moe_grouped
+build_cpu_test test_vram_manager
+build_cpu_test test_vram_residency
 
 echo "== [4/4] run under flock: $LOCK =="
 export W1_BUILD_DIR="$BUILD_DIR" W1_ENGINE_DIR="$ENGINE_DIR" W1_ROOT="$ROOT"
@@ -78,6 +112,10 @@ flock -w 3600 "$LOCK" bash -c '
   set -euo pipefail
   cd "$W1_ENGINE_DIR"
   export W1_CONFIG_DIR="$W1_ROOT/configs"
+  echo "---- test_vram_manager (CPU, 59 checks) ----"
+  "$W1_BUILD_DIR/test_vram_manager" 2>&1 | tee "$W1_BUILD_DIR/logs/test_vram_manager.log"
+  echo "---- test_vram_residency (CPU, 55 checks) ----"
+  "$W1_BUILD_DIR/test_vram_residency" 2>&1 | tee "$W1_BUILD_DIR/logs/test_vram_residency.log"
   echo "---- test_device_backend ----"
   "$W1_BUILD_DIR/test_device_backend" 2>&1 | tee "$W1_BUILD_DIR/logs/test_device_backend.log"
   echo "---- test_gemm_ops ----"

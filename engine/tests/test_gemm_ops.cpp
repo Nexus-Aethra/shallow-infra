@@ -247,7 +247,7 @@ CaseResult run_case(GpuHandle * h, int w_type, int rows, int cols, int m, Rng & 
 void print_meminfo() {
     size_t fb = 0, tb = 0;
     if (si_hip_gfx906_device_meminfo(&fb, &tb) == 0) {
-        std::printf("[meminfo] hipMemGetInfo total=%.3f GiB free=%.3f GiB (%zu / %zu B)\n",
+        std::printf("[meminfo] backend memory_info total=%.3f GiB free=%.3f GiB (%zu / %zu B)\n",
                     tb / 1073741824.0, fb / 1073741824.0, tb, fb);
     }
 }
