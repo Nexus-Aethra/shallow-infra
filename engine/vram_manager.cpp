@@ -1,0 +1,575 @@
+// Shallow Infra engine — VramManager host-side core.
+//
+// Pure C++17, no HIP dependency: physical memory comes only through the
+// injected VramPlatform hooks (engine/vram_manager_hip.cpp in production,
+// a fake allocator in engine/tests/test_vram_manager.cpp).
+//
+// Responsibilities (see engine/vram_manager.hpp and
+// docs/GPU_VRAM_MANAGER_20261227.md):
+//   * own the declared pools (Arena / FixedSlot), quotas and bookkeeping;
+//   * hand out leases carrying owner / purpose / session / generation;
+//   * pin / refcount / deferred-retire (fence-bound) lifetime;
+//   * host-side stats.  No per-token work: every method is a control-plane
+//     call made at startup, session create, page alloc or expert load.
+#include "vram_manager.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <utility>
+
+namespace si {
+
+namespace {
+
+constexpr size_t kDefaultAlign = 256;
+constexpr uint64_t kInvalidLease = 0;
+
+size_t align_up(size_t v, size_t a) {
+    if (a == 0) a = kDefaultAlign;
+    return (v + a - 1) / a * a;
+}
+
+bool is_power_of_two(size_t v) { return v != 0 && (v & (v - 1)) == 0; }
+
+struct FreeBlock {
+    size_t offset = 0;
+    size_t size = 0;
+};
+
+struct Pool {
+    VramPoolSpec spec;
+    void * base = nullptr;
+
+    // Arena free list: sorted by offset, coalesced.
+    std::vector<FreeBlock> free_blocks;
+    // FixedSlot: used slot bitmap + slot count.
+    std::vector<uint8_t> slot_used;
+    uint32_t slot_count = 0;
+
+    size_t used_bytes = 0;      // live + retired (not yet reaped)
+    size_t retired_bytes = 0;
+    size_t peak_bytes = 0;
+    uint32_t live_leases = 0;
+    uint32_t live_slots = 0;
+};
+
+struct LeaseRec {
+    VramLease info;
+    uint32_t refcount = 1;
+    bool pinned = false;
+    bool live = true;        // false == retired, waiting for reap
+    bool has_fence = false;
+    uint64_t fence_event = 0;
+};
+
+} // namespace
+
+struct VramManager::Impl {
+    bool initialized = false;
+    VramBudgetPlan plan;
+    VramPlatform platform;
+    std::vector<Pool> pools;
+    std::map<uint64_t, LeaseRec> leases; // live + retired, keyed by lease id
+    uint64_t next_lease_id = 1;
+    uint64_t generation_counter = 0;
+
+    // Counters
+    uint64_t alloc_calls = 0;
+    uint64_t release_calls = 0;
+    uint64_t reap_calls = 0;
+    uint64_t generation_bumps = 0;
+    size_t peak_bytes = 0;
+
+    ~Impl() { shutdown(); }
+
+    void shutdown() {
+        if (!initialized) return;
+        // Drop every remaining lease (live or retired) directly, then free
+        // the physical pools.  Used by shutdown / test teardown only.
+        while (!leases.empty()) {
+            auto it = leases.begin();
+            LeaseRec & rec = it->second;
+            Pool & p = pools[rec.info.pool_index];
+            if (rec.live) {
+                if (rec.info.bytes <= p.used_bytes) p.used_bytes -= rec.info.bytes;
+                else p.used_bytes = 0;
+                if (p.live_leases > 0) --p.live_leases;
+                if (p.spec.kind == VramPoolKind::FixedSlot && rec.info.slot_index >= 0 &&
+                    static_cast<uint32_t>(rec.info.slot_index) < p.slot_count) {
+                    p.slot_used[static_cast<size_t>(rec.info.slot_index)] = 0;
+                    if (p.live_slots > 0) --p.live_slots;
+                }
+            } else {
+                if (rec.info.bytes <= p.used_bytes) p.used_bytes -= rec.info.bytes;
+                else p.used_bytes = 0;
+                if (rec.info.bytes <= p.retired_bytes) p.retired_bytes -= rec.info.bytes;
+                else p.retired_bytes = 0;
+            }
+            leases.erase(it);
+        }
+        for (Pool & p : pools) {
+            if (p.base != nullptr && platform.free != nullptr) {
+                platform.free(platform.ctx, p.base, p.spec.bytes);
+            }
+            p.base = nullptr;
+        }
+        pools.clear();
+        initialized = false;
+    }
+
+    void retire_locked(LeaseRec & rec, bool has_fence, uint64_t fence_event) {
+        Pool & p = pools[rec.info.pool_index];
+        rec.live = false;
+        rec.has_fence = has_fence;
+        rec.fence_event = fence_event;
+        p.retired_bytes += rec.info.bytes;
+        if (p.live_leases > 0) --p.live_leases;
+    }
+
+    // Actually free the underlying slot/range once a retired lease is reaped.
+    void free_resources_locked(LeaseRec & rec) {
+        Pool & p = pools[rec.info.pool_index];
+        if (p.spec.kind == VramPoolKind::FixedSlot) {
+            if (rec.info.slot_index >= 0 && static_cast<uint32_t>(rec.info.slot_index) < p.slot_count) {
+                p.slot_used[static_cast<size_t>(rec.info.slot_index)] = 0;
+                if (p.live_slots > 0) --p.live_slots;
+            }
+        } else {
+            // Merge the returned range back into the sorted free list.
+            FreeBlock fb{rec.info.offset, rec.info.bytes};
+            auto it = std::lower_bound(p.free_blocks.begin(), p.free_blocks.end(), fb.offset,
+                                       [](const FreeBlock & b, size_t off) { return b.offset < off; });
+            it = p.free_blocks.insert(it, fb);
+            // Coalesce with next.
+            if (it + 1 != p.free_blocks.end() && it->offset + it->size == (it + 1)->offset) {
+                it->size += (it + 1)->size;
+                p.free_blocks.erase(it + 1);
+            }
+            // Coalesce with previous.
+            if (it != p.free_blocks.begin()) {
+                auto prev = it - 1;
+                if (prev->offset + prev->size == it->offset) {
+                    prev->size += it->size;
+                    p.free_blocks.erase(it);
+                }
+            }
+        }
+        if (rec.info.bytes <= p.used_bytes) p.used_bytes -= rec.info.bytes;
+        else p.used_bytes = 0;
+        if (rec.info.bytes <= p.retired_bytes) p.retired_bytes -= rec.info.bytes;
+        else p.retired_bytes = 0;
+        ++generation_bumps;
+        leases.erase(rec.info.id);
+    }
+
+    void maybe_update_peak() {
+        size_t total = 0;
+        for (const Pool & p : pools) total += p.used_bytes;
+        if (total > peak_bytes) peak_bytes = total;
+        for (Pool & p : pools) {
+            if (p.used_bytes > p.peak_bytes) p.peak_bytes = p.used_bytes;
+        }
+    }
+};
+
+VramManager::VramManager() : impl_(new Impl()) {}
+VramManager::~VramManager() { delete impl_; }
+
+VramManager & VramManager::instance() {
+    static VramManager mgr;
+    return mgr;
+}
+
+bool VramManager::init(const VramBudgetPlan & plan, const VramPlatform & platform, std::string * err) {
+    auto fail = [&](const std::string & msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (impl_->initialized) return fail("VramManager already initialised");
+    if (!platform.alloc || !platform.free) return fail("VramPlatform alloc/free hooks are null");
+    if (plan.pools.empty()) return fail("VramBudgetPlan has no pools");
+    if (plan.usable_bytes == 0) return fail("VramBudgetPlan usable_bytes is 0");
+
+    // Validate plan before touching device memory.
+    size_t sum = 0;
+    for (size_t i = 0; i < plan.pools.size(); ++i) {
+        const VramPoolSpec & s = plan.pools[i];
+        if (s.bytes == 0) return fail("pool " + s.name + ": zero bytes");
+        if (s.name.empty()) return fail("pool #" + std::to_string(i) + ": empty name");
+        if (!is_power_of_two(s.alignment)) return fail("pool " + s.name + ": alignment must be power of two");
+        if (s.kind == VramPoolKind::FixedSlot) {
+            if (s.slot_bytes == 0) return fail("pool " + s.name + ": FixedSlot needs slot_bytes");
+            if (s.bytes % s.slot_bytes != 0) return fail("pool " + s.name + ": bytes % slot_bytes != 0");
+            if (s.bytes / s.slot_bytes > std::numeric_limits<uint32_t>::max())
+                return fail("pool " + s.name + ": too many slots");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (plan.pools[j].name == s.name) return fail("duplicate pool name: " + s.name);
+        }
+        sum += s.bytes;
+        if (sum > std::numeric_limits<size_t>::max() - plan.reserve_bytes)
+            return fail("pool bytes overflow");
+    }
+    if (sum + plan.reserve_bytes > plan.usable_bytes) {
+        return fail("pool total (" + std::to_string(sum) + ") + reserve (" +
+                    std::to_string(plan.reserve_bytes) + ") exceeds usable_bytes (" +
+                    std::to_string(plan.usable_bytes) + ")");
+    }
+
+    impl_->plan = plan;
+    impl_->platform = platform;
+    impl_->pools.clear();
+    impl_->pools.reserve(plan.pools.size());
+
+    for (const VramPoolSpec & spec : plan.pools) {
+        Pool p;
+        p.spec = spec;
+        p.spec.alignment = spec.alignment ? spec.alignment : kDefaultAlign;
+        p.base = platform.alloc(platform.ctx, spec.bytes);
+        if (p.base == nullptr) {
+            // Roll back already allocated pools.
+            for (Pool & done : impl_->pools) {
+                if (done.base && platform.free) platform.free(platform.ctx, done.base, done.spec.bytes);
+            }
+            impl_->pools.clear();
+            return fail("platform alloc failed for pool " + spec.name + " (" +
+                        std::to_string(spec.bytes) + " bytes)");
+        }
+        if (p.spec.kind == VramPoolKind::FixedSlot) {
+            p.slot_count = static_cast<uint32_t>(p.spec.bytes / p.spec.slot_bytes);
+            p.slot_used.assign(p.slot_count, 0);
+        } else {
+            p.free_blocks.push_back(FreeBlock{0, p.spec.bytes});
+        }
+        impl_->pools.push_back(std::move(p));
+    }
+    impl_->leases.clear();
+    impl_->next_lease_id = 1;
+    impl_->generation_counter = 0;
+    impl_->alloc_calls = 0;
+    impl_->release_calls = 0;
+    impl_->reap_calls = 0;
+    impl_->generation_bumps = 0;
+    impl_->peak_bytes = 0;
+    impl_->initialized = true;
+    return true;
+}
+
+void VramManager::shutdown() { impl_->shutdown(); }
+bool VramManager::initialized() const { return impl_->initialized; }
+const VramBudgetPlan & VramManager::plan() const { return impl_->plan; }
+
+uint64_t VramManager::alloc(VramOwner owner, VramPurpose purpose, uint32_t session_id,
+                            size_t bytes, size_t alignment) {
+    if (!impl_->initialized || bytes == 0) return kInvalidLease;
+    for (size_t i = 0; i < impl_->pools.size(); ++i) {
+        if (impl_->pools[i].spec.purpose == purpose) {
+            return alloc_in_pool(static_cast<uint32_t>(i), owner, purpose, session_id, bytes, alignment);
+        }
+    }
+    return kInvalidLease;
+}
+
+uint64_t VramManager::alloc_in_pool(uint32_t pool_index, VramOwner owner, VramPurpose purpose,
+                                    uint32_t session_id, size_t bytes, size_t alignment) {
+    if (!impl_->initialized) return kInvalidLease;
+    if (pool_index >= impl_->pools.size() || bytes == 0) return kInvalidLease;
+    Pool & p = impl_->pools[pool_index];
+    ++impl_->alloc_calls;
+
+    VramLease info;
+    info.pool_index = pool_index;
+    info.owner = owner;
+    info.purpose = (purpose == VramPurpose::Custom) ? p.spec.purpose : purpose;
+    info.session_id = session_id;
+    info.bytes = bytes;
+
+    if (p.spec.kind == VramPoolKind::FixedSlot) {
+        // Whole-slot allocations only; size is rounded up to slot multiple.
+        size_t slots = (bytes + p.spec.slot_bytes - 1) / p.spec.slot_bytes;
+        if (slots != 1) return kInvalidLease; // multi-slot use alloc_slot in a loop or a bigger pool
+        for (uint32_t s = 0; s < p.slot_count; ++s) {
+            if (!p.slot_used[s]) {
+                p.slot_used[s] = 1;
+                ++p.live_slots;
+                info.slot_index = static_cast<int32_t>(s);
+                info.offset = static_cast<size_t>(s) * p.spec.slot_bytes;
+                info.bytes = p.spec.slot_bytes;
+                break;
+            }
+        }
+        if (info.slot_index < 0) return kInvalidLease;
+    } else {
+        const size_t align = alignment ? alignment : p.spec.alignment;
+        if (!is_power_of_two(align)) return kInvalidLease;
+        // First-fit with alignment padding; returned block keeps the trailing
+        // fragment in the free list.
+        std::vector<FreeBlock>::iterator chosen = p.free_blocks.end();
+        size_t chosen_off = 0;
+        for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
+            size_t off = align_up(it->offset, align);
+            size_t pad = off - it->offset;
+            if (it->size >= pad && it->size - pad >= bytes) {
+                chosen = it;
+                chosen_off = off;
+                break;
+            }
+        }
+        if (chosen == p.free_blocks.end()) return kInvalidLease;
+        const size_t blk_off = chosen->offset;
+        const size_t blk_size = chosen->size;
+        p.free_blocks.erase(chosen);
+        // Leading padding stays free.
+        if (chosen_off > blk_off) {
+            p.free_blocks.push_back(FreeBlock{blk_off, chosen_off - blk_off});
+        }
+        // Trailing fragment stays free.
+        const size_t end = chosen_off + bytes;
+        const size_t blk_end = blk_off + blk_size;
+        if (end < blk_end) {
+            p.free_blocks.push_back(FreeBlock{end, blk_end - end});
+        }
+        std::sort(p.free_blocks.begin(), p.free_blocks.end(),
+                  [](const FreeBlock & a, const FreeBlock & b) { return a.offset < b.offset; });
+        info.offset = chosen_off;
+        info.slot_index = -1;
+    }
+
+    info.id = impl_->next_lease_id++;
+    info.generation = ++impl_->generation_counter;
+    info.ptr = static_cast<char *>(p.base) + info.offset;
+
+    LeaseRec rec;
+    rec.info = info;
+    impl_->leases.emplace(info.id, rec);
+    p.used_bytes += info.bytes;
+    ++p.live_leases;
+    impl_->maybe_update_peak();
+    return info.id;
+}
+
+uint64_t VramManager::alloc_slot(uint32_t pool_index, VramOwner owner, uint32_t session_id,
+                                 int32_t slot_index) {
+    if (!impl_->initialized || pool_index >= impl_->pools.size()) return kInvalidLease;
+    Pool & p = impl_->pools[pool_index];
+    if (p.spec.kind != VramPoolKind::FixedSlot) return kInvalidLease;
+    ++impl_->alloc_calls;
+
+    int32_t chosen = -1;
+    if (slot_index >= 0) {
+        if (static_cast<uint32_t>(slot_index) >= p.slot_count) return kInvalidLease;
+        if (p.slot_used[static_cast<size_t>(slot_index)]) return kInvalidLease;
+        chosen = slot_index;
+    } else {
+        for (uint32_t s = 0; s < p.slot_count; ++s) {
+            if (!p.slot_used[s]) {
+                chosen = static_cast<int32_t>(s);
+                break;
+            }
+        }
+        if (chosen < 0) return kInvalidLease;
+    }
+    p.slot_used[static_cast<size_t>(chosen)] = 1;
+    ++p.live_slots;
+
+    VramLease info;
+    info.id = impl_->next_lease_id++;
+    info.pool_index = pool_index;
+    info.slot_index = chosen;
+    info.offset = static_cast<size_t>(chosen) * p.spec.slot_bytes;
+    info.bytes = p.spec.slot_bytes;
+    info.ptr = static_cast<char *>(p.base) + info.offset;
+    info.generation = ++impl_->generation_counter;
+    info.purpose = p.spec.purpose;
+    info.owner = owner;
+    info.session_id = session_id;
+
+    LeaseRec rec;
+    rec.info = info;
+    impl_->leases.emplace(info.id, rec);
+    p.used_bytes += info.bytes;
+    ++p.live_leases;
+    impl_->maybe_update_peak();
+    return info.id;
+}
+
+void VramManager::retain(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return;
+    ++it->second.refcount;
+}
+
+bool VramManager::release(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return false;
+    LeaseRec & rec = it->second;
+    ++impl_->release_calls;
+    if (!rec.live) return false;
+    if (rec.refcount > 1) {
+        --rec.refcount;
+        return false;
+    }
+    rec.refcount = 0;
+    impl_->retire_locked(rec, false, 0);
+    return true;
+}
+
+bool VramManager::release_after(uint64_t lease_id, uint64_t fence_event) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return false;
+    LeaseRec & rec = it->second;
+    ++impl_->release_calls;
+    if (!rec.live) return false;
+    if (rec.refcount > 1) {
+        --rec.refcount;
+        return false;
+    }
+    rec.refcount = 0;
+    impl_->retire_locked(rec, true, fence_event);
+    return true;
+}
+
+size_t VramManager::poll_reap(const std::function<bool(uint64_t)> & event_ready) {
+    if (!impl_->initialized) return 0;
+    ++impl_->reap_calls;
+    std::vector<uint64_t> reap;
+    for (auto & kv : impl_->leases) {
+        const LeaseRec & rec = kv.second;
+        if (rec.live) continue;
+        if (!rec.has_fence || rec.fence_event == 0) {
+            reap.push_back(kv.first);
+        } else if (!event_ready || event_ready(rec.fence_event)) {
+            reap.push_back(kv.first);
+        }
+    }
+    for (uint64_t id : reap) {
+        auto it = impl_->leases.find(id);
+        if (it != impl_->leases.end() && !it->second.live) {
+            LeaseRec copy = it->second;
+            impl_->free_resources_locked(copy);
+        }
+    }
+    return reap.size();
+}
+
+size_t VramManager::reap_all() {
+    if (!impl_->initialized) return 0;
+    std::vector<uint64_t> ids;
+    for (const auto & kv : impl_->leases) {
+        if (!kv.second.live) ids.push_back(kv.first);
+    }
+    for (uint64_t id : ids) {
+        auto it = impl_->leases.find(id);
+        if (it != impl_->leases.end() && !it->second.live) {
+            LeaseRec copy = it->second;
+            impl_->free_resources_locked(copy);
+        }
+    }
+    return ids.size();
+}
+
+bool VramManager::lease_info(uint64_t lease_id, VramLease * out) const {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return false;
+    if (out) *out = it->second.info;
+    return true;
+}
+
+bool VramManager::lease_valid(uint64_t lease_id) const {
+    auto it = impl_->leases.find(lease_id);
+    return it != impl_->leases.end() && it->second.live;
+}
+
+int32_t VramManager::refcount(uint64_t lease_id) const {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return 0;
+    return static_cast<int32_t>(it->second.refcount);
+}
+
+bool VramManager::pin(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    it->second.pinned = true;
+    return true;
+}
+
+bool VramManager::unpin(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    it->second.pinned = false;
+    return true;
+}
+
+bool VramManager::pinned(uint64_t lease_id) const {
+    auto it = impl_->leases.find(lease_id);
+    return it != impl_->leases.end() && it->second.pinned;
+}
+
+uint64_t VramManager::generation(uint64_t lease_id) const {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return 0;
+    return it->second.info.generation;
+}
+
+void * VramManager::pool_base(uint32_t pool_index) const {
+    if (pool_index >= impl_->pools.size()) return nullptr;
+    return impl_->pools[pool_index].base;
+}
+
+size_t VramManager::pool_bytes(uint32_t pool_index) const {
+    if (pool_index >= impl_->pools.size()) return 0;
+    return impl_->pools[pool_index].spec.bytes;
+}
+
+int VramManager::find_pool(const std::string & name) const {
+    for (size_t i = 0; i < impl_->pools.size(); ++i) {
+        if (impl_->pools[i].spec.name == name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void VramManager::stats(VramStats * out) const {
+    if (!out) return;
+    VramStats s;
+    s.usable_bytes = impl_->plan.usable_bytes;
+    s.reserve_bytes = impl_->plan.reserve_bytes;
+    s.alloc_calls = impl_->alloc_calls;
+    s.release_calls = impl_->release_calls;
+    s.reap_calls = impl_->reap_calls;
+    s.generation_bumps = impl_->generation_bumps;
+    s.peak_bytes = impl_->peak_bytes;
+    for (const Pool & p : impl_->pools) {
+        VramPoolStats ps;
+        ps.name = p.spec.name;
+        ps.purpose = p.spec.purpose;
+        ps.kind = p.spec.kind;
+        ps.capacity_bytes = p.spec.bytes;
+        ps.used_bytes = p.used_bytes;
+        ps.retired_bytes = p.retired_bytes;
+        ps.peak_bytes = p.peak_bytes;
+        ps.live_leases = p.live_leases;
+        ps.live_slots = p.live_slots;
+        s.pool_total_bytes += p.spec.bytes;
+        s.used_bytes += p.used_bytes;
+        s.retired_bytes += p.retired_bytes;
+        s.live_leases += p.live_leases;
+        s.pools.push_back(std::move(ps));
+    }
+    for (const auto & kv : impl_->leases) {
+        if (!kv.second.live) ++s.retired_leases;
+    }
+    *out = std::move(s);
+}
+
+uint32_t VramManager::live_leases() const {
+    uint32_t n = 0;
+    for (const auto & kv : impl_->leases) {
+        if (kv.second.live) ++n;
+    }
+    return n;
+}
+
+} // namespace si
