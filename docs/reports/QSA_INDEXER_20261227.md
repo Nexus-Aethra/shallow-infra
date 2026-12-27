@@ -1,5 +1,7 @@
 # QSA 长上下文稀疏 indexer：绑定修复、实现与验证边界（2026-12-27）
 
+> **【2026-12-27 深夜更新：>2048 真实性对拍已闭合】** 本报告写作时“未做 >2048 整模型数值对拍”的边界，已由 **2246 token 真实前缀 vs 只读 llama.cpp CPU oracle** 的长上下文对拍闭合：6 个位置（含首次真实丢块 p2051）×10 个 QSA 层，密集边界 p2047 cell 集合 10/10 层完全一致，6 位置 logits argmax 全一致，全量 `cells_selected=25,039,770` 与解析账逐整数相等；>2048 残余差异为 top-512 截止线附近整块（4-cell）近 tie 互换 + 级联漂移（cell Jaccard 0.962–1.000），非布局/偏移结构 bug。详见 **`QSA_LONG_CONTEXT_CROSSCHECK_20261227.md`** 与 `assets/qsa_long_20261227/`。下文“未验证边界”第 1、2 条仅保留为当时（短上下文阶段）的历史陈述，最新结论以长上下文报告为准；第 3、4 条（key cache 分层量化、稀疏性能）仍未验证。
+
 ## 结论
 
 - 本轮**定位并修复了 indexer 从未真正加载的根因**：GGUF 中 indexer 权重张量名是点号分段 `blk.N.indexer.q_proj.weight` / `indexer.k_proj.weight` / `indexer.q_norm.weight` / `indexer.k_norm.weight`，而 `engine/qwen4.cpp` 旧绑定写成下划线 `indexer_q_proj.weight` 等，导致 `L.qsa.idx_q/idx_k` 恒为 `nullptr`，`qsa_forward()` 始终走 dense cell 分支，统计 `qsa.queries=0`。
@@ -50,8 +52,8 @@ cd /home/wpp/shallow-infra
 
 ## 未验证边界（诚实声明）
 
-1. **未做 >2048 整模型 prefill 数值对拍**。原因：当前 attention（含 QSA 稀疏 attention）在 CPU 侧 `attend_head_sparse` 执行，`--gpu` 只 offload 量化 GEMV；对 4096+ token 做整模型 prefill 仍是 O(n²) 量级 CPU 计算，本轮时间与显存预算内不可行。GPU 上也未跑超长整模型。
-2. 因此 **top-k 块选择在“真正发生丢弃”的 >2048 区间的数值正确性，目前只有纯逻辑单元测试（合成 key/query）背书**，没有真实模型权重下与 llama.cpp 的长上下文 dump 对拍；短上下文逐 token 一致只能证明“全选区间等价”和权重/形状接线正确，不能证明长上下文稀疏选择的召回率/精度。
+1. **【已部分闭合，见顶部横幅与 `QSA_LONG_CONTEXT_CROSSCHECK_20261227.md`】** 短上下文阶段未做 >2048 整模型 prefill 数值对拍；深夜已用 CPU oracle 跑完 2246 token（覆盖首次丢块 p2051 与尾块），但 **4096+ 与 GPU 超长整模型仍未跑**，稀疏 attention 本身仍在 CPU 侧 `attend_head_sparse`、`--gpu` 只 offload 量化 GEMV。
+2. **【已闭合到 2246 token】** “真正发生丢弃”的 >2048 区间已获得真实模型权重下与 llama.cpp 的 6 位置×10 层 dump 对拍背书（结论见长上下文报告）；但尚未覆盖 4096+、多 seed/多线程归约顺序与逐层 attention/logits 全量对拍，长上下文召回率/精度的统计结论仍有限。
 3. indexer key cache 目前随引擎进程内存增长（`idx_raw/idx_pools` 与主 K/V 同生命周期），尚未做 §5.9 设想的 HBM 常驻/INT8 量化/两级 offload 与异步块搬运；400K 上下文的容量账未闭合。
 4. `SI_QSA_DENSE=1` 与稀疏路径在 >2048 的性能差异未测量（CPU attention 下稀疏收益主要体现在长上下文，需先有可承受的长 prefill 或 GPU attention 内核）。
 

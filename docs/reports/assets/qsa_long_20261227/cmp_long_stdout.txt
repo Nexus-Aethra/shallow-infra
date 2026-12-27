@@ -1,0 +1,45 @@
+==============================================================================
+AGGREGATE over 60 (pos x QSA-layer) pairs
+  q_cos          min=0.973422 med=0.998409 mean=0.995810
+  pool_flat_cos  min=0.988445 med=0.996260 mean=0.995483
+  score_cos      min=0.993993 med=0.999574 mean=0.999213
+  cell_jaccard   min=0.961704 med=0.996103 mean=0.995031
+  logits_cos     min=0.995019 med=0.997873 mean=0.997426
+  cell_j<0.999: 31  cell_j<0.99: 12
+------------------------------------------------------------------------------
+P=2047 n=2048 n_pool_ceil=512 layers=10
+  logits cos=0.997167 maxabs=1.748 meanabs=0.2275 argmax eng=314 ora=314 match=True top10ov=8/10 margins 15.347/15.288
+  score_cos min=0.997559 med=0.999315 | cell_j min=1.000000 med=1.000000
+  worst-cell layer L3: cell_j=1.000000 eng_n=2048 ora_n=2048 inter=2048 topk_j=1.0000 score_cos=0.999983 pool_row_min=0.99901
+------------------------------------------------------------------------------
+P=2051 n=2052 n_pool_ceil=513 layers=10
+  logits cos=0.997742 maxabs=0.986 meanabs=0.1603 argmax eng=561 ora=561 match=True top10ov=9/10 margins 1.385/1.245
+  score_cos min=0.997824 med=0.999535 | cell_j min=0.996101 med=0.998051
+  worst-cell layer L3: cell_j=0.996101 eng_n=2048 ora_n=2048 inter=2044 topk_j=0.9961 score_cos=0.999980 pool_row_min=0.99901
+      only_eng=[1000, 1001, 1002, 1003] only_ora=[556, 557, 558, 559]
+------------------------------------------------------------------------------
+P=2052 n=2053 n_pool_ceil=514 layers=10
+  logits cos=0.998572 maxabs=0.961 meanabs=0.1243 argmax eng=3177 ora=3177 match=True top10ov=10/10 margins 0.547/0.433
+  score_cos min=0.997318 med=0.999757 | cell_j min=0.996103 med=1.000000
+  worst-cell layer L27: cell_j=0.996103 eng_n=2049 ora_n=2049 inter=2045 topk_j=0.9961 score_cos=0.999082 pool_row_min=0.87944
+      only_eng=[920, 921, 922, 923] only_ora=[1096, 1097, 1098, 1099]
+------------------------------------------------------------------------------
+P=2055 n=2056 n_pool_ceil=514 layers=10
+  logits cos=0.998003 maxabs=1.846 meanabs=0.2468 argmax eng=3018 ora=3018 match=True top10ov=10/10 margins 10.698/11.036
+  score_cos min=0.993993 med=0.999527 | cell_j min=0.996101 med=0.998051
+  worst-cell layer L11: cell_j=0.996101 eng_n=2048 ora_n=2048 inter=2044 topk_j=0.9961 score_cos=0.999864 pool_row_min=0.99709
+      only_eng=[644, 645, 646, 647] only_ora=[360, 361, 362, 363]
+------------------------------------------------------------------------------
+P=2100 n=2101 n_pool_ceil=526 layers=10
+  logits cos=0.998051 maxabs=1.242 meanabs=0.1595 argmax eng=561 ora=561 match=True top10ov=9/10 margins 1.375/1.514
+  score_cos min=0.997825 med=0.999605 | cell_j min=0.980667 med=0.990288
+  worst-cell layer L27: cell_j=0.980667 eng_n=2049 ora_n=2049 inter=2029 topk_j=0.9807 score_cos=0.999315 pool_row_min=0.87944
+      only_eng=[124, 125, 126, 127, 948, 949, 950, 951] only_ora=[1112, 1113, 1114, 1115, 1248, 1249, 1250, 1251]
+------------------------------------------------------------------------------
+P=2200 n=2201 n_pool_ceil=551 layers=10
+  logits cos=0.995019 maxabs=2.204 meanabs=0.3516 argmax eng=364 ora=364 match=True top10ov=8/10 margins 16.082/16.591
+  score_cos min=0.998362 med=0.999260 | cell_j min=0.961704 med=0.986429
+  worst-cell layer L35: cell_j=0.961704 eng_n=2049 ora_n=2049 inter=2009 topk_j=0.9617 score_cos=0.998482 pool_row_min=0.86678
+      only_eng=[136, 137, 138, 139, 160, 161, 162, 163] only_ora=[44, 45, 46, 47, 88, 89, 90, 91]
+==============================================================================
+wrote /tmp/qsa_cross/cmp_long_result.json
