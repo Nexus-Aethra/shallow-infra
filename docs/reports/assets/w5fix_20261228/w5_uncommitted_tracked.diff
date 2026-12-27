@@ -1,0 +1,1480 @@
+diff --git a/engine/engine_runtime.cpp b/engine/engine_runtime.cpp
+index d80ec72..1130d54 100644
+--- a/engine/engine_runtime.cpp
++++ b/engine/engine_runtime.cpp
+@@ -222,6 +222,50 @@ size_t EngineRuntime::scanStaticWeightBytes(const GgufModel & model, const Model
+     return total;
+ }
+ 
++void EngineRuntime::scanExpertQuantTypes(const GgufModel & model, int n_layers,
++                                         int * gate_type, int * down_type,
++                                         std::vector<int> * gate_by_layer,
++                                         std::vector<int> * down_by_layer) {
++    if (!gate_type || !down_type) return;
++    if (gate_by_layer)
++        gate_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
++    if (down_by_layer)
++        down_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
++
++    // Pool geometry must fit the worst layer.  Qwen4 uses Q4_K/Q5_K gate/up in
++    // early layers and Q5_K later, while down is Q5_K then Q6_K.  GGUF type
++    // enum values are ordered by increasing quant family for these K types.
++    for (const Tensor * t : model.all_tensors()) {
++        if (!t) continue;
++        const int ty = static_cast<int>(t->type);
++        int layer = -1;
++        if (const auto pos = t->name.find("blk."); pos != std::string::npos) {
++            try {
++                layer = std::stoi(t->name.substr(pos + 4));
++            } catch (...) {
++                layer = -1;
++            }
++        }
++        const bool gu =
++            t->name.find("ffn_gate_exps.weight") != std::string::npos ||
++            t->name.find("ffn_up_exps.weight") != std::string::npos;
++        const bool down =
++            t->name.find("ffn_down_exps.weight") != std::string::npos;
++        if (gu) {
++            *gate_type = std::max(*gate_type, ty);
++            if (gate_by_layer && layer >= 0 && layer < n_layers)
++                (*gate_by_layer)[static_cast<size_t>(layer)] =
++                    std::max((*gate_by_layer)[static_cast<size_t>(layer)], ty);
++        }
++        if (down) {
++            *down_type = std::max(*down_type, ty);
++            if (down_by_layer && layer >= 0 && layer < n_layers)
++                (*down_by_layer)[static_cast<size_t>(layer)] =
++                    std::max((*down_by_layer)[static_cast<size_t>(layer)], ty);
++        }
++    }
++}
++
+ std::string EngineRuntime::backendInfoJson() {
+     void * raw = si_hip_gfx906_memory_backend();
+     if (!raw) return "{\"backend\":null,\"available\":false}";
+@@ -340,10 +384,10 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
+     params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
+     params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
+ 
+-    // Compatibility arena for the retained qwen4.cpp reference engine's
+-    // gpu_alloc() expert/workspace buffers.  It is a real VramManager pool, not
+-    // a direct HIP allocation.  Size only the remaining headroom after the
+-    // ModelSpec-derived pools and reserve.
++    // Compatibility activation-workspace arena for transient qwen4 chain buffers.
++    // It uses the production WorkspaceActivations purpose; the separate
++    // memory-test purpose remains exclusive to test lanes.  Size only remaining headroom
++    // after ModelSpec-derived pools and reserve.
+     size_t base_pool_bytes = 0;
+     for (const auto & pool : plan_.plan.pools) base_pool_bytes += pool.bytes;
+     const size_t reserved_total = plan_.plan.reserve_bytes;
+@@ -352,7 +396,9 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
+                             : 0;
+     size_t compat_bytes = options_.compat_scratch_bytes;
+     if (compat_bytes == 0) {
+-        if (const char * env = std::getenv("SI_W5_COMPAT_SCRATCH_MB")) {
++        const char * env = std::getenv("SI_W5_COMPAT_WORKSPACE_MB");
++        if (env == nullptr) env = std::getenv("SI_W5_COMPAT_SCRATCH_MB");
++        if (env != nullptr) {
+             char * end = nullptr;
+             const unsigned long long mb = std::strtoull(env, &end, 10);
+             compat_bytes = (end != env && *end == '\0')
+@@ -371,7 +417,7 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
+     if (compat_bytes >= 4ULL * 1024ULL * 1024ULL) {
+         mem::PoolSpec scratch;
+         scratch.name = "w5_compat_scratch";
+-        scratch.purpose = mem::Purpose::TestScratch;
++        scratch.purpose = mem::Purpose::WorkspaceActivations;
+         scratch.kind = mem::PoolKind::Arena;
+         scratch.bytes = compat_bytes;
+         scratch.alignment = 256;
+@@ -480,7 +526,13 @@ bool EngineRuntime::initW4Infra(std::string * err) {
+ 
+         PredictorConfig pc;
+         pc.max_experts = spec_.moe.n_experts;
+-        pc.predict_k = std::max(1, spec_.moe.top_k);
++        // The router's current top_k set is already demand-resident after a
++        // token.  Keep a conservative wider candidate set (2*top_k, bounded by
++        // the expert count) so the sidecar can admit likely next-token experts
++        // before demand.  This is a model-derived prefetch width, not a fixed
++        // Qwen4 layer/expert constant.
++        pc.predict_k = std::min(spec_.moe.n_experts,
++                                std::max(1, spec_.moe.top_k * 2));
+         predictor_ = std::make_unique<PredictorBridge>(pc, copy_backend_);
+         if (options_.start_predictor) predictor_->start();
+     }
+@@ -587,6 +639,13 @@ std::string EngineRuntime::statsJson() const {
+         << ",\"host_syncs\":" << gs.host_syncs
+         << ",\"events_live\":" << gs.events_live
+         << ",\"upload_count\":" << gs.upload_count << "}";
++    uint64_t expert_prefetch_hits = 0;
++    uint64_t expert_prefetch_loads = 0;
++    if (experts_) {
++        const auto es = experts_->globalStats();
++        expert_prefetch_hits = es.prefetch_hits;
++        expert_prefetch_loads = es.prefetch_loads;
++    }
+     if (predictor_) {
+         const auto ps = predictor_->stats();
+         out << ",\"predictor\":{\"submitted\":" << ps.submitted
+@@ -594,6 +653,8 @@ std::string EngineRuntime::statsJson() const {
+             << ",\"published\":" << ps.published
+             << ",\"hits\":" << ps.hits
+             << ",\"compared\":" << ps.compared
++            << ",\"prefetch_hits\":" << expert_prefetch_hits
++            << ",\"prefetch_loads\":" << expert_prefetch_loads
+             << ",\"thread_running\":" << (ps.thread_running ? "true" : "false") << "}";
+     }
+     if (experts_) {
+diff --git a/engine/engine_runtime.hpp b/engine/engine_runtime.hpp
+index 0859d2f..281a452 100644
+--- a/engine/engine_runtime.hpp
++++ b/engine/engine_runtime.hpp
+@@ -78,6 +78,13 @@ public:
+     static size_t scanStaticWeightBytes(const GgufModel & model,
+                                        const ModelSpec * spec = nullptr);
+ 
++    // Derive worst-case and per-layer expert GGUF quant types for ExpertCache
++    // pool geometry.  Shared by standalone main and the Clevis plugin entry.
++    static void scanExpertQuantTypes(const GgufModel & model, int n_layers,
++                                     int * gate_type, int * down_type,
++                                     std::vector<int> * gate_by_layer,
++                                     std::vector<int> * down_by_layer);
++
+     // C ABI backend metadata without including HIP headers.
+     static std::string backendInfoJson();
+ 
+diff --git a/engine/expert_cache.cpp b/engine/expert_cache.cpp
+index fe8f4ff..83ec1c3 100644
+--- a/engine/expert_cache.cpp
++++ b/engine/expert_cache.cpp
+@@ -126,6 +126,41 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> &
+         }
+     };
+ 
++    // 0) Prediction path first.  A forecast is one token ahead and is admitted
++    // before demand so predicted misses are counted as prefetch loads rather
++    // than being relabeled as demand loads after the demand pass.  Predicted
++    // experts that overlap the current set are skipped and handled by demand.
++    for (uint16_t e : pred) {
++        if (cur_set.count(e)) continue;
++        auto it = p->resident.find(e);
++        if (it != p->resident.end()) {
++            ESlot & s = p->slots[static_cast<size_t>(it->second)];
++            s.last_used_step = step;
++            ++p->stats.prefetch_hits;
++            ++plan.prefetch_hits;
++            continue;
++        }
++
++        int slot = findFreeSlot(*p);
++        if (slot < 0) slot = chooseVictim(*p, cur, pred, /*demand=*/false);
++        if (slot < 0) {
++            ++p->stats.prefetch_dropped;
++            ++plan.prefetch_dropped;
++            continue;
++        }
++        evictSlot(slot, false);
++
++        ESlot & s = p->slots[static_cast<size_t>(slot)];
++        s.expert = e;
++        s.generation++;
++        s.last_used_step = step;
++        s.pins = 0;
++        p->resident[e] = slot;
++        ++p->stats.prefetch_loads;
++        ++plan.prefetch_loads;
++        issueExpertLoad(*p, e, slot, /*demand=*/false, plan);
++    }
++
+     // 1) Demand path: pin current experts; load synchronously if missing.
+     for (uint16_t e : cur) {
+         auto it = p->resident.find(e);
+@@ -178,38 +213,6 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> &
+         plan.current_slots.push_back(slot);
+     }
+ 
+-    // 2) Prefetch path: predicted experts outside the current working set.
+-    for (uint16_t e : pred) {
+-        if (cur_set.count(e)) continue;
+-        auto it = p->resident.find(e);
+-        if (it != p->resident.end()) {
+-            ESlot & s = p->slots[static_cast<size_t>(it->second)];
+-            s.last_used_step = step;
+-            ++p->stats.prefetch_hits;
+-            ++plan.prefetch_hits;
+-            continue;
+-        }
+-
+-        int slot = findFreeSlot(*p);
+-        if (slot < 0) slot = chooseVictim(*p, cur, pred, /*demand=*/false);
+-        if (slot < 0) {
+-            ++p->stats.prefetch_dropped;
+-            ++plan.prefetch_dropped;
+-            continue;
+-        }
+-        evictSlot(slot, false);
+-
+-        ESlot & s = p->slots[static_cast<size_t>(slot)];
+-        s.expert = e;
+-        s.generation++;
+-        s.last_used_step = step;
+-        s.pins = 0;
+-        p->resident[e] = slot;
+-        ++p->stats.prefetch_loads;
+-        ++plan.prefetch_loads;
+-        issueExpertLoad(*p, e, slot, /*demand=*/false, plan);
+-    }
+-
+     // 3) Rebuild the host slot_map (device flush is an explicit boundary op
+     //    so multiple layers can be uploaded back-to-back on the copy stream).
+     std::fill(p->map_host.begin(), p->map_host.end(), -1);
+diff --git a/engine/gpu.hpp b/engine/gpu.hpp
+index 27a0db4..65dacdd 100644
+--- a/engine/gpu.hpp
++++ b/engine/gpu.hpp
+@@ -30,6 +30,8 @@ struct GpuWorkspace;
+ // ---------------------------------------------------------------------------
+ GpuHandle * gpu_create_hip(char * err, size_t err_cap);
+ void gpu_destroy(GpuHandle * h);
++// Reap retired VramManager leases whose event fences are ready for this handle.
++size_t gpu_poll_reap_ready(GpuHandle * h);
+ 
+ // ---------------------------------------------------------------------------
+ // Streams
+diff --git a/engine/gpu_hip.cpp b/engine/gpu_hip.cpp
+index 12e9639..3ae37ff 100644
+--- a/engine/gpu_hip.cpp
++++ b/engine/gpu_hip.cpp
+@@ -55,8 +55,9 @@ struct GpuHandle {
+     GpuBackendStats stats;
+ 
+     // Growable device scratch for gpu_moe_grouped when ff*4 exceeds the
+-    // per-block shared-memory budget.  A TestScratch lease registered in `leases`
+-    // for accounting and cleanup.  All use is stream-ordered on compute_stream.
++    // per-block shared-memory budget.  A WorkspaceActivations lease is
++    // registered in `leases` for accounting and cleanup.  All use is
++    // stream-ordered on compute_stream.
+     void * moe_scratch = nullptr;
+     size_t moe_scratch_cap = 0;
+ };
+@@ -144,25 +145,36 @@ GpuHandle * gpu_create_hip(char * err, size_t err_cap) {
+     return h;
+ }
+ 
++size_t gpu_poll_reap_ready(GpuHandle * h) {
++    sm::VramManager * vm = gpu_get_vram_manager();
++    if (!h || vm == nullptr) return 0;
++    return vm->poll_reap([h](uint64_t event) { return gpu_event_ready(h, event); });
++}
++
+ void gpu_destroy(GpuHandle * h) {
+     if (!h) return;
+-    // Best-effort drain so in-flight work does not touch freed leases.
++    // Drain both streams before releasing leases.  The fence-aware poll below
++    // still queries event completion; this makes shutdown deterministic without
++    // bypassing the VramManager fence contract.
+     if (h->compute_stream) (void)si_hip_gfx906_stream_sync(h->compute_stream);
+     if (h->copy_stream) (void)si_hip_gfx906_stream_sync(h->copy_stream);
+-    for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
+-    h->events.clear();
+ 
+     // Release any leases still tracked by this handle (user buffers, workspace,
+-    // MoE scratch).  Streams are drained above, so immediate reap is safe.
+-    // The process/engine-owned VramManager itself is NOT shut down here: W5 owns
+-    // its lifetime and other handles may still be alive.
+-    sm::VramManager & vm = *gpu_get_vram_manager();
+-    for (auto & kv : h->leases) vm.release(kv.second.id);
+-    vm.poll_reap(nullptr);
++    // MoE scratch).  Streams are drained above, but reap through the same
++    // event-ready predicate used by allocation-pressure paths.
++    sm::VramManager * vm = gpu_get_vram_manager();
++    if (vm != nullptr) {
++        for (auto & kv : h->leases) vm->release(kv.second.id);
++        gpu_poll_reap_ready(h);
++        vm->reap_all();
++    }
+     h->leases.clear();
+     h->moe_scratch = nullptr;
+     h->moe_scratch_cap = 0;
+ 
++    for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
++    h->events.clear();
++
+     if (h->copy_stream) (void)si_hip_gfx906_stream_destroy(h->copy_stream);
+     if (h->compute_stream) (void)si_hip_gfx906_stream_destroy(h->compute_stream);
+     delete h;
+@@ -190,16 +202,17 @@ static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purp
+     if (vm == nullptr) return nullptr;
+     uint64_t lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+     if (lease_id == 0) {
+-        // Reclaim retired leases only on allocation pressure, rather than
+-        // scanning the lease table on every compatibility free().
+-        vm->poll_reap(nullptr);
++        // Reclaim only fence-ready retired leases on allocation pressure.
++        // Passing nullptr would treat a pending W4 copy/compute fence as ready
++        // and could recycle memory still used by an in-flight kernel.
++        gpu_poll_reap_ready(h);
+         lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+     }
+     if (lease_id == 0) return nullptr;
+     sm::Lease lease;
+     if (!vm->lease_info(lease_id, &lease) || lease.ptr == nullptr) {
+         vm->release(lease_id);
+-        vm->poll_reap(nullptr);
++        gpu_poll_reap_ready(h);
+         return nullptr;
+     }
+     account_alloc(h, lease.ptr, lease_id, lease.bytes);
+@@ -208,12 +221,10 @@ static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purp
+ 
+ void * gpu_alloc(GpuHandle * h, size_t nbytes) {
+     if (!h || nbytes == 0) return nullptr;
+-    // Prefer the explicit compatibility/test arena.  Production ModelSpec
+-    // plans also provide workspace/staging arenas; use them for small generic
+-    // device buffers when the transitional TestScratch pool is absent.
+-    void * dev = alloc_lease_purpose(h, nbytes, sm::Purpose::TestScratch);
+-    if (dev == nullptr)
+-        dev = alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations);
++    // Production compatibility allocations use formal activation workspace /
++    // upload-staging pools.  The memory test lane owns its separate test-only
++    // purpose and is intentionally absent from the engine/plugin lane.
++    void * dev = alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations);
+     if (dev == nullptr)
+         dev = alloc_lease_purpose(h, nbytes, sm::Purpose::UploadStaging);
+     return dev;
+diff --git a/engine/gpu_vram_inject.hpp b/engine/gpu_vram_inject.hpp
+index f370982..b700faf 100644
+--- a/engine/gpu_vram_inject.hpp
++++ b/engine/gpu_vram_inject.hpp
+@@ -6,7 +6,7 @@
+ //
+ // W1 test lane: if gpu_set_vram_manager() is never called, gpu_hip.cpp uses a
+ // file-static default instance and self-initialises it with a minimal 16 GB-basis
+-// plan (TestScratch + WorkspaceActivations Arena pools) on the first
++// plan (test-lane scratch + WorkspaceActivations Arena pools) on the first
+ // gpu_create_hip().  W5 startup calls gpu_set_vram_manager() with the fully
+ // initialised ModelSpec-derived manager BEFORE creating a GPU handle; then
+ // gpu_create_hip() never re-initialises it, and gpu_destroy() never shuts it
+diff --git a/engine/kv_page_store.hpp b/engine/kv_page_store.hpp
+index 0443ff5..32ad45a 100644
+--- a/engine/kv_page_store.hpp
++++ b/engine/kv_page_store.hpp
+@@ -102,7 +102,7 @@ public:
+ // is null; prefer make_default_copy_backend for the nullptr -> mock fallback.
+ //
+ // All device allocations are leases from the injected si::memory::VramManager
+-// (TestScratch pool) — the backend never calls gpu_alloc/hipMalloc itself.
++// formal pools — the backend never calls gpu_alloc/hipMalloc itself.
+ // W5's EngineRuntime owns the manager (init with buildVramBudgetPlan + an
+ // IMemoryBackend).  If vram is null or uninitialized, alloc() returns nullptr
+ // instead of bypassing the ledger.
+diff --git a/engine/main.cpp b/engine/main.cpp
+index f93a259..ff93fd9 100644
+--- a/engine/main.cpp
++++ b/engine/main.cpp
+@@ -44,41 +44,6 @@ static std::vector<int> parse_ids(const std::string & s) {
+     return out;
+ }
+ 
+-static void scanExpertQuantTypes(const GgufModel & model, int n_layers,
+-                                 int * gate_type, int * down_type,
+-                                 std::vector<int> * gate_by_layer,
+-                                 std::vector<int> * down_by_layer) {
+-    if (!gate_type || !down_type) return;
+-    if (gate_by_layer) gate_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
+-    if (down_by_layer) down_by_layer->assign(static_cast<size_t>(std::max(0, n_layers)), 0);
+-    // Pool geometry must fit the worst layer.  Qwen4 uses Q4_K/Q5_K gate/up in
+-    // early layers and Q5_K later, while down is Q5_K then Q6_K.  GGUF type
+-    // enum values are ordered by increasing quant family for these K types.
+-    for (const auto * t : model.all_tensors()) {
+-        if (!t) continue;
+-        const int ty = static_cast<int>(t->type);
+-        int layer = -1;
+-        if (const auto pos = t->name.find("blk."); pos != std::string::npos) {
+-            try { layer = std::stoi(t->name.substr(pos + 4)); } catch (...) { layer = -1; }
+-        }
+-        const bool gu = t->name.find("ffn_gate_exps.weight") != std::string::npos ||
+-                        t->name.find("ffn_up_exps.weight") != std::string::npos;
+-        const bool down = t->name.find("ffn_down_exps.weight") != std::string::npos;
+-        if (gu) {
+-            *gate_type = std::max(*gate_type, ty);
+-            if (gate_by_layer && layer >= 0 && layer < n_layers)
+-                (*gate_by_layer)[static_cast<size_t>(layer)] =
+-                    std::max((*gate_by_layer)[static_cast<size_t>(layer)], ty);
+-        }
+-        if (down) {
+-            *down_type = std::max(*down_type, ty);
+-            if (down_by_layer && layer >= 0 && layer < n_layers)
+-                (*down_by_layer)[static_cast<size_t>(layer)] =
+-                    std::max((*down_by_layer)[static_cast<size_t>(layer)], ty);
+-        }
+-    }
+-}
+-
+ int main(int argc, char ** argv) {
+     std::string model_dir;
+     std::string prompt;
+@@ -178,7 +143,8 @@ int main(int argc, char ** argv) {
+         EngineRuntimeOptions ropts;
+         ropts.spec_path = spec_path;
+         ropts.static_weights_bytes = EngineRuntime::scanStaticWeightBytes(model, &gpu_spec);
+-        scanExpertQuantTypes(model, gpu_spec.n_layers, &ropts.expert_w_type,
++        EngineRuntime::scanExpertQuantTypes(model, gpu_spec.n_layers,
++                             &ropts.expert_w_type,
+                              &ropts.expert_down_w_type,
+                              &ropts.expert_gate_types_by_layer,
+                              &ropts.expert_down_types_by_layer);
+diff --git a/engine/predictor_bridge.cpp b/engine/predictor_bridge.cpp
+index 426cb05..25ae3e3 100644
+--- a/engine/predictor_bridge.cpp
++++ b/engine/predictor_bridge.cpp
+@@ -318,10 +318,17 @@ void PredictorBridge::stop() {
+ // ---------------------------------------------------------------------------
+ // Feedback / stats
+ // ---------------------------------------------------------------------------
+-void PredictorBridge::noteActualExperts(int layer, const std::vector<uint16_t> & actual) {
++void PredictorBridge::evaluateActualExperts(
++        int layer, const std::vector<uint16_t> & actual,
++        const std::vector<uint16_t> * forecast) {
+     std::vector<uint16_t> predicted;
+-    slots_.getLayer(layer, predicted);
+-    std::set<uint16_t> pset(predicted.begin(), predicted.end());
++    if (forecast == nullptr) {
++        if (!slots_.getLayer(layer, predicted)) return;
++        forecast = &predicted;
++    }
++    if (forecast->empty() || actual.empty()) return;
++
++    std::set<uint16_t> pset(forecast->begin(), forecast->end());
+     uint64_t inter = 0;
+     for (uint16_t e : actual)
+         if (pset.count(e)) ++inter;
+@@ -330,6 +337,10 @@ void PredictorBridge::noteActualExperts(int layer, const std::vector<uint16_t> &
+     stats_.compared += actual.size();
+ }
+ 
++void PredictorBridge::noteActualExperts(int layer, const std::vector<uint16_t> & actual) {
++    evaluateActualExperts(layer, actual, nullptr);
++}
++
+ int PredictorBridge::ringOccupancy() const {
+     const uint64_t h = head_.load(std::memory_order_acquire);
+     const uint64_t t = tail_.load(std::memory_order_acquire);
+diff --git a/engine/predictor_bridge.hpp b/engine/predictor_bridge.hpp
+index 25f90f6..83a3698 100644
+--- a/engine/predictor_bridge.hpp
++++ b/engine/predictor_bridge.hpp
+@@ -190,6 +190,11 @@ public:
+     // Feedback: compare actual top-k experts for a layer against the latest
+     // published prediction and accumulate hit counters.
+     void noteActualExperts(int layer, const std::vector<uint16_t> & actual);
++    // Feedback against a specific forecast snapshot.  The W4 MoE path captures
++    // the forecast before submitting the current token's probabilities, avoiding
++    // a race with the asynchronous sidecar publishing current-token probs.
++    void evaluateActualExperts(int layer, const std::vector<uint16_t> & actual,
++                               const std::vector<uint16_t> * forecast);
+ 
+     struct Stats {
+         uint64_t submitted = 0;
+diff --git a/engine/qwen4_expert_cache.cpp b/engine/qwen4_expert_cache.cpp
+index 30c8077..2f65881 100644
+--- a/engine/qwen4_expert_cache.cpp
++++ b/engine/qwen4_expert_cache.cpp
+@@ -1,283 +1,76 @@
+ #include "qwen4_impl.hpp"
+ 
+ namespace si {
+-// Equivalent method definitions moved from the former monolithic qwen4.cpp.
+ 
+-    // ---- Dynamic expert slot cache wiring (policy = ExpertSlotManager) ----
+-    void Qwen4Engine::Impl::init_expert_cache() {
+-        if (runtime_) {
+-            // The EngineRuntime-owned W4 ExpertCache is the production path.
+-            // Do not create the retained qwen4.cpp slot manager/arena.
+-            expert_cache_enabled = false;
+-            expert_gpu_ok = false;
+-            return;
+-        }
+-        const char * dis = std::getenv("SI_GPU_EXPERT_CACHE");
+-        if (dis && std::string(dis) == "0") {
+-            expert_cache_enabled = false;
+-            return;
+-        }
+-        const char * old_layers = std::getenv("SI_GPU_EXPERT_LAYERS");
+-        if (old_layers && *old_layers) {
+-            std::fprintf(stderr,
+-                "[engine] note: SI_GPU_EXPERT_LAYERS static preload was replaced by the "
+-                "prediction-driven dynamic slot cache (SI_GPU_EXPERT_SLOTS_PER_LAYER / "
+-                "SI_GPU_EXPERT_CACHE_MB); ignoring '%s'.\n", old_layers);
+-        }
+-        int per_layer = 0;
+-        uint64_t budget_mib = 8192;
+-        if (const char * b = std::getenv("SI_GPU_EXPERT_CACHE_MB")) {
+-            uint64_t v = std::strtoull(b, nullptr, 10);
+-            if (v > 0) budget_mib = v;
+-        }
+-        if (const char * s = std::getenv("SI_GPU_EXPERT_SLOTS_PER_LAYER")) {
+-            int v = std::atoi(s);
+-            if (v > 0) per_layer = v;
+-        }
+-        if (per_layer <= 0) {
+-            // MI50 16GB default: size the pool from the real per-expert bytes,
+-            // keeping ~8 GiB for experts (non-expert weights occupy ~2.2 GiB).
+-            uint64_t slot_bytes = 2ULL * 1024 * 1024;
+-            if (layers.size() > 0 && layers[0].moe.gate_exps && layers[0].moe.up_exps &&
+-                layers[0].moe.down_exps) {
+-                slot_bytes = expert_slice_bytes(*layers[0].moe.gate_exps) +
+-                             expert_slice_bytes(*layers[0].moe.up_exps) +
+-                             expert_slice_bytes(*layers[0].moe.down_exps);
+-            }
+-            const uint64_t budget_bytes = budget_mib * 1024ULL * 1024ULL;
+-            per_layer = int(budget_bytes / (uint64_t(kQwen4MainLayers) * slot_bytes));
+-            per_layer = std::max(8, std::min(per_layer, kQwen4DefaultSlotsPerLayer));
+-        }
+-        slots_per_layer_cfg = per_layer;
+-        expert_mgr = std::make_unique<ExpertSlotManager>(
+-            per_layer, kQwen4MainLayers, kQwen4NumLayers, kQwen4NumExperts, budget_mib);
+-        slot_dev.assign((size_t)kQwen4MainLayers,
+-                        std::vector<SlotDev>((size_t)per_layer));
+-        int prefetch_k = 16;
+-        if (const char * k = std::getenv("SI_EXPERT_PREFETCH_K")) {
+-            int v = std::atoi(k);
+-            if (v > 0) prefetch_k = v;
+-        }
+-        predictor = std::make_unique<RecencyPredictor>(prefetch_k);
+-        if (const char * p = std::getenv("SI_EXPERT_PREDICTOR")) {
+-            if (std::string(p) == "none") predictor->pred_k = 0; // no forecast: demand + LRU fallback
+-        }
+-        if (const char * a = std::getenv("SI_GPU_ASYNC_PREFETCH")) {
+-            async_prefetch = (std::string(a) != "0");
+-        }
+-        if (const char * pf = std::getenv("SI_EXPERT_PREDICT_FILE")) {
+-            file_prediction_ = parse_prediction_file(pf);
+-            if (verbose)
+-                std::fprintf(stderr, "[engine] loaded static expert prediction file: %zu layers\n",
+-                             file_prediction_.size());
+-        }
+-        expert_cache_enabled = true;
+-        expert_gpu_ok = true;
+-    }
+-
+-    void Qwen4Engine::Impl::configure_w4_chain() {
+-        if (!runtime_ || !chain) return;
+-        if (auto * predictor = runtime_->predictor()) {
+-            predictor->setProbabilityPredictor(
+-                std::make_unique<TopKArgmaxPredictor>(cfg.n_experts_used));
+-            predictor->start();
+-        }
+-        auto * experts = runtime_->experts();
+-        if (!experts) return;
+-
+-        for (int il = 0; il < cfg.n_layer && il < (int)layers.size(); ++il) {
+-            const auto & M = layers[(size_t)il].moe;
+-            if (!M.gate_exps || !M.up_exps || !M.down_exps) continue;
+-            if (!experts->hasLayer(il)) continue;
+-            if (M.gate_exps->type != M.up_exps->type) {
+-                throw std::runtime_error(
+-                    "W4 ExpertCache requires identical gate/up GGUF types at layer " +
+-                    std::to_string(il) + "; down may use a separate quant type");
+-            }
+-            ExpertHostSource src;
+-            src.gate = M.gate_exps->data;
+-            src.up = M.up_exps->data;
+-            src.down = M.down_exps->data;
+-            src.gate_stride = expert_slice_bytes(*M.gate_exps);
+-            src.up_stride = expert_slice_bytes(*M.up_exps);
+-            src.down_stride = expert_slice_bytes(*M.down_exps);
+-            src.gate_type = static_cast<int>(M.gate_exps->type);
+-            src.up_type = static_cast<int>(M.up_exps->type);
+-            src.down_type = static_cast<int>(M.down_exps->type);
+-            experts->setHostSource(il, src);
+-        }
+-        w4_sources_configured = true;
+-        if (verbose) {
+-            const auto gs = experts->globalStats();
+-            std::fprintf(stderr,
+-                         "[w5-chain] W4 host tier configured for %zu layers; slots=%d/layer\n",
+-                         experts->layerIds().size(), experts->config().slots_per_layer);
+-            (void)gs;
+-        }
+-    }
+-
+-    const Tensor * Qwen4Engine::Impl::expert_tensor(int il, int j) const {
+-        const auto & M = layers[(size_t)il].moe;
+-        if (j == 0) return M.gate_exps;
+-        if (j == 1) return M.up_exps;
+-        return M.down_exps;
+-    }
+-
+-    size_t Qwen4Engine::Impl::expert_slice_bytes(const Tensor & t) const {
+-        return (size_t)t.dims[1] * t.row_bytes();
+-    }
+-
+-    const uint8_t * Qwen4Engine::Impl::expert_slice_host(const Tensor & t, int e) const {
+-        return t.data + (uint64_t)e * ((uint64_t)t.dims[1] * t.row_bytes());
++// W4 EngineRuntime ExpertCache wiring.  The retained ExpertSlotManager
++// compatibility implementation lives in qwen4_legacy_expert.cpp.
++
++void Qwen4Engine::Impl::configure_w4_chain() {
++    if (!runtime_ || !chain) return;
++    if (auto * predictor = runtime_->predictor()) {
++        const int candidate_k = predictor->config().predict_k > 0
++            ? predictor->config().predict_k
++            : std::min(cfg.n_experts, std::max(1, cfg.n_experts_used * 2));
++        // The sidecar may already be running from EngineRuntime initialization;
++        // stop it before replacing the pluggable predictor to avoid a race.
++        predictor->stop();
++        predictor->setProbabilityPredictor(
++            std::make_unique<TopKArgmaxPredictor>(candidate_k));
++        predictor->start();
+     }
+-
+-    void Qwen4Engine::Impl::ensure_slot_device(int il, int si) {
+-        SlotDev & sd = slot_dev[(size_t)il][(size_t)si];
+-        for (int j = 0; j < 3; ++j) {
+-            if (sd.p[j]) continue;
+-            const Tensor * t = expert_tensor(il, j);
+-            const size_t nbytes = expert_slice_bytes(*t);
+-            void * dev = gpu_alloc(gpu, nbytes);
+-            if (!dev) throw std::runtime_error("expert slot hipMalloc failed");
+-            sd.p[j] = dev;
+-            sd.b[j] = nbytes;
+-            gpu_owned.emplace_back(dev, nbytes);
+-        }
++    auto * experts = runtime_->experts();
++    if (!experts) return;
++
++    for (int il = 0; il < cfg.n_layer && il < static_cast<int>(layers.size()); ++il) {
++        const auto & M = layers[static_cast<size_t>(il)].moe;
++        if (!M.gate_exps || !M.up_exps || !M.down_exps) continue;
++        if (!experts->hasLayer(il)) continue;
++        if (M.gate_exps->type != M.up_exps->type) {
++            throw std::runtime_error(
++                "W4 ExpertCache requires identical gate/up GGUF types at layer " +
++                std::to_string(il) + "; down may use a separate quant type");
++        }
++        ExpertHostSource src;
++        src.gate = M.gate_exps->data;
++        src.up = M.up_exps->data;
++        src.down = M.down_exps->data;
++        src.gate_stride = expert_slice_bytes(*M.gate_exps);
++        src.up_stride = expert_slice_bytes(*M.up_exps);
++        src.down_stride = expert_slice_bytes(*M.down_exps);
++        src.gate_type = static_cast<int>(M.gate_exps->type);
++        src.up_type = static_cast<int>(M.up_exps->type);
++        src.down_type = static_cast<int>(M.down_exps->type);
++        experts->setHostSource(il, src);
+     }
+-
+-    // Execute the copy ops emitted by plan_layer; map policy events to HIP.
+-    void Qwen4Engine::Impl::execute_expert_ops(int il, const std::vector<ExpertCopyOp> & ops) {
+-        for (const ExpertCopyOp & op : ops) {
+-            ensure_slot_device(il, op.slot);
+-            SlotDev & sd = slot_dev[(size_t)il][(size_t)op.slot];
+-            std::vector<uint64_t> gevs;
+-            bool ok = true;
+-            for (int j = 0; j < 3; ++j) {
+-                const Tensor * t = expert_tensor(il, j);
+-                const uint8_t * host = expert_slice_host(*t, op.expert_id);
+-                uint64_t gev = gpu_copy_async(gpu, sd.p[j], host, sd.b[j]);
+-                if (!gev) { ok = false; break; }
+-                gevs.push_back(gev);
+-            }
+-            if (!ok) {
+-                for (uint64_t g : gevs) gpu_copy_release(gpu, g);
+-                throw std::runtime_error("expert H2D copy failed");
+-            }
+-            if (op.reason == CopyReason::Demand || !async_prefetch) {
+-                for (uint64_t g : gevs) {
+-                    if (!gpu_copy_wait(gpu, g)) throw std::runtime_error("expert copy wait failed");
+-                    gpu_copy_release(gpu, g);
+-                }
+-                if (op.reason == CopyReason::Prefetch && !async_prefetch) {
+-                    // Synchronous fallback: the copy is already complete.
+-                    expert_mgr->complete_upload(op.event_id);
+-                }
+-            } else {
+-                copy_events[op.event_id] = std::move(gevs);
+-            }
+-        }
++    w4_sources_configured = true;
++    if (verbose) {
++        const auto gs = experts->globalStats();
++        std::fprintf(stderr,
++                     "[w5-chain] W4 host tier configured for %zu layers; slots=%d/layer\n",
++                     experts->layerIds().size(), experts->config().slots_per_layer);
++        (void)gs;
+     }
++}
+ 
+-    void Qwen4Engine::Impl::wait_demand_events(const std::vector<uint64_t> & policy_events) {
+-        for (uint64_t pe : policy_events) {
+-            auto it = copy_events.find(pe);
+-            if (it == copy_events.end()) continue;
+-            for (uint64_t g : it->second) {
+-                if (!gpu_copy_wait(gpu, g)) throw std::runtime_error("demand prefetch wait failed");
+-                gpu_copy_release(gpu, g);
+-            }
+-            copy_events.erase(it);
+-        }
+-    }
++const Tensor * Qwen4Engine::Impl::expert_tensor(int il, int j) const {
++    const auto & M = layers[static_cast<size_t>(il)].moe;
++    if (j == 0) return M.gate_exps;
++    if (j == 1) return M.up_exps;
++    return M.down_exps;
++}
+ 
+-    // Poll copy-stream prefetch events and promote Loading -> Ready.
+-    void Qwen4Engine::Impl::poll_prefetch_events() {
+-        for (auto it = copy_events.begin(); it != copy_events.end();) {
+-            bool ready = true;
+-            for (uint64_t g : it->second)
+-                if (!gpu_copy_ready(gpu, g)) { ready = false; break; }
+-            if (!ready) { ++it; continue; }
+-            const uint64_t pe = it->first;
+-            for (uint64_t g : it->second) gpu_copy_release(gpu, g);
+-            it = copy_events.erase(it);
+-            try {
+-                expert_mgr->complete_upload(pe);
+-            } catch (const std::exception &) {
+-                // Already consumed by a demand wait; safe to ignore.
+-            }
+-        }
+-    }
++size_t Qwen4Engine::Impl::expert_slice_bytes(const Tensor & t) const {
++    return static_cast<size_t>(t.dims[1]) * t.row_bytes();
++}
+ 
+-    void Qwen4Engine::Impl::begin_token_experts() {
+-        if (!expert_cache_enabled || !expert_gpu_ok) return;
+-        // External sidecar prediction is one-shot for this step; the static
+-        // file stand-in is re-applied each step. Otherwise the online
+-        // per-layer recency forecast supplies t+1 inside plan_layer.
+-        if (!file_prediction_.empty()) {
+-            external_prediction_ = file_prediction_;
+-            external_active_ = true;
+-            predictor_source_ = "external_file";
+-        } else if (external_active_) {
+-            predictor_source_ = "external";
+-        } else {
+-            predictor_source_ = (predictor && predictor->pred_k > 0) ? "recency" : "none";
+-        }
+-        expert_mgr->begin_token(external_active_ ? external_prediction_ : ExpertPredictionMap{});
+-        ++expert_tokens_seen;
+-    }
+-
+-    void Qwen4Engine::Impl::end_token_experts() {
+-        if (!expert_cache_enabled || !expert_gpu_ok) return;
+-        try {
+-            expert_mgr->end_step();
+-            poll_prefetch_events();
+-            const ExpertStepReport & lr = expert_mgr->last_report();
+-            cum_overlap += lr.overlap_current_next_total;
+-            cum_demand_hits += lr.demand_hits_total;
+-            cum_demand_loads += lr.demand_loads_total;
+-            cum_prefetch_hits += lr.prefetch_hits_total;
+-            cum_prefetch_loads += lr.prefetch_loads_total;
+-            cum_prefetch_dropped += lr.prefetch_dropped_total;
+-            cum_evictions += lr.evictions_total;
+-            cum_evicted_next += lr.evicted_next_predicted_total;
+-            cum_inflight_waits += lr.demand_inflight_waits_total;
+-        } catch (const std::exception & e) {
+-            std::fprintf(stderr, "[engine] expert cache end_step error: %s\n", e.what());
+-        }
+-        external_active_ = false;
+-        external_prediction_.clear();
+-    }
+-
+-    // Resolve the per-layer one-token-ahead prediction for this plan call.
+-    const std::vector<uint16_t> * Qwen4Engine::Impl::resolve_next_prediction(
+-            int il, const std::vector<uint16_t> & current,
+-            std::vector<uint16_t> & storage) {
+-        if (external_active_) {
+-            auto it = external_prediction_.find(il);
+-            if (it != external_prediction_.end()) storage = it->second;
+-            return &storage;
+-        }
+-        if (predictor && predictor->pred_k > 0) {
+-            storage = predictor->forecast_next(il, current);
+-            return &storage;
+-        }
+-        return nullptr;
+-    }
+-
+-    // GPU GEMV for one resident expert slot; returns false on any failure.
+-    bool Qwen4Engine::Impl::expert_slot_gemv(int il, int si, int j, const Tensor & t, int rows, int cols,
+-                          const float * x, float * y) {
+-        SlotDev & sd = slot_dev[(size_t)il][(size_t)si];
+-        if (!sd.p[j]) return false;
+-        if (!gpu_gemv(gpu, sd.p[j], (int)t.type, rows, cols, x, y)) return false;
+-        ++gpu_calls;
+-        ++gpu_calls_total;
+-        return true;
+-    }
++const uint8_t * Qwen4Engine::Impl::expert_slice_host(const Tensor & t, int e) const {
++    return t.data + static_cast<uint64_t>(e) *
++                        (static_cast<uint64_t>(t.dims[1]) * t.row_bytes());
++}
+ 
+ void Qwen4Engine::Impl::set_external_prediction(const ExpertPredictionMap & prediction) {
+-        external_prediction_ = prediction;
+-        external_active_ = true;
+-    }
++    external_prediction_ = prediction;
++    external_active_ = true;
++}
+ 
+ } // namespace si
+diff --git a/engine/qwen4_forward.cpp b/engine/qwen4_forward.cpp
+index cd5f0ed..baaa2e0 100644
+--- a/engine/qwen4_forward.cpp
++++ b/engine/qwen4_forward.cpp
+@@ -18,6 +18,9 @@ namespace si {
+             q.idx_queries = 0;
+             q.idx_selected_cells_total = 0;
+             q.idx_pools_total = 0;
++            q.idx_pools_available_total = 0;
++            q.idx_dense_fast_queries = 0;
++            q.idx_sparse_select_queries = 0;
+         }
+         ple_hist.assign((size_t)hc_dim * ple_hist_len(), 0.0f);
+         mixed_.assign((size_t)hc_dim, 0.0f);
+diff --git a/engine/qwen4_gpu_runtime.cpp b/engine/qwen4_gpu_runtime.cpp
+index 4cfe48b..79763b0 100644
+--- a/engine/qwen4_gpu_runtime.cpp
++++ b/engine/qwen4_gpu_runtime.cpp
+@@ -24,7 +24,7 @@ namespace si {
+             try {
+                 gpu_owned.emplace_back(dev, nbytes);
+             } catch (...) {
+-                gpu_free_weight(gpu, dev, nbytes);
++                gpu_free(gpu, dev, nbytes);
+                 throw;
+             }
+         };
+@@ -57,7 +57,7 @@ namespace si {
+                     (int)async_prefetch);
+             }
+         } catch (...) {
+-            for (auto & own_pair : gpu_owned) gpu_free_weight(gpu, own_pair.first, own_pair.second);
++            for (auto & own_pair : gpu_owned) gpu_free(gpu, own_pair.first, own_pair.second);
+             gpu_owned.clear();
+             gpu_weights.clear();
+             copy_events.clear();
+@@ -84,33 +84,6 @@ namespace si {
+             throw std::runtime_error("W5 MoE device scratch allocation failed");
+     }
+ 
+-    void Qwen4Engine::Impl::matvec_raw(const uint8_t * base, GgufType type, uint64_t cols, uint64_t rows,
+-                    const float * x, float * y) const {
+-        if (use_gpu && gpu && cols <= 1048576 && rows <= 1048576 && cols * rows >= 262144) {
+-            void * dev = nullptr;
+-            auto it = gpu_weights.find(base);
+-            if (it != gpu_weights.end()) dev = it->second;
+-            if (dev && gpu_gemv(gpu, dev, (int)type, (int)rows, (int)cols, x, y)) {
+-                ++gpu_calls;
+-                ++gpu_calls_total;
+-                return;
+-            }
+-        }
+-        ++cpu_calls;
+-        ++cpu_calls_total;
+-        const size_t rb = type_row_bytes(type, (size_t)cols);
+-#ifdef _OPENMP
+-#pragma omp parallel for schedule(static) if(rows >= 32)
+-#endif
+-        for (int64_t r = 0; r < (int64_t)rows; ++r) {
+-            y[r] = row_dot(base + (size_t)r * rb, type, (size_t)cols, x);
+-        }
+-    }
+-
+-    void Qwen4Engine::Impl::matvec(const Tensor & t, const float * x, float * y) const {
+-        matvec_raw(t.data, t.type, t.ne0(), t.rows(), x, y);
+-    }
+-
+     const uint8_t * Qwen4Engine::Impl::expert_ptr(const Tensor & t, int e) const {
+         const uint64_t rows_per_expert = t.dims[1];
+         return t.data + (uint64_t)e * (rows_per_expert * t.row_bytes());
+diff --git a/engine/qwen4_impl.cpp b/engine/qwen4_impl.cpp
+index 6d851ae..f0c8783 100644
+--- a/engine/qwen4_impl.cpp
++++ b/engine/qwen4_impl.cpp
+@@ -46,7 +46,7 @@ namespace si {
+ 
+     Qwen4Engine::Impl::~Impl() {
+         if (gpu) {
+-            for (auto & own : gpu_owned) gpu_free_weight(gpu, own.first, own.second);
++            for (auto & own : gpu_owned) gpu_free(gpu, own.first, own.second);
+             gpu_owned.clear();
+             if (owns_gpu) gpu_destroy(gpu);
+             gpu = nullptr;
+diff --git a/engine/qwen4_impl.hpp b/engine/qwen4_impl.hpp
+index 4bd9c9e..be139bd 100644
+--- a/engine/qwen4_impl.hpp
++++ b/engine/qwen4_impl.hpp
+@@ -3,7 +3,6 @@
+ #include "qwen4.hpp"
+ #include "engine_runtime.hpp"
+ #include "gpu.hpp"
+-#include "gpu_legacy_compat.hpp"
+ #include "gpu_gdn.hpp"
+ #include "gpu_vec.hpp"
+ #include "gpu_qsa_attention.hpp"
+@@ -119,6 +118,9 @@ struct Qwen4Engine::Impl {
+         uint64_t idx_queries = 0;
+         uint64_t idx_selected_cells_total = 0;
+         uint64_t idx_pools_total = 0;
++        uint64_t idx_pools_available_total = 0;
++        uint64_t idx_dense_fast_queries = 0;
++        uint64_t idx_sparse_select_queries = 0;
+     };
+ 
+     const GgufModel & model;
+diff --git a/engine/qwen4_moe.cpp b/engine/qwen4_moe.cpp
+index f728f6e..296ca8b 100644
+--- a/engine/qwen4_moe.cpp
++++ b/engine/qwen4_moe.cpp
+@@ -120,9 +120,8 @@ namespace si {
+         const std::vector<uint16_t> * predicted = nullptr;
+         std::vector<uint16_t> forecast;
+         if (predictor) {
+-            predictor->submitHostProbs(static_cast<uint64_t>(pos), il,
+-                                      probs.data(), cfg.n_experts);
+-            ++chain->counters().predictor_submits;
++            // Capture the prior token's published forecast before feeding this
++            // token's router probabilities to the asynchronous sidecar.
+             if (predictor->latestLayer(il, forecast)) {
+                 bool valid = forecast.size() <= static_cast<size_t>(cfg.n_experts_used) * 2;
+                 for (uint16_t e : forecast) {
+@@ -131,6 +130,12 @@ namespace si {
+                 if (valid) predicted = &forecast;
+                 else forecast.clear();
+             }
++            // Actual route is known here; evaluate the prior forecast and then
++            // publish current probs for the next token's prediction.
++            predictor->evaluateActualExperts(il, current, predicted);
++            predictor->submitHostProbs(static_cast<uint64_t>(pos), il,
++                                      probs.data(), cfg.n_experts);
++            ++chain->counters().predictor_submits;
+         }
+ 
+         const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
+@@ -178,6 +183,21 @@ namespace si {
+         const int topk = cfg.n_experts_used;
+         const int ff = cfg.expert_ff;
+ 
++        const bool use_w4 = runtime_ && chain && runtime_->experts() &&
++                            il >= 0 && il < cfg.n_layer;
++        if (use_w4) {
++            // Production W3/W4 path: GPU router and GPU routed/shared experts
++            // only.  The retained CPU router below is fallback/reference code and
++            // must not run alongside the GPU router on the hot path.
++            const W3Route route = moe_route_w3(L);
++            std::vector<float> out = run_w4_routed_experts(
++                L, il, route.experts, route.weights, route.probs);
++            out = run_w3_shared_expert(L, out);
++            dump("ffn_moe_out", il, out.data(), out.size());
++            dump("ffn_out", il, out.data(), out.size());
++            return out;
++        }
++
+         std::vector<float> logits_r((size_t)n_exp);
+         matvec(*L.moe.router, cur_.data(), logits_r.data());
+         float mx = *std::max_element(logits_r.begin(), logits_r.end());
+@@ -204,12 +224,6 @@ namespace si {
+ 
+         std::vector<float> out;
+         bool routed_done = false;
+-        if (runtime_ && chain && runtime_->experts() && il >= 0 && il < cfg.n_layer) {
+-            const W3Route route = moe_route_w3(L);
+-            out = run_w4_routed_experts(L, il, route.experts, route.weights, route.probs);
+-            out = run_w3_shared_expert(L, out);
+-            routed_done = true;
+-        }
+ 
+         // Prediction-driven dynamic expert slot admission for this layer.
+         // The manager decides pin/demand/prefetch/eviction; we execute its copy
+diff --git a/engine/qwen4_qsa.cpp b/engine/qwen4_qsa.cpp
+index 12a5439..4955982 100644
+--- a/engine/qwen4_qsa.cpp
++++ b/engine/qwen4_qsa.cpp
+@@ -94,6 +94,12 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
+ 
+         const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
+                                      std::getenv("SI_QSA_DENSE") == nullptr;
++        // The projected indexer takes its dense fast path while the complete
++        // prefix fits the selected-cell budget; in that mode it emits cells
++        // directly and does not score sparse pools.
++        const bool sparse_pool_selection =
++            indexer_enabled && (position + 1) > cfg.indexer_top_k;
++        gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats));
+         if (indexer_enabled) {
+             std::vector<float> ik((size_t)idim), iq((size_t)inh * idim);
+             const Tensor & ikw = *L.qsa.idx_k;
+@@ -109,8 +115,6 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
+ 
+             void * w4_pools = runtime_->sessions()->qsaIndexerPoolsDev(sid, il);
+             if (!w4_pools) throw std::runtime_error("W4 QSA indexer pools are not allocated");
+-            gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats));
+-
+             QsaIndexerForwardArgs ia;
+             ia.k_proj = static_cast<const float *>(qd.idx_k);
+             ia.q_proj = static_cast<float *>(qd.idx_q);
+@@ -145,7 +149,10 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
+             const int rc = gpu_qsa_indexer_forward_projected(gpu, ia);
+             if (rc != QSA_OK) throw std::runtime_error("W2 indexer forward rc=" + std::to_string(rc));
+             ++chain->counters().w2_indexer_chunks;
++            if (sparse_pool_selection) ++st.idx_sparse_select_queries;
++            else ++st.idx_dense_fast_queries;
+         } else {
++            ++st.idx_dense_fast_queries;
+             const int rc = gpu_qsa_idx_dense_cells(
+                 gpu, static_cast<int32_t *>(qd.cells),
+                 static_cast<int32_t *>(qd.cells_count),
+@@ -218,6 +225,23 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
+         ++chain->counters().w2_attention;
+         if (!gpu_compute_sync(gpu)) throw std::runtime_error("W2 attention sync failed");
+ 
++        int64_t indexer_stats[3] = {0, 0, 0};
++        if (!gpu_d2h_sync(gpu, indexer_stats, qd.stats, sizeof(indexer_stats)))
++            throw std::runtime_error("W2 QSA indexer stats download failed");
++        st.idx_queries += static_cast<uint64_t>(indexer_stats[0]);
++        st.idx_pools_total += static_cast<uint64_t>(indexer_stats[1]);
++        st.idx_selected_cells_total += static_cast<uint64_t>(indexer_stats[2]);
++        if (indexer_enabled) {
++            // append_pool creates one pool for each complete kp-token block.
++            // The dense fast path returns before the select kernel writes
++            // pools_count, so derive the observed pool count from the same
++            // deterministic block geometry instead of reading an uninitialized
++            // device scratch word.
++            const uint64_t pools_available =
++                static_cast<uint64_t>((position + 1) / kp);
++            st.idx_pools_available_total += pools_available;
++        }
++
+         int32_t err_code = 0;
+         if (!gpu_d2h_sync(gpu, &err_code, qd.err, sizeof(int32_t)) || err_code != 0)
+             throw std::runtime_error("W2 QSA kernel error code=" + std::to_string(err_code));
+diff --git a/engine/qwen4_stats.cpp b/engine/qwen4_stats.cpp
+index f2344d9..a9b7ee4 100644
+--- a/engine/qwen4_stats.cpp
++++ b/engine/qwen4_stats.cpp
+@@ -38,7 +38,9 @@ namespace si {
+             "\"w2_kv_append\":%llu,\"w2_attention\":%llu,"
+             "\"w3_gdn_steps\":%llu,\"w3_vec_ops\":%llu,"
+             "\"w4_expert_plans\":%llu,\"w4_expert_launches\":%llu,"
+-            "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu}",
++            "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu,"
++            "\"cpu_matvec_calls\":%llu,\"gpu_matvec_calls\":%llu,"
++            "\"gpu_matvec_counter\":\"w1_chain_matvec\"}",
+             (unsigned long long)compute_ops,
+             (unsigned long long)c.w1_matvec,
+             (unsigned long long)c.w2_indexer_chunks,
+@@ -50,12 +52,70 @@ namespace si {
+             (unsigned long long)c.w4_expert_plans,
+             (unsigned long long)c.w4_expert_launches,
+             (unsigned long long)c.predictor_submits,
+-            (unsigned long long)c.host_staging_bytes);
++            (unsigned long long)c.host_staging_bytes,
++            (unsigned long long)cpu_calls_total,
++            (unsigned long long)c.w1_matvec);
+         return std::string(buf);
+     }
+ 
+     std::string Qwen4Engine::Impl::expert_stats_json() const {
+-        if (!expert_mgr) return "{\"enabled\":false}";
++        if (runtime_ && runtime_->experts()) {
++            const ExpertCache & cache = *runtime_->experts();
++            const ExpertCache::GlobalStats es = cache.globalStats();
++            PredictorBridge::Stats ps{};
++            if (runtime_->predictor()) ps = runtime_->predictor()->stats();
++            const size_t total_slots =
++                cache.layerIds().size() * static_cast<size_t>(cache.config().slots_per_layer);
++            const uint64_t demand_total = es.demand_hits + es.demand_loads;
++            const uint64_t prefetch_total = es.prefetch_hits + es.prefetch_loads;
++            const double demand_hit_rate = demand_total
++                ? double(es.demand_hits) / double(demand_total) : 0.0;
++            const double prefetch_hit_rate = prefetch_total
++                ? double(es.prefetch_hits) / double(prefetch_total) : 0.0;
++            char buf[4096];
++            std::snprintf(buf, sizeof(buf),
++                "{\"enabled\":true,\"backend\":\"w4-expert-cache\","
++                "\"predictor\":\"runtime-bridge-topk-argmax+actual-feedback\","
++                "\"async_prefetch\":true,\"slots_per_layer\":%d,\"total_slots\":%zu,"
++                "\"gpu_bytes_used\":%llu,\"gpu_calls_total\":%llu,\"cpu_calls_total\":%llu,"
++                "\"prefetch_k\":%d,\"predictor_submits\":%llu,"
++                "\"cumulative\":{\"demand_hits\":%llu,\"demand_loads\":%llu,"
++                "\"demand_hit_rate\":%.4f,\"prefetch_hits\":%llu,\"prefetch_loads\":%llu,"
++                "\"prefetch_hit_rate\":%.4f,\"prefetch_dropped\":%llu,\"evictions\":%llu,"
++                "\"evicted_next_predicted\":%llu,\"h2d_bytes\":%llu,"
++                "\"slot_map_uploads\":%llu,\"assignment_uploads\":%llu,"
++                "\"device_bytes\":%llu},"
++                "\"predictor\":{\"submitted\":%llu,\"consumed\":%llu,\"published\":%llu,"
++                "\"compared\":%llu,\"hits\":%llu,\"prefetch_hits\":%llu,"
++                "\"prefetch_loads\":%llu,\"thread_running\":%s}}",
++                cache.config().slots_per_layer, total_slots,
++                (unsigned long long)(gpu ? gpu_bytes_used(gpu) : 0),
++                (unsigned long long)gpu_calls_total,
++                (unsigned long long)cpu_calls_total,
++                runtime_->predictor() ? runtime_->predictor()->config().predict_k : 0,
++                (unsigned long long)ps.submitted,
++                (unsigned long long)es.demand_hits,
++                (unsigned long long)es.demand_loads, demand_hit_rate,
++                (unsigned long long)es.prefetch_hits,
++                (unsigned long long)es.prefetch_loads, prefetch_hit_rate,
++                (unsigned long long)es.prefetch_dropped,
++                (unsigned long long)es.evictions,
++                (unsigned long long)es.evicted_next,
++                (unsigned long long)es.h2d_bytes,
++                (unsigned long long)es.slot_map_uploads,
++                (unsigned long long)es.assignment_uploads,
++                (unsigned long long)es.device_bytes,
++                (unsigned long long)ps.submitted,
++                (unsigned long long)ps.consumed,
++                (unsigned long long)ps.published,
++                (unsigned long long)ps.compared,
++                (unsigned long long)ps.hits,
++                (unsigned long long)es.prefetch_hits,
++                (unsigned long long)es.prefetch_loads,
++                ps.thread_running ? "true" : "false");
++            return std::string(buf);
++        }
++        if (!expert_mgr) return "{\"enabled\":false,\"backend\":\"legacy-reference\"}";
+         const ParamManagerState s = expert_mgr->state();
+         const ExpertStepReport & lr = expert_mgr->last_report();
+         const uint64_t demand_total = cum_demand_hits + cum_demand_loads;
+@@ -104,19 +164,27 @@ namespace si {
+ 
+     std::string Qwen4Engine::Impl::qsa_stats_json() const {
+         uint64_t queries = 0, cells = 0, pools = 0;
++        uint64_t pools_available = 0, dense_queries = 0, sparse_queries = 0;
+         for (const auto & q : qsa_states) {
+             queries += q.idx_queries;
+             cells += q.idx_selected_cells_total;
+             pools += q.idx_pools_total;
++            pools_available += q.idx_pools_available_total;
++            dense_queries += q.idx_dense_fast_queries;
++            sparse_queries += q.idx_sparse_select_queries;
+         }
+         const int eff_topk = qsa_topk_override > 0 ? qsa_topk_override : cfg.indexer_top_k;
+-        char buf[512];
++        char buf[1024];
+         std::snprintf(buf, sizeof(buf),
+             "{\"indexer_layers\":%zu,\"queries\":%llu,\"pools_scored\":%llu,"
+-            "\"cells_selected\":%llu,\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d,"
+-            "\"top_k_override\":%d}",
++            "\"pools_available\":%llu,\"cells_selected\":%llu,"
++            "\"dense_fast_queries\":%llu,\"sparse_select_queries\":%llu,"
++            "\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d,"
++            "\"top_k_override\":%d,\"indexer_mode\":\"gpu-projected-with-dense-fast-path\"}",
+             qsa_states.size(), (unsigned long long)queries, (unsigned long long)pools,
+-            (unsigned long long)cells, queries ? double(cells) / double(queries) : 0.0,
++            (unsigned long long)pools_available, (unsigned long long)cells,
++            (unsigned long long)dense_queries, (unsigned long long)sparse_queries,
++            queries ? double(cells) / double(queries) : 0.0,
+             eff_topk, qsa_topk_override);
+         return std::string(buf);
+     }
+diff --git a/engine/tests/check_w5_stats.py b/engine/tests/check_w5_stats.py
+index 4cd7801..15f6819 100644
+--- a/engine/tests/check_w5_stats.py
++++ b/engine/tests/check_w5_stats.py
+@@ -14,7 +14,10 @@ def check_normal(path: str) -> int:
+         d = json.load(f)
+     chain = d.get("gpu_chain", {})
+     runtime = d.get("runtime", {})
+-    expert = runtime.get("expert_cache", {})
++    expert = d.get("expert", {})
++    qsa = d.get("qsa", {})
++    rt_expert = runtime.get("expert_cache", {})
++    predictor = runtime.get("predictor", {})
+     page = runtime.get("page_cache", {})
+     if chain.get("path") != "w5-modular-gpu-chain" or not chain.get("modular_chain"):
+         return fail(f"missing modular chain marker: {chain.get('path')!r}")
+@@ -26,9 +29,27 @@ def check_normal(path: str) -> int:
+         ("w4_expert_plans", chain.get("w4_expert_plans", 0), lambda x: x > 0),
+         ("w4_expert_launches", chain.get("w4_expert_launches", 0), lambda x: x > 0),
+         ("predictor_submits", chain.get("predictor_submits", 0), lambda x: x > 0),
+-        ("expert_demand_loads", expert.get("demand_loads", 0), lambda x: x > 0),
+-        ("expert_evictions", expert.get("evictions", 0), lambda x: x > 0),
++        ("expert_demand_loads", rt_expert.get("demand_loads", 0), lambda x: x > 0),
++        ("expert_evictions", rt_expert.get("evictions", 0), lambda x: x > 0),
+         ("page_cache_present", 1 if page else 0, lambda x: x == 1),
++        # F-FINAL-01/Major 5: the injected runtime path must use the W4 GPU
++        # router and must not also run the retained CPU router/matvec path.
++        ("cpu_matvec_calls", chain.get("cpu_matvec_calls", -1), lambda x: x == 0),
++        ("gpu_matvec_calls", chain.get("gpu_matvec_calls", 0), lambda x: x > 0),
++        # Major 6: legacy top-level fields are backfilled from live runtime/W2.
++        ("expert_enabled", 1 if expert.get("enabled") is True else 0, lambda x: x == 1),
++        ("expert_backend_w4", 1 if expert.get("backend") == "w4-expert-cache" else 0,
++         lambda x: x == 1),
++        ("qsa_queries", qsa.get("queries", 0), lambda x: x > 0),
++        ("qsa_pools_available", qsa.get("pools_available", 0), lambda x: x > 0),
++        ("qsa_cells_selected", qsa.get("cells_selected", 0), lambda x: x > 0),
++        # Short 16-token contexts fit top_k_cells, so the GPU indexer uses its
++        # dense fast path and legitimately reports zero sparse pool scores.
++        ("qsa_dense_fast_queries", qsa.get("dense_fast_queries", 0), lambda x: x > 0),
++        # Major 4: actual routing is fed back to the predictor and prefetch path.
++        ("predictor_compared", predictor.get("compared", 0), lambda x: x > 0),
++        ("predictor_hits", predictor.get("hits", 0), lambda x: x > 0),
++        ("predictor_prefetch_loads", predictor.get("prefetch_loads", 0), lambda x: x > 0),
+     ]
+     for name, value, ok in checks:
+         print(f"  {name}={value}")
+@@ -36,7 +57,7 @@ def check_normal(path: str) -> int:
+             return fail(name)
+     if runtime.get("memory", {}).get("used_bytes", 0) <= 0:
+         return fail("runtime memory used_bytes must be positive during run")
+-    print("PASS: normal W5 stats contain W1/W2/W3/W4/predictor evidence")
++    print("PASS: normal W5 stats contain W1/W2/W3/W4/predictor/backfill evidence")
+     return 0
+ 
+ 
+diff --git a/engine/tests/run_w5_tests.sh b/engine/tests/run_w5_tests.sh
+index 53c7f4e..b094ea4 100755
+--- a/engine/tests/run_w5_tests.sh
++++ b/engine/tests/run_w5_tests.sh
+@@ -17,6 +17,8 @@ ROOT="$(cd "$ENGINE_DIR/.." && pwd)"
+ PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-hip-gfx906"
+ HELPER_DIR="$PLUGIN_DIR/build/hip-gfx906"
+ HELPER="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
++QWEN_PLUGIN_DIR="$ROOT/plugins/shallow-infra-qwen4-core"
++QWEN_PLUGIN_SO="$QWEN_PLUGIN_DIR/build/clevis-plugin/libclevis_shallow_infra_qwen4_core.so"
+ MEM_LIB="$ROOT/build/memory/libshallow_infra_memory.a"
+ BUILD_DIR="$ROOT/build/w5"
+ BIN_DIR="$BUILD_DIR/bin"
+@@ -37,6 +39,24 @@ export PATH="$ROCM_PATH/bin:$PATH"
+ mkdir -p "$BIN_DIR" "$LOG_DIR" "$(dirname "$LOCK")"
+ cd "$ROOT"
+ 
++echo "== [static] W6 final-audit guards =="
++if grep -nE 'poll_reap\(nullptr\)' engine/gpu_hip.cpp; then
++  echo "FAIL: gpu_hip.cpp must not bypass fences with poll_reap(nullptr)"
++  exit 30
++fi
++if grep -RInE 'Purpose::TestScratch' engine/*.cpp engine/*.hpp \
++     "$QWEN_PLUGIN_DIR/cpp" "$QWEN_PLUGIN_DIR/tests" 2>/dev/null; then
++  echo "FAIL: production engine/plugin code must not use Purpose::TestScratch"
++  exit 31
++fi
++LEGACY_INCLUDES="$(grep -RIl 'gpu_legacy_compat.hpp' engine/qwen4_*.cpp | sort || true)"
++if printf '%s\n' "$LEGACY_INCLUDES" | grep -vE '^engine/qwen4_legacy_(matvec|expert)\.cpp$' | grep -q .; then
++  echo "FAIL: gpu_legacy_compat.hpp is only allowed in legacy compatibility TUs"
++  printf '%s\n' "$LEGACY_INCLUDES"
++  exit 32
++fi
++echo "OK: fence, TestScratch and legacy-header isolation guards"
++
+ echo "== [build] memory + helper + engine =="
+ bash "$ROOT/memory/build_memory.sh" "$ROOT/build/memory" >/dev/null
+ if [[ ! -f "$HELPER" ]]; then
+@@ -59,8 +79,23 @@ g++ -O2 -std=c++17 -Wall -Wextra \
+   -Wl,-rpath,"$HELPER_DIR" -Wl,-rpath,"$ROCM_PATH/lib" \
+   -o "$BIN_DIR/test_w5_engine_runtime" 2>&1 | tee "$LOG_DIR/runtime_test_build.log"
+ 
++echo "== [build] Clevis qwen4-core plugin and host-free ABI harness =="
++bash "$QWEN_PLUGIN_DIR/build_clevis_plugin.sh" 2>&1 | tee "$LOG_DIR/plugin_build.log"
++PLUGIN_EXPORTS="$(nm -D --defined-only "$QWEN_PLUGIN_SO" | awk '$2=="T" {print $3}' | sort)"
++EXPECTED_EXPORTS="clevis_plugin_descriptor
++clevis_plugin_entry"
++if [[ "$PLUGIN_EXPORTS" != "$EXPECTED_EXPORTS" ]]; then
++  echo "FAIL: unexpected plugin exports:"
++  echo "$PLUGIN_EXPORTS"
++  exit 33
++fi
++g++ -O2 -std=c++17 -Wall -Wextra \
++  -I"$ROOT/plugins/common/cpp" \
++  "$QWEN_PLUGIN_DIR/tests/plugin_path_harness.cpp" -ldl \
++  -o "$BIN_DIR/plugin_path_harness" 2>&1 | tee "$LOG_DIR/plugin_harness_build.log"
++
+ RUN_RC=0
+-export ROOT LOG_DIR BIN_DIR QWEN_MODEL BASELINE_OUT EXPECTED_IDS
++export ROOT LOG_DIR BIN_DIR QWEN_MODEL QWEN_PLUGIN_SO BASELINE_OUT EXPECTED_IDS
+ flock -w 3600 "$LOCK" bash -c '
+ set -euo pipefail
+ cd "$ROOT"
+@@ -99,6 +134,10 @@ if [[ "${SI_W5_SKIP_QWEN:-0}" != "1" ]]; then
+     echo "PASS: Qwen4 generated ids match baseline"
+     python3 "$ROOT/engine/tests/check_w5_stats.py" "$LOG_DIR/qwen_gpu_stats.json"
+ 
++    echo "== [gpu] F-FINAL-01 host-free Clevis plugin path =="
++    "$BIN_DIR/plugin_path_harness" "$QWEN_PLUGIN_SO" "$QWEN_MODEL" \
++      2>&1 | tee "$LOG_DIR/plugin_path_harness.log"
++
+     if [[ "${SI_W5_SKIP_MTP:-0}" != "1" ]]; then
+       echo "== [gpu] Qwen4 MTP smoke =="
+       ./build/shallow-infra-engine \
+diff --git a/engine/tests/test_w5_engine_runtime.cpp b/engine/tests/test_w5_engine_runtime.cpp
+index 64834ce..3af1dcf 100644
+--- a/engine/tests/test_w5_engine_runtime.cpp
++++ b/engine/tests/test_w5_engine_runtime.cpp
+@@ -13,6 +13,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <limits>
+ #include <string>
+ #include <vector>
+ 
+@@ -210,12 +211,84 @@ void test_w4_cow(EngineRuntime & rt) {
+                 stats.live_leases, stats.used_bytes, stats.peak_bytes);
+ }
+ 
++void test_fence_aware_reap(EngineRuntime & rt) {
++    std::printf("== F-FINAL-02 allocation-pressure reap respects event fences ==\n");
++    GpuHandle * h = rt.gpu();
++    auto & vm = rt.manager();
++    check(h != nullptr, "fence test has GpuHandle");
++    if (!h) return;
++
++    std::vector<uint64_t> workspace_leases;
++    std::vector<uint64_t> staging_leases;
++    constexpr size_t kAllocBytes = 4096;
++    for (;;) {
++        const uint64_t id = vm.alloc(mem::Owner::DeviceBackend,
++                                     mem::Purpose::WorkspaceActivations,
++                                     0, kAllocBytes, 256);
++        if (id == 0) break;
++        workspace_leases.push_back(id);
++    }
++    for (;;) {
++        const uint64_t id = vm.alloc(mem::Owner::DeviceBackend,
++                                     mem::Purpose::UploadStaging,
++                                     0, kAllocBytes, 256);
++        if (id == 0) break;
++        staging_leases.push_back(id);
++    }
++    check(workspace_leases.size() >= 2 && staging_leases.size() >= 1,
++          "fence test fills formal workspace/staging pools");
++    if (workspace_leases.size() < 2 || staging_leases.empty()) return;
++
++    const uint64_t pending_id = workspace_leases.back();
++    const uint64_t ready_id = workspace_leases[workspace_leases.size() - 2];
++    const uint64_t unknown_event = std::numeric_limits<uint64_t>::max();
++    check(vm.release_after(pending_id, unknown_event),
++          "retire a workspace lease behind an event unknown to this handle");
++    check(!vm.lease_valid(pending_id), "pending-fence lease is retired but not live");
++
++    check(gpu_poll_reap_ready(h) == 0,
++          "gpu_poll_reap_ready does not reap an event that is not ready");
++    mem::Lease lease{};
++    check(vm.lease_info(pending_id, &lease),
++          "pending-fence lease remains queryable after poll");
++
++    // This drives the allocation-failure retry path in gpu_alloc(): both formal
++    // pools are full, and the only retired lease still has an unready fence.
++    void * failed = gpu_alloc(h, kAllocBytes);
++    check(failed == nullptr, "allocation pressure does not recycle fenced lease");
++    if (failed) gpu_free(h, failed, kAllocBytes);
++    check(vm.lease_info(pending_id, &lease),
++          "fenced lease remains after gpu_alloc failure retry");
++
++    const uint64_t ready_event = gpu_compute_marker(h);
++    check(ready_event != 0 && gpu_compute_sync(h), "record and complete a real event");
++    check(gpu_event_ready(h, ready_event), "real completed event reports ready");
++    check(vm.release_after(ready_id, ready_event),
++          "retire a second lease behind the completed event");
++    const size_t reaped = gpu_poll_reap_ready(h);
++    check(reaped >= 1, "gpu_poll_reap_ready reaps fence-ready lease");
++    check(!vm.lease_info(ready_id, nullptr), "ready-fence lease is discarded after reap");
++    check(vm.lease_info(pending_id, &lease),
++          "unready-fence lease is still retained after ready-event reap");
++
++    // The process/runtime shutdown owns final pool destruction; release the
++    // remaining fenceless test allocations where possible to keep stats tidy.
++    for (uint64_t id : workspace_leases) {
++        if (id != pending_id && id != ready_id && vm.lease_valid(id)) vm.release(id);
++    }
++    for (uint64_t id : staging_leases) {
++        if (vm.lease_valid(id)) vm.release(id);
++    }
++    vm.poll_reap([](uint64_t) { return false; });
++}
++
+ } // namespace
+ 
+ int main(int argc, char ** argv) {
+     const std::string config_dir = argc > 1 ? argv[1] : "configs";
+     const std::string spec_path = config_dir + "/tiny-synth.json";
+-    // The synthetic test does not use the retained qwen4.cpp legacy arena.
++    // The synthetic test does not need the production compatibility arena.
++    ::setenv("SI_W5_COMPAT_WORKSPACE_MB", "0", 1);
+     ::setenv("SI_W5_COMPAT_SCRATCH_MB", "0", 1);
+ 
+     EngineRuntimeOptions opts;
+@@ -244,6 +317,7 @@ int main(int argc, char ** argv) {
+     test_w3_rmsnorm(rt);
+     test_chain_logits(rt);
+     test_w4_cow(rt);
++    test_fence_aware_reap(rt);
+ 
+     rt.poll();
+     std::printf("%s\n", rt.statsJson().c_str());
+diff --git a/plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp b/plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp
+index 63c4f12..d842190 100644
+--- a/plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp
++++ b/plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp
+@@ -343,6 +343,13 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
+       si::EngineRuntimeOptions ropts;
+       ropts.spec_path = spec_path;
+       ropts.static_weights_bytes = si::EngineRuntime::scanStaticWeightBytes(*model_, &spec);
++      si::EngineRuntime::scanExpertQuantTypes(
++          *model_, spec.n_layers, &ropts.expert_w_type,
++          &ropts.expert_down_w_type, &ropts.expert_gate_types_by_layer,
++          &ropts.expert_down_types_by_layer);
++      if (ropts.expert_w_type > 0 && ropts.expert_down_w_type == 0)
++        ropts.expert_down_w_type = ropts.expert_w_type;
++      ropts.verbose = false;
+       runtime_ = std::make_unique<si::EngineRuntime>();
+       std::string runtime_err;
+       if (!runtime_->initialize(spec, ropts, &runtime_err)) {
+@@ -350,8 +357,9 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
+       }
+     }
+ 
+-    engine_ = std::make_unique<si::Qwen4Engine>(*model_, *tok_, threads,
+-                                                /*verbose=*/false, use_gpu);
++    engine_ = std::make_unique<si::Qwen4Engine>(
++        *model_, *tok_, threads, /*verbose=*/false, use_gpu,
++        use_gpu ? runtime_.get() : nullptr);
+     load_ms_ = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count();
+@@ -468,12 +476,17 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
+     if (token_id < 0) throw rpc_fail("BAD_REQUEST", "invalid token_id");
+     const std::vector<float>& logits = engine_->forward(token_id);
+     const int next = argmax_logits(logits);
+-    return "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" +
+-           std::to_string(token_id) + ",\"next_token\":" + std::to_string(next) +
+-           ",\"next_text\":\"" + json_escape(tok_->token_text(next)) +
+-           "\",\"seq_len\":" + std::to_string(engine_->seq_len()) +
+-           ",\"expert\":" + engine_->expert_stats_json() +
+-           ",\"qsa\":" + engine_->qsa_stats_json() + "}";
++    std::ostringstream o;
++    o << "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" << token_id
++      << ",\"next_token\":" << next
++      << ",\"next_text\":\"" << json_escape(tok_->token_text(next)) << "\""
++      << ",\"seq_len\":" << engine_->seq_len()
++      << ",\"expert\":" << engine_->expert_stats_json()
++      << ",\"qsa\":" << engine_->qsa_stats_json()
++      << ",\"gpu_chain\":" << engine_->gpu_chain_stats_json();
++    if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
++    o << "}";
++    return o.str();
+   }
+ 
+   std::string generate_json(const std::string& payload) {
+@@ -529,7 +542,10 @@ class Qwen4CoreHandler final : public clevis::plugin::Plugin {
+       << ",\"elapsed_ms\":" << ms
+       << ",\"ms_per_generated_token\":" << gen_ms
+       << ",\"expert\":" << engine_->expert_stats_json()
+-      << ",\"qsa\":" << engine_->qsa_stats_json() << "}";
++      << ",\"qsa\":" << engine_->qsa_stats_json()
++      << ",\"gpu_chain\":" << engine_->gpu_chain_stats_json();
++    if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
++    o << "}";
+     return o.str();
+   }
+ 

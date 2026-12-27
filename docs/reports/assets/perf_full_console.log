@@ -1,0 +1,6 @@
+[perf] acquiring flock /home/wpp/si-wt/.gpu_test.lock (wait up to 1800s) ...
+[perf] lock acquired
+[perf] output: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_011637_dae0f85e_full
+[perf] commit=dae0f85eb2ade522d2a424ed60e73a5951689162 dirty_files=7 host=wpp-To-be-filled-by-O-E-M
+[perf] VRAM used before suite: 88506368 B
+[perf] === canonical_t16_r1 (max_tokens=16) ===

@@ -1,0 +1,25 @@
+ M engine/engine_runtime.cpp
+ M engine/engine_runtime.hpp
+ M engine/expert_cache.cpp
+ M engine/gpu.hpp
+ M engine/gpu_hip.cpp
+ M engine/gpu_vram_inject.hpp
+ M engine/kv_page_store.hpp
+ M engine/main.cpp
+ M engine/predictor_bridge.cpp
+ M engine/predictor_bridge.hpp
+ M engine/qwen4_expert_cache.cpp
+ M engine/qwen4_forward.cpp
+ M engine/qwen4_gpu_runtime.cpp
+ M engine/qwen4_impl.cpp
+ M engine/qwen4_impl.hpp
+ M engine/qwen4_moe.cpp
+ M engine/qwen4_qsa.cpp
+ M engine/qwen4_stats.cpp
+ M engine/tests/check_w5_stats.py
+ M engine/tests/run_w5_tests.sh
+ M engine/tests/test_w5_engine_runtime.cpp
+ M plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp
+?? engine/qwen4_legacy_expert.cpp
+?? engine/qwen4_legacy_matvec.cpp
+?? plugins/shallow-infra-qwen4-core/tests/plugin_path_harness.cpp

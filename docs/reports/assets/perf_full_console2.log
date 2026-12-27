@@ -1,0 +1,25 @@
+[perf] acquiring flock /home/wpp/si-wt/.gpu_test.lock (wait up to 1800s) ...
+[perf] lock acquired
+[perf] output: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_011856_dae0f85e_full
+[perf] commit=dae0f85eb2ade522d2a424ed60e73a5951689162 dirty_files=8 host=wpp-To-be-filled-by-O-E-M
+[perf] VRAM used before suite: 88506368 B
+[perf] === canonical_t16_r1 (max_tokens=16) ===
+[perf] done canonical_t16_r1 wall=10632.1ms vram_after=325517312B residual=[]
+[perf] === canonical_t16_r2 (max_tokens=16) ===
+[perf] done canonical_t16_r2 wall=10809.8ms vram_after=88506368B residual=[]
+[perf] === canonical_t16_r3 (max_tokens=16) ===
+[perf] done canonical_t16_r3 wall=11860.2ms vram_after=88506368B residual=[]
+[perf] === sweep_n1 (max_tokens=1) ===
+[perf] done sweep_n1 wall=4629.7ms vram_after=88506368B residual=[]
+[perf] === sweep_n8 (max_tokens=8) ===
+[perf] done sweep_n8 wall=8125.8ms vram_after=325599232B residual=[]
+[perf] === sweep_n32 (max_tokens=32) ===
+[perf] done sweep_n32 wall=21275.2ms vram_after=88506368B residual=[]
+[perf] === once_prefill (max_tokens=16 once) ===
+[perf] done once_prefill wall=4590.6ms vram_after=88506368B residual=[]
+[perf] no residual engine process
+[perf] VRAM used after suite: 88506368 B (before 88506368 B)
+[perf] VRAM delta after suite: 0 B (0.0 MiB)
+[perf] report: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_011856_dae0f85e_full/report.md
+[perf] metrics: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_011856_dae0f85e_full/metrics.json
+[perf] saved baseline copy under engine/tests/perf/baselines/

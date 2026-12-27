@@ -1,0 +1,330 @@
+{
+  "schema": "shallow-infra-perf-aggregate/v1",
+  "groups": {
+    "canonical_t16": {
+      "median": {
+        "wall_total_ms": 10769.4,
+        "non_forward_overhead_ms": 1323.8999999999996,
+        "forwards_n": 20,
+        "decode_ms_median": 466.7,
+        "decode_ms_mean": 464.3066666666667,
+        "decode_ms_p95": 555.1,
+        "decode_tps_median": 2.142704092564817,
+        "prefill_ms_median": 461.9,
+        "prefill_tps_median": 2.0153976379539684,
+        "host_syncs": 46718,
+        "h2d_bytes": 8900545352,
+        "d2h_bytes": 1521219680,
+        "copy_ops": 41741,
+        "compute_ops": 12592,
+        "events_live_stats": 1700,
+        "events_live_cleanup": 1700,
+        "device_bytes_peak": 2442627688,
+        "memory_peak_bytes": 3848068444,
+        "pool_total_bytes": 10018181103,
+        "live_leases_stats": 3275,
+        "live_leases_cleanup": 2515,
+        "retired_leases_cleanup": 0,
+        "expert_demand_hits": 3468,
+        "expert_demand_loads": 2932,
+        "expert_prefetch_hits": 3476,
+        "expert_prefetch_loads": 0,
+        "expert_evictions": 2292,
+        "expert_h2d_bytes": 6115663872,
+        "expert_device_bytes": 3847660492,
+        "predictor_submitted": 800,
+        "predictor_consumed": 800,
+        "predictor_hits": 0,
+        "predictor_compared": 0,
+        "qsa_queries": 0,
+        "cpu_calls_per_forward": 40.0,
+        "host_syncs_per_forward": 2335.9,
+        "h2d_bytes_per_forward": 445027267.6,
+        "d2h_bytes_per_forward": 76060984.0,
+        "expert_demand_loads_per_forward": 146.6,
+        "expert_evictions_per_forward": 114.6,
+        "expert_h2d_bytes_per_forward": 305783193.6,
+        "demand_hit_rate": 0.541875,
+        "prefetch_hit_rate": 1.0,
+        "predictor_feedback_hit_rate": null,
+        "decode_ms_pooled_median": 466.7,
+        "decode_tps_pooled": 2.142704092564817,
+        "n_reps": 1,
+        "generated_ids_consistent": true,
+        "stdout_hashes": [
+          "264a18a0c0e4c3ef"
+        ]
+      },
+      "runs": [
+        {
+          "schema": "shallow-infra-perf-run/v1",
+          "run_id": "W6_FINAL_20261227_2345",
+          "label": "canonical_t16",
+          "legacy": true,
+          "timestamp": null,
+          "git_commit": null,
+          "git_dirty": null,
+          "binary": null,
+          "model_dir": null,
+          "spec": null,
+          "command": null,
+          "env": {},
+          "exit_code": null,
+          "prompt_n": 5,
+          "max_tokens": 16,
+          "mode": null,
+          "wall_total_ms": 10769.4,
+          "non_forward_overhead_ms": 1323.8999999999996,
+          "forwards": {
+            "n": 20,
+            "prefill_n": 5,
+            "decode_n": 15,
+            "prefill_ms": [
+              608.4,
+              499.8,
+              461.9,
+              452.1,
+              458.7
+            ],
+            "decode_ms": [
+              394.6,
+              501.6,
+              438.2,
+              483.2,
+              414.3,
+              482.7,
+              447.0,
+              430.9,
+              507.6,
+              499.0,
+              451.7,
+              396.7,
+              495.3,
+              555.1,
+              466.7
+            ],
+            "prefill_ms_median": 461.9,
+            "prefill_ms_mean": 496.18,
+            "decode_ms_median": 466.7,
+            "decode_ms_mean": 464.3066666666667,
+            "decode_ms_p95": 555.1,
+            "decode_ms_min": 394.6,
+            "decode_ms_max": 555.1,
+            "decode_tps_median": 2.142704092564817,
+            "prefill_tps_median": 2.0153976379539684
+          },
+          "cpu_calls_per_forward_median": 40.0,
+          "gpu_calls_legacy_per_forward_median": 0.0,
+          "generated_ids": [
+            11751,
+            13,
+            561,
+            6511,
+            314,
+            9338,
+            369,
+            524,
+            6924,
+            13,
+            14833,
+            11,
+            279,
+            6511,
+            314,
+            9338
+          ],
+          "stdout_sha256": "264a18a0c0e4c3ef",
+          "stdout_text": "Paris. The capital of France is not London. Therefore, the capital of France",
+          "gpu": {
+            "host_syncs": 46718,
+            "h2d_bytes": 8900545352,
+            "d2h_bytes": 1521219680,
+            "copy_ops": 41741,
+            "compute_ops": 12592,
+            "events_live": 1700,
+            "device_bytes_live": 2441626216,
+            "device_bytes_peak": 2442627688,
+            "upload_count": 413
+          },
+          "gpu_cleanup": {
+            "host_syncs": 46718,
+            "h2d_bytes": 8900545352,
+            "d2h_bytes": 1521219680,
+            "events_live": 1700,
+            "device_bytes_live": 4362344
+          },
+          "memory": {
+            "usable_bytes": 16635482079,
+            "reserve_bytes": 536870912,
+            "pool_total_bytes": 10018181103,
+            "used_bytes": 3847660492,
+            "peak_bytes": 3848068444,
+            "live_leases": 3275,
+            "retired_leases": 19,
+            "alloc_calls": 42111,
+            "release_calls": 38836,
+            "reap_calls": 7717
+          },
+          "memory_cleanup": {
+            "live_leases": 2515,
+            "retired_leases": 0,
+            "used_bytes": 1409190312,
+            "pool_total_bytes": 10018181103
+          },
+          "pool_buckets": {
+            "static_weights": {
+              "pools": 1,
+              "capacity_bytes": 2278023168,
+              "live_leases": 413
+            },
+            "gdn": {
+              "pools": 30,
+              "capacity_bytes": 65863680,
+              "live_leases": 30
+            },
+            "indexer": {
+              "pools": 11,
+              "capacity_bytes": 112640,
+              "live_leases": 11
+            },
+            "ple": {
+              "pools": 1,
+              "capacity_bytes": 294912,
+              "live_leases": 1
+            },
+            "mtp": {
+              "pools": 1,
+              "capacity_bytes": 65536,
+              "live_leases": 1
+            },
+            "control": {
+              "pools": 1,
+              "capacity_bytes": 516608,
+              "live_leases": 180
+            },
+            "workspace": {
+              "pools": 1,
+              "capacity_bytes": 134217728,
+              "live_leases": 0
+            },
+            "upload_staging": {
+              "pools": 1,
+              "capacity_bytes": 33554432,
+              "live_leases": 0
+            },
+            "tentative": {
+              "pools": 1,
+              "capacity_bytes": 82925056,
+              "live_leases": 0
+            },
+            "expert": {
+              "pools": 120,
+              "capacity_bytes": 1336934400,
+              "live_leases": 1920
+            },
+            "kv": {
+              "pools": 10,
+              "capacity_bytes": 5242880,
+              "live_leases": 20
+            },
+            "compat_scratch": {
+              "pools": 1,
+              "capacity_bytes": 6080430063,
+              "live_leases": 699
+            }
+          },
+          "predictor": {
+            "submitted": 800,
+            "consumed": 800,
+            "published": 800,
+            "hits": 0,
+            "compared": 0,
+            "thread_running": true
+          },
+          "predictor_cleanup": {
+            "submitted": 800,
+            "consumed": 800,
+            "hits": 0,
+            "compared": 0,
+            "thread_running": true
+          },
+          "expert_cache": {
+            "demand_hits": 3468,
+            "demand_loads": 2932,
+            "prefetch_hits": 3476,
+            "prefetch_loads": 0,
+            "evictions": 2292,
+            "evicted_next": 0,
+            "skipped": 0,
+            "prefetch_dropped": 0,
+            "h2d_bytes": 6115663872,
+            "slot_map_uploads": 800,
+            "assignment_uploads": 800,
+            "device_bytes": 3847660492
+          },
+          "expert_cache_cleanup": {
+            "demand_hits": 3468,
+            "demand_loads": 2932,
+            "prefetch_hits": 3476,
+            "prefetch_loads": 0,
+            "evictions": 2292,
+            "h2d_bytes": 6115663872,
+            "device_bytes": 1409190312
+          },
+          "expert_rates": {
+            "demand_hit_rate": 0.541875,
+            "demand_miss_rate": 0.458125,
+            "prefetch_hit_rate": 1.0,
+            "predictor_feedback_hit_rate": null
+          },
+          "gpu_chain": {
+            "path": "w5-modular-gpu-chain",
+            "modular_chain": true,
+            "compute_ops": 10860,
+            "w1_matvec": 3220,
+            "w2_indexer_chunks": 200,
+            "w2_qk_preprocess": 200,
+            "w2_kv_append": 200,
+            "w2_attention": 200,
+            "w3_gdn_steps": 600,
+            "w3_vec_ops": 5440,
+            "w4_expert_plans": 800,
+            "w4_expert_launches": 800,
+            "predictor_submits": 800,
+            "host_staging_bytes": 95242240
+          },
+          "qsa": {
+            "indexer_layers": 10,
+            "queries": 0,
+            "pools_scored": 0,
+            "cells_selected": 0,
+            "avg_cells_per_query": 0.0,
+            "top_k_cells": 2048,
+            "top_k_override": 0
+          },
+          "cleanup_present": true,
+          "per_forward": {
+            "host_syncs": 2335.9,
+            "h2d_bytes": 445027267.6,
+            "d2h_bytes": 76060984.0,
+            "copy_ops": 2087.05,
+            "compute_ops": 629.6,
+            "expert_demand_loads": 146.6,
+            "expert_evictions": 114.6,
+            "expert_h2d_bytes": 305783193.6
+          },
+          "vram_before_bytes": null,
+          "vram_after_bytes": null,
+          "residual_pids": [],
+          "log_files": {
+            "stderr": "/home/wpp/si-wt/reviews/logs/W6_FINAL_20261227_2345/qwen_gpu.err",
+            "stdout": "/home/wpp/si-wt/reviews/logs/W6_FINAL_20261227_2345/qwen_gpu.out",
+            "stats": "/home/wpp/si-wt/reviews/logs/W6_FINAL_20261227_2345/qwen_gpu_stats.json"
+          },
+          "group": "canonical_t16"
+        }
+      ]
+    }
+  },
+  "generated_at": "2026-12-28T01:21:57.743934+08:00"
+}
