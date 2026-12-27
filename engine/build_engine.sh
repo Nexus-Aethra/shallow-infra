@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Build the Shallow Infra engine binary.
 #
-# Compiles every engine/*.cpp (one module per file: model_spec, gpu_hip,
-# gpu_gemm_ops, gpu_qsa_*, gpu_gdn_*, gpu_vec_*, session_*, ...).  gpu_hip.cpp
-# is the only engine source compiled with hipcc; all other engine sources are
-# plain C++17 that call the DeviceBackend API (engine/gpu.hpp) and the kernel
-# C ABI headers shared from the backend plugin tree.
+# Compiles every engine/*.cpp and engine/memory/*.cpp (one module per file:
+# model_spec, gpu_hip, gpu_gemm_ops, gpu_qsa_*, gpu_gdn_*, gpu_vec_*,
+# session_*, expert_*, memory/vram_*, ...).  engine/memory/ is the logical
+# VramManager module (model-agnostic, no HIP headers); physical HBM
+# allocation lives in the backend helper (gfx906_memory.cpp) behind the C ABI
+# gfx906_memory_abi.h.  gpu_hip.cpp is only a thin wrapper over that ABI.
 #
 # Helper library resolution order:
 #   1. $SHALLOW_HIP_RUNTIME
@@ -49,12 +50,22 @@ for src in *.cpp; do
   name="${src%.cpp}"
   obj="$OBJ/$name.o"
   rm -f "$obj"
-  if [[ "$src" == "gpu_hip.cpp" || "$src" == "vram_manager_hip.cpp" ]]; then
+  if [[ "$src" == "gpu_hip.cpp" ]]; then
     "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
     g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
       -I. -I"$KERNEL_INC" -c "$src" -o "$obj"
   fi
+  OBJS+=("$obj")
+done
+# Logical memory module (VramManager): plain C++17, no HIP headers.
+for src in memory/*.cpp; do
+  name="${src%.cpp}"
+  name="${name//\//_}"
+  obj="$OBJ/$name.o"
+  rm -f "$obj"
+  g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
+    -I. -I./memory -I"$KERNEL_INC" -c "$src" -o "$obj"
   OBJS+=("$obj")
 done
 g++ -O3 -fopenmp "${OBJS[@]}" \

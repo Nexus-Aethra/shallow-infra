@@ -63,9 +63,27 @@ struct LeaseRec {
     bool live = true;        // false == retired, waiting for reap
     bool has_fence = false;
     uint64_t fence_event = 0;
+    // Pending async state transition (begin_load / begin_spill).
+    bool has_pending = false;
+    uint64_t pending_event = 0;
+    ResidencyState pending_target = ResidencyState::Ready;
 };
 
 } // namespace
+
+const char * residency_state_name(ResidencyState s) {
+    switch (s) {
+    case ResidencyState::Free: return "FREE";
+    case ResidencyState::Reserved: return "RESERVED";
+    case ResidencyState::Loading: return "LOADING";
+    case ResidencyState::Ready: return "READY";
+    case ResidencyState::Active: return "ACTIVE";
+    case ResidencyState::Pinned: return "PINNED";
+    case ResidencyState::Evicting: return "EVICTING";
+    case ResidencyState::Spilling: return "SPILLING";
+    default: return "?";
+    }
+}
 
 struct VramManager::Impl {
     bool initialized = false;
@@ -125,6 +143,9 @@ struct VramManager::Impl {
         rec.live = false;
         rec.has_fence = has_fence;
         rec.fence_event = fence_event;
+        rec.has_pending = false;
+        rec.pinned = false;
+        rec.info.state = ResidencyState::Evicting;
         p.retired_bytes += rec.info.bytes;
         if (p.live_leases > 0) --p.live_leases;
     }
@@ -161,6 +182,7 @@ struct VramManager::Impl {
         else p.used_bytes = 0;
         if (rec.info.bytes <= p.retired_bytes) p.retired_bytes -= rec.info.bytes;
         else p.retired_bytes = 0;
+        rec.info.state = ResidencyState::Free;
         ++generation_bumps;
         leases.erase(rec.info.id);
     }
@@ -407,7 +429,8 @@ bool VramManager::release(uint64_t lease_id) {
     if (it == impl_->leases.end()) return false;
     LeaseRec & rec = it->second;
     ++impl_->release_calls;
-    if (!rec.live) return false;
+    if (!rec.live || rec.pinned) return false;
+    if (rec.info.state == ResidencyState::Active) return false; // deactivate first
     if (rec.refcount > 1) {
         --rec.refcount;
         return false;
@@ -422,7 +445,8 @@ bool VramManager::release_after(uint64_t lease_id, uint64_t fence_event) {
     if (it == impl_->leases.end()) return false;
     LeaseRec & rec = it->second;
     ++impl_->release_calls;
-    if (!rec.live) return false;
+    if (!rec.live || rec.pinned) return false;
+    if (rec.info.state == ResidencyState::Active) return false; // deactivate first
     if (rec.refcount > 1) {
         --rec.refcount;
         return false;
@@ -471,6 +495,122 @@ size_t VramManager::reap_all() {
     return ids.size();
 }
 
+// ---------------------------------------------------------------------------
+// Residency state machine + migration tickets
+// ---------------------------------------------------------------------------
+bool VramManager::set_tag(uint64_t lease_id, uint32_t layer, int32_t block_id, int32_t expert_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    it->second.info.layer = layer;
+    it->second.info.block_id = block_id;
+    it->second.info.expert_id = expert_id;
+    return true;
+}
+
+bool VramManager::mark_dirty(uint64_t lease_id, bool dirty) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    it->second.info.dirty = dirty;
+    return true;
+}
+
+bool VramManager::is_dirty(uint64_t lease_id) const {
+    auto it = impl_->leases.find(lease_id);
+    return it != impl_->leases.end() && it->second.info.dirty;
+}
+
+ResidencyState VramManager::residency(uint64_t lease_id) const {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return ResidencyState::Free;
+    return it->second.info.state;
+}
+
+bool VramManager::activate(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    if (it->second.info.state != ResidencyState::Ready) return false;
+    it->second.info.state = ResidencyState::Active;
+    return true;
+}
+
+bool VramManager::deactivate(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    if (it->second.info.state != ResidencyState::Active) return false;
+    it->second.info.state = ResidencyState::Ready;
+    return true;
+}
+
+bool VramManager::begin_load(uint64_t lease_id, uint64_t dma_event) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    LeaseRec & rec = it->second;
+    ResidencyState st = rec.info.state;
+    if (st != ResidencyState::Ready && st != ResidencyState::Reserved) return false;
+    if (rec.has_pending) return false;
+    rec.info.state = ResidencyState::Loading;
+    rec.has_pending = true;
+    rec.pending_event = dma_event;
+    rec.pending_target = ResidencyState::Ready;
+    return true;
+}
+
+bool VramManager::begin_spill(uint64_t lease_id, uint64_t dma_event) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    LeaseRec & rec = it->second;
+    if (rec.pinned) return false;                                      // PINNED cannot be evicted
+    if (rec.info.state != ResidencyState::Ready) return false;         // ACTIVE must be deactivated first
+    if (rec.has_pending) return false;
+    rec.info.state = ResidencyState::Spilling;
+    rec.has_pending = true;
+    rec.pending_event = dma_event;
+    rec.pending_target = ResidencyState::Ready;
+    return true;
+}
+
+size_t VramManager::poll_transitions(const std::function<bool(uint64_t)> & event_ready) {
+    if (!impl_->initialized) return 0;
+    size_t completed = 0;
+    for (auto & kv : impl_->leases) {
+        LeaseRec & rec = kv.second;
+        if (!rec.live || !rec.has_pending) continue;
+        const bool ready = (!event_ready) || (rec.pending_event == 0) || event_ready(rec.pending_event);
+        if (!ready) continue;
+        const bool was_spilling = (rec.info.state == ResidencyState::Spilling);
+        rec.info.state = rec.pending_target;
+        rec.has_pending = false;
+        rec.pending_event = 0;
+        if (was_spilling) rec.info.dirty = false; // writeback completed
+        ++completed;
+    }
+    return completed;
+}
+
+uint64_t VramManager::commit_speculative(uint64_t lease_id) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return 0;
+    LeaseRec & rec = it->second;
+    if (rec.has_pending) return 0;
+    if (rec.info.state == ResidencyState::Loading || rec.info.state == ResidencyState::Spilling)
+        return 0;
+    rec.info.dirty = false;
+    rec.info.generation = ++impl_->generation_counter;
+    ++impl_->generation_bumps;
+    return rec.info.generation;
+}
+
+bool VramManager::rollback_speculative(uint64_t lease_id, uint64_t fence_event) {
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end() || !it->second.live) return false;
+    LeaseRec & rec = it->second;
+    if (rec.pinned || rec.refcount > 1) return false;
+    rec.info.dirty = false;           // tentative dirty pages are discarded, never written back
+    rec.refcount = 0;
+    impl_->retire_locked(rec, fence_event != 0, fence_event);
+    return true;
+}
+
 bool VramManager::lease_info(uint64_t lease_id, VramLease * out) const {
     auto it = impl_->leases.find(lease_id);
     if (it == impl_->leases.end()) return false;
@@ -492,14 +632,19 @@ int32_t VramManager::refcount(uint64_t lease_id) const {
 bool VramManager::pin(uint64_t lease_id) {
     auto it = impl_->leases.find(lease_id);
     if (it == impl_->leases.end() || !it->second.live) return false;
+    ResidencyState st = it->second.info.state;
+    if (st != ResidencyState::Ready && st != ResidencyState::Active) return false;
     it->second.pinned = true;
+    it->second.info.state = ResidencyState::Pinned;
     return true;
 }
 
 bool VramManager::unpin(uint64_t lease_id) {
     auto it = impl_->leases.find(lease_id);
     if (it == impl_->leases.end() || !it->second.live) return false;
+    if (it->second.info.state != ResidencyState::Pinned) return false;
     it->second.pinned = false;
+    it->second.info.state = ResidencyState::Ready;
     return true;
 }
 
@@ -559,7 +704,13 @@ void VramManager::stats(VramStats * out) const {
         s.pools.push_back(std::move(ps));
     }
     for (const auto & kv : impl_->leases) {
-        if (!kv.second.live) ++s.retired_leases;
+        const LeaseRec & rec = kv.second;
+        if (!rec.live) {
+            ++s.retired_leases;
+            continue;
+        }
+        const uint32_t idx = static_cast<uint32_t>(rec.info.state);
+        if (idx < static_cast<uint32_t>(ResidencyState::Count)) ++s.state_counts[idx];
     }
     *out = std::move(s);
 }

@@ -3,7 +3,7 @@
 // Covers: budget validation, arena alignment/free-list coalescing, FixedSlot
 // slot leases + generation bump on reuse, owner/purpose/session tags, pin,
 // refcount, fence-bound release_after + poll_reap, pool stats/peak.
-#include "../vram_manager.hpp"
+#include "../memory/vram_manager.hpp"
 
 #include <cstdio>
 #include <cstdlib>
