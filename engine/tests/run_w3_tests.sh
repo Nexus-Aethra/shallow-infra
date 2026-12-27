@@ -25,6 +25,9 @@ echo "==> Compiling frozen gpu_hip.cpp object (thin C ABI + si::memory wrapper)"
 g++ -O3 -fPIC -std=c++17 \
   -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
   -c "$ENGINE_DIR/gpu_hip.cpp" -o "$BUILD_DIR/gpu_hip.o"
+g++ -O2 -fPIC -std=c++17 \
+  -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
+  -c "$ENGINE_DIR/tests/gpu_test_vram_lane.cpp" -o "$BUILD_DIR/gpu_test_vram_lane.o"
 
 ENGINE_SRCS=(
   "$ENGINE_DIR/gpu_vec.cpp"
@@ -44,7 +47,7 @@ for test_name in "${TESTS[@]}"; do
   g++ -O2 -std=c++17 -Wall -Wextra \
     -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
     "$ENGINE_DIR/tests/$test_name.cpp" \
-    "${ENGINE_SRCS[@]}" "$BUILD_DIR/gpu_hip.o" \
+    "${ENGINE_SRCS[@]}" "$BUILD_DIR/gpu_hip.o" "$BUILD_DIR/gpu_test_vram_lane.o" \
     -L"$HIP_DIR" -lshallow_infra_hip_gfx906 \
     -L"${ROCM_PATH:-/opt/rocm}/lib" -lamdhip64 \
     -Wl,-rpath,"$HIP_DIR" -Wl,-rpath,"${ROCM_PATH:-/opt/rocm}/lib" \

@@ -8,9 +8,10 @@
 //     is obtained as leases from a si::memory::VramManager (top-level memory/
 //     library, namespace si::memory).
 //   * The memory library has no process singleton: EngineRuntime owns the
-//     manager and injects it via gpu_set_vram_manager().  Until W5 wires that,
-//     this TU uses a file-static default instance and self-initialises it with
-//     a minimal 16 GB-basis plan on first gpu_create_hip().
+//     manager and injects it via gpu_set_vram_manager().  Production engine
+//     and plugin builds must inject an initialised manager.  Standalone W1-W3
+//     test binaries may link tests/gpu_test_vram_lane.cpp, which supplies a
+//     test-only manager through the weak symbol below.
 //   * Dedicated non-blocking compute stream (every W1 kernel launch takes it
 //     explicitly) plus an independent non-blocking copy stream.
 //   * Lifecycle / events / async copies / workspace arena / stats are maintained
@@ -69,20 +70,12 @@ struct GpuWorkspace {
 
 namespace {
 
-constexpr size_t kGiB = 1024ull * 1024 * 1024;
-// Corrected 16 GB-card conservative usable cap: 15.493 GiB.  The queried free
-// value is capped by this number so an over-reported driver cannot blow the
-// budget; the physical total is always taken from the backend memory_info().
-constexpr size_t kVramUsableCapBytes = 15ull * kGiB + (493ull * kGiB) / 1000ull;  // 16,635,482,079
-constexpr size_t kVramReserveBytes = 256ull * 1024 * 1024;                          // 256 MiB
-// Minimal W1 test-lane pools (far below the 4 GiB test ceiling; measured W1
-// handle peak is ~102 MiB).  W5 replaces this with the full ModelSpec plan.
-constexpr size_t kTestScratchPoolBytes = 1024ull * 1024 * 1024;                     // 1 GiB
-constexpr size_t kWorkspacePoolBytes = 128ull * 1024 * 1024;                        // 128 MiB
-
-// Default manager for the W1 unit/test lane (W5 injects an engine-owned one).
-sm::VramManager s_default_vram;
 sm::VramManager * s_injected_vram = nullptr;
+
+// Optional test-only provider.  Production link lines do not define it, so a
+// missing EngineRuntime injection fails loudly instead of silently creating a
+// process-global fallback manager.
+extern "C" __attribute__((weak)) sm::VramManager * si_gpu_test_lane_manager();
 
 inline void account_alloc(GpuHandle * h, void * ptr, uint64_t lease_id, size_t bytes) {
     h->leases.emplace(ptr, LeaseRef{lease_id, bytes});
@@ -95,87 +88,26 @@ inline void note_host_sync(GpuHandle * h) {
     if (h) ++h->stats.host_syncs;
 }
 
-// Initialise the manager with a minimal 16 GB-basis plan when the host has not
-// already done so (W1 unit/test lane).  W5 startup calls init() with the full
-// ModelSpec-derived plan first (or injects an initialised manager); then this
-// is a no-op and gpu_create_hip never re-initialises or shuts the manager down.
 bool ensure_vram_manager(char * err, size_t err_cap) {
-    sm::VramManager & vm = *gpu_get_vram_manager();
-    if (vm.initialized()) {
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (vm == nullptr) {
+        if (err && err_cap)
+            std::snprintf(err, err_cap,
+                          "no VramManager injected; EngineRuntime must call gpu_set_vram_manager() "
+                          "(standalone tests may link tests/gpu_test_vram_lane.cpp)");
+        return false;
+    }
+    if (vm->initialized()) {
         sm::Stats vs;
-        vm.stats(&vs);
-        std::printf("[vram] using externally initialised VramManager: pools=%zu "
-                    "pool_total=%zu B used=%zu B live_leases=%u\n",
-                    vs.pools.size(), vs.pool_total_bytes, vs.used_bytes, vs.live_leases);
+        vm->stats(&vs);
+        std::fprintf(stderr, "[vram] using initialised VramManager: pools=%zu "
+                             "pool_total=%zu B used=%zu B live_leases=%u\n",
+                     vs.pools.size(), vs.pool_total_bytes, vs.used_bytes, vs.live_leases);
         return true;
     }
-
-    auto * backend = reinterpret_cast<sm::IMemoryBackend *>(si_hip_gfx906_memory_backend());
-    if (backend == nullptr) {
-        if (err && err_cap) std::snprintf(err, err_cap, "si_hip_gfx906_memory_backend() returned null");
-        return false;
-    }
-
-    sm::MemoryInfo mi;
-    if (!backend->memory_info(&mi)) {
-        if (err && err_cap) std::snprintf(err, err_cap, "IMemoryBackend::memory_info failed");
-        return false;
-    }
-    const size_t free_bytes = mi.free_bytes;
-    const size_t total_bytes = mi.total_bytes;
-
-    const size_t capped_free =
-        free_bytes < kVramUsableCapBytes ? free_bytes : kVramUsableCapBytes;
-    const size_t usable_bytes =
-        capped_free > kVramReserveBytes ? capped_free - kVramReserveBytes : 0;
-    if (usable_bytes == 0) {
-        if (err && err_cap)
-            std::snprintf(err, err_cap, "VramManager usable budget computed as 0");
-        return false;
-    }
-
-    sm::BudgetPlan plan;
-    plan.usable_bytes = usable_bytes;
-    plan.reserve_bytes = kVramReserveBytes;
-
-    sm::PoolSpec scratch;
-    scratch.name = "w1_test_scratch";
-    scratch.purpose = sm::Purpose::TestScratch;
-    scratch.kind = sm::PoolKind::Arena;
-    scratch.bytes = kTestScratchPoolBytes;
-    scratch.alignment = 256;
-    plan.pools.push_back(scratch);
-
-    sm::PoolSpec workspace;
-    workspace.name = "w1_workspace_activations";
-    workspace.purpose = sm::Purpose::WorkspaceActivations;
-    workspace.kind = sm::PoolKind::Arena;
-    workspace.bytes = kWorkspacePoolBytes;
-    workspace.alignment = 256;
-    plan.pools.push_back(workspace);
-
-    std::string verr;
-    if (!vm.init(plan, backend, &verr)) {
-        if (err && err_cap) std::snprintf(err, err_cap, "VramManager init failed: %s", verr.c_str());
-        return false;
-    }
-
-    sm::Stats vs;
-    vm.stats(&vs);
-    std::printf("[vram] self-init minimal plan (16 GB / 15.493 GiB basis): "
-                "backend=%s total=%zu B (%.3f GiB) free=%zu B (%.3f GiB) cap=%.3f GiB "
-                "reserve=%zu B usable=%zu B\n",
-                backend->name(), total_bytes, total_bytes / 1073741824.0,
-                free_bytes, free_bytes / 1073741824.0,
-                kVramUsableCapBytes / 1073741824.0,
-                kVramReserveBytes, usable_bytes);
-    for (const sm::PoolStats & ps : vs.pools) {
-        std::printf("[vram]   pool %-26s purpose=%u kind=%u capacity=%zu B (%.3f MiB)\n",
-                    ps.name.c_str(), static_cast<unsigned>(ps.purpose),
-                    static_cast<unsigned>(ps.kind), ps.capacity_bytes,
-                    ps.capacity_bytes / 1048576.0);
-    }
-    return true;
+    if (err && err_cap)
+        std::snprintf(err, err_cap, "injected VramManager is not initialised");
+    return false;
 }
 
 }  // namespace
@@ -183,7 +115,8 @@ bool ensure_vram_manager(char * err, size_t err_cap) {
 // Injection point declared in gpu_vram_inject.hpp (W5 / EngineRuntime).
 void gpu_set_vram_manager(sm::VramManager * vm) { s_injected_vram = vm; }
 sm::VramManager * gpu_get_vram_manager() {
-    return s_injected_vram != nullptr ? s_injected_vram : &s_default_vram;
+    if (s_injected_vram != nullptr) return s_injected_vram;
+    return si_gpu_test_lane_manager != nullptr ? si_gpu_test_lane_manager() : nullptr;
 }
 
 // Internal stats hook used by gpu_matmul_ops.cpp (compiled by g++ and cannot
@@ -225,7 +158,7 @@ void gpu_destroy(GpuHandle * h) {
     // its lifetime and other handles may still be alive.
     sm::VramManager & vm = *gpu_get_vram_manager();
     for (auto & kv : h->leases) vm.release(kv.second.id);
-    vm.reap_all();
+    vm.poll_reap(nullptr);
     h->leases.clear();
     h->moe_scratch = nullptr;
     h->moe_scratch_cap = 0;
@@ -253,14 +186,20 @@ bool gpu_copy_sync(GpuHandle * h) {
 // Lease-backed allocation for a specific Purpose (workspace arena).
 static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purpose) {
     if (!h || nbytes == 0) return nullptr;
-    sm::VramManager & vm = *gpu_get_vram_manager();
-    const uint64_t lease_id =
-        vm.alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (vm == nullptr) return nullptr;
+    uint64_t lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+    if (lease_id == 0) {
+        // Reclaim retired leases only on allocation pressure, rather than
+        // scanning the lease table on every compatibility free().
+        vm->poll_reap(nullptr);
+        lease_id = vm->alloc(sm::Owner::DeviceBackend, purpose, 0, nbytes, 256);
+    }
     if (lease_id == 0) return nullptr;
     sm::Lease lease;
-    if (!vm.lease_info(lease_id, &lease) || lease.ptr == nullptr) {
-        vm.release(lease_id);
-        vm.reap_all();
+    if (!vm->lease_info(lease_id, &lease) || lease.ptr == nullptr) {
+        vm->release(lease_id);
+        vm->poll_reap(nullptr);
         return nullptr;
     }
     account_alloc(h, lease.ptr, lease_id, lease.bytes);
@@ -269,20 +208,15 @@ static void * alloc_lease_purpose(GpuHandle * h, size_t nbytes, sm::Purpose purp
 
 void * gpu_alloc(GpuHandle * h, size_t nbytes) {
     if (!h || nbytes == 0) return nullptr;
-    // Compatibility/test lane: every gpu_alloc buffer is a TestScratch lease
-    // from the VramManager (no direct physical allocation here).
-    sm::VramManager & vm = *gpu_get_vram_manager();
-    const uint64_t lease_id =
-        vm.alloc(sm::Owner::DeviceBackend, sm::Purpose::TestScratch, 0, nbytes, 256);
-    if (lease_id == 0) return nullptr;
-    sm::Lease lease;
-    if (!vm.lease_info(lease_id, &lease) || lease.ptr == nullptr) {
-        vm.release(lease_id);
-        vm.reap_all();
-        return nullptr;
-    }
-    account_alloc(h, lease.ptr, lease_id, lease.bytes);
-    return lease.ptr;
+    // Prefer the explicit compatibility/test arena.  Production ModelSpec
+    // plans also provide workspace/staging arenas; use them for small generic
+    // device buffers when the transitional TestScratch pool is absent.
+    void * dev = alloc_lease_purpose(h, nbytes, sm::Purpose::TestScratch);
+    if (dev == nullptr)
+        dev = alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations);
+    if (dev == nullptr)
+        dev = alloc_lease_purpose(h, nbytes, sm::Purpose::UploadStaging);
+    return dev;
 }
 
 void gpu_free(GpuHandle * h, void * dev, size_t nbytes) {
@@ -292,12 +226,12 @@ void gpu_free(GpuHandle * h, void * dev, size_t nbytes) {
     const uint64_t lease_id = it->second.id;
     const size_t bytes = it->second.bytes;
     (void)nbytes;  // the lease records the authoritative size
-    sm::VramManager & vm = *gpu_get_vram_manager();
-    vm.release(lease_id);
-    // Compatibility lane reclaims immediately: W1 callers synchronize the
-    // compute stream before freeing, and gpu_destroy drains both streams first.
-    // Hot-path W5 code should instead use release_after(fence) + poll_reap.
-    vm.reap_all();
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (vm == nullptr) return;
+    // Compatibility callers are synchronous and have drained the stream.  The
+    // retired lease is reclaimed on the next allocation-pressure retry or by
+    // EngineRuntime::poll(); fence-aware W4/W5 paths use release_after(fence).
+    vm->release(lease_id);
     if (h->stats.device_bytes_live >= bytes) h->stats.device_bytes_live -= bytes;
     else h->stats.device_bytes_live = 0;
     h->leases.erase(it);
@@ -305,8 +239,10 @@ void gpu_free(GpuHandle * h, void * dev, size_t nbytes) {
 
 void * gpu_upload(GpuHandle * h, const void * host, size_t nbytes) {
     if (!h || !host || nbytes == 0) return nullptr;
-    // Allocate the device buffer through the lease lane, then copy.
-    void * dev = gpu_alloc(h, nbytes);
+    // Immutable uploaded weights prefer the StaticWeights pool.  Test lanes
+    // and plans without that pool fall back to the compatibility arena.
+    void * dev = alloc_lease_purpose(h, nbytes, sm::Purpose::StaticWeights);
+    if (!dev) dev = gpu_alloc(h, nbytes);
     if (!dev) return nullptr;
     if (si_hip_gfx906_mem_h2d(dev, host, nbytes, nullptr) != 0) {
         gpu_free(h, dev, nbytes);

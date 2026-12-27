@@ -1,0 +1,132 @@
+// Shallow Infra W5 — process-wide EngineRuntime composition root.
+//
+// One EngineRuntime owns:
+//   * the single si::memory::VramManager used by standalone engine and the
+//     qwen4-core Clevis plugin;
+//   * the gfx906 IMemoryBackend factory result (physical HIP allocation stays
+//     inside plugins/shallow-infra-backend-hip-gfx906);
+//   * the DeviceBackend v2 GpuHandle and shared ICopyBackend;
+//   * W4 PageManagers / SessionManager / ExpertCache / PredictorBridge.
+//
+// The runtime is ModelSpec-driven.  It contains no Qwen4 layer/hidden/expert
+// constants; capacity policy knobs are either derived from the resolved spec or
+// supplied through runtime options / SI_W5_* environment variables.
+#pragma once
+
+#include "expert_cache.hpp"
+#include "gpu.hpp"
+#include "kv_page_store.hpp"
+#include "shallow_infra/memory/vram_manager.hpp"
+#include "model_spec.hpp"
+#include "page_manager.hpp"
+#include "predictor_bridge.hpp"
+#include "session_state.hpp"
+#include "vram_plan_builder.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace si {
+
+struct GgufModel;
+
+struct EngineRuntimeOptions {
+    std::string spec_path;
+    size_t static_weights_bytes = 0;
+
+    int max_sessions = 1;
+    int max_positions = 0;       // 0 -> runtime default capacity policy
+    int kv_pages_per_layer = 0;  // 0 -> derive from positions/page_tokens
+    int expert_slots_per_layer = 0; // 0 -> derive from top_k
+    size_t compat_scratch_bytes = 0; // 0 -> derive from remaining VRAM
+
+    size_t reserve_bytes = 512ULL * 1024ULL * 1024ULL;
+    size_t workspace_bytes = 128ULL * 1024ULL * 1024ULL;
+    size_t staging_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    bool init_w4_infra = true;
+    bool start_predictor = true;
+    bool verbose = false;
+};
+
+class EngineRuntime {
+public:
+    EngineRuntime();
+    ~EngineRuntime();
+
+    EngineRuntime(const EngineRuntime &) = delete;
+    EngineRuntime & operator=(const EngineRuntime &) = delete;
+
+    // Resolve configs/*.json for a model directory.  Explicit path and
+    // SI_W5_SPEC take precedence; otherwise the runtime searches the build
+    // tree and matches a GGUF general.architecture string when available.
+    static std::string resolveSpecPath(const std::string & model_dir,
+                                       const std::string & explicit_path = "",
+                                       const GgufModel * model = nullptr);
+    static bool loadSpecFile(const std::string & path, ModelSpec & out, std::string * err);
+
+    // Sum quantized immutable tensors that the legacy reference loader uploads
+    // to HBM.  Expert slices are excluded because ExpertCache owns that tier.
+    // When spec is supplied, configured MTP draft blocks are excluded as well.
+    static size_t scanStaticWeightBytes(const GgufModel & model,
+                                       const ModelSpec * spec = nullptr);
+
+    // C ABI backend metadata without including HIP headers.
+    static std::string backendInfoJson();
+
+    bool initializeFromSpec(const std::string & spec_path,
+                             const EngineRuntimeOptions & options,
+                             std::string * err);
+    bool initialize(const ModelSpec & spec,
+                     const EngineRuntimeOptions & options,
+                     std::string * err);
+    void shutdown();
+
+    bool initialized() const { return initialized_; }
+    const ModelSpec & spec() const { return spec_; }
+    const VramPlanResult & planResult() const { return plan_; }
+    mem::VramManager & manager() { return manager_; }
+    GpuHandle * gpu() { return gpu_; }
+    std::shared_ptr<ICopyBackend> copyBackend() const { return copy_backend_; }
+
+    SessionManager * sessions() { return sessions_.get(); }
+    ExpertCache * experts() { return experts_.get(); }
+    PredictorBridge * predictor() { return predictor_.get(); }
+    PageManager * pageManagerForLayer(int trunk_layer);
+    const std::vector<std::unique_ptr<PageManager>> & pageManagers() const {
+        return page_managers_;
+    }
+
+    int createSession();
+    bool destroySession(int id);
+
+    // Boundary polling: copy/transition completion and fence-ready leases.
+    size_t poll();
+
+    std::string poolLayoutText() const;
+    std::string statsJson() const;
+
+private:
+    bool initW4Infra(std::string * err);
+    void destroyW4Infra();
+    size_t eventReady(size_t event) const;
+
+    bool initialized_ = false;
+    ModelSpec spec_;
+    EngineRuntimeOptions options_;
+    VramPlanResult plan_;
+    mem::VramManager manager_;
+
+    GpuHandle * gpu_ = nullptr;
+    std::shared_ptr<ICopyBackend> copy_backend_;
+
+    std::vector<std::unique_ptr<PageManager>> page_managers_;
+    std::unique_ptr<SessionManager> sessions_;
+    std::unique_ptr<ExpertCache> experts_;
+    std::unique_ptr<PredictorBridge> predictor_;
+};
+
+} // namespace si

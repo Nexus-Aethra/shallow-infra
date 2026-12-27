@@ -1,5 +1,6 @@
 #include "qwen4.hpp"
 #include "gpu.hpp"
+#include "gpu_legacy_compat.hpp"
 #include "qsa_indexer.hpp"
 #include "expert_slot_manager.hpp"
 #include <unordered_map>

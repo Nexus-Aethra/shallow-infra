@@ -1,3 +1,4 @@
+#include "engine_runtime.hpp"
 #include "gguf.hpp"
 #include "qwen4.hpp"
 #include "tokenizer.hpp"
@@ -77,7 +78,14 @@ int main(int argc, char ** argv) {
         else if (a == "--verbose") verbose = true;
         else if (a == "--once") once = true;
         else if (a == "--gpu") use_gpu = true;
-        else if (a == "--mtp") mtp_d = std::stoi(next());
+        else if (a == "--mtp") {
+            // Accept both the documented boolean form (`--mtp`) and the
+            // historical explicit draft-depth form (`--mtp 2`).
+            if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0)
+                mtp_d = std::stoi(next());
+            else
+                mtp_d = 1;
+        }
         else if (a == "--mtp-stats-out") mtp_stats_out = next();
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else throw std::runtime_error("unknown arg: " + a);
@@ -119,8 +127,52 @@ int main(int argc, char ** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     GgufModel model(shards);
     Tokenizer tok(model);
-    Qwen4Engine engine(model, tok, threads, verbose, use_gpu);
+
+    std::unique_ptr<EngineRuntime> runtime;
+    ModelSpec gpu_spec;
+    if (use_gpu) {
+        const std::string spec_path = EngineRuntime::resolveSpecPath(model_dir, "", &model);
+        std::string spec_err;
+        if (spec_path.empty() || !EngineRuntime::loadSpecFile(spec_path, gpu_spec, &spec_err)) {
+            std::fprintf(stderr, "[engine] --gpu requires a ModelSpec: %s (%s)\n",
+                         spec_path.c_str(), spec_err.c_str());
+            return 2;
+        }
+        EngineRuntimeOptions ropts;
+        ropts.spec_path = spec_path;
+        ropts.static_weights_bytes = EngineRuntime::scanStaticWeightBytes(model, &gpu_spec);
+        ropts.verbose = verbose;
+        runtime = std::make_unique<EngineRuntime>();
+        std::string runtime_err;
+        if (!runtime->initialize(gpu_spec, ropts, &runtime_err)) {
+            std::fprintf(stderr, "[engine] EngineRuntime init failed: %s\n", runtime_err.c_str());
+            return 2;
+        }
+    }
+
+    auto engine_holder = std::make_unique<Qwen4Engine>(model, tok, threads, verbose, use_gpu);
+    Qwen4Engine & engine = *engine_holder;
     const auto t1 = std::chrono::steady_clock::now();
+    auto cleanup_runtime = [&](const std::string & stats_path) {
+        if (!runtime) return;
+        engine_holder.reset();
+        runtime->poll();
+        const std::string cleanup = runtime->statsJson();
+        if (verbose)
+            std::fprintf(stderr, "[w5-runtime] after engine destroy %s\n", cleanup.c_str());
+        if (!stats_path.empty()) {
+            std::ifstream in(stats_path);
+            std::string old((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+            if (!old.empty() && old.back() == '\n') old.pop_back();
+            if (!old.empty() && old.back() == '}')
+                old.insert(old.size() - 1, ",\"cleanup\":" + cleanup);
+            if (!old.empty() && old.back() != '\n') old += '\n';
+            std::ofstream out(stats_path, std::ios::trunc);
+            out << old;
+        }
+        runtime->shutdown();
+    };
     if (verbose) {
         std::fprintf(stderr, "[engine] loaded vocab=%d layers=%d hidden=%d in %.0f ms\n",
                      tok.vocab_size(), engine.config().n_layer, engine.config().hidden,
@@ -181,13 +233,16 @@ int main(int argc, char ** argv) {
         }
         js += "]},";
         js += "\"expert\":" + engine.expert_stats_json() +
-              ",\"qsa\":" + engine.qsa_stats_json() + "}\n";
+              ",\"qsa\":" + engine.qsa_stats_json();
+        if (runtime) js += ",\"runtime\":" + runtime->statsJson();
+        js += "}\n";
         std::fprintf(stderr, "[mtp] stats %s", js.c_str());
         const std::string out_path = !mtp_stats_out.empty() ? mtp_stats_out : stats_out;
         if (!out_path.empty()) {
             std::ofstream f(out_path, std::ios::trunc);
             f << js;
         }
+        cleanup_runtime(out_path);
         return 0;
     }
 
@@ -196,7 +251,9 @@ int main(int argc, char ** argv) {
 
     auto write_stats = [&]() {
         std::string js = "{\"expert\":" + engine.expert_stats_json() +
-                         ",\"qsa\":" + engine.qsa_stats_json() + "}\n";
+                         ",\"qsa\":" + engine.qsa_stats_json();
+        if (runtime) js += ",\"runtime\":" + runtime->statsJson();
+        js += "}\n";
         if (!stats_out.empty()) {
             std::ofstream f(stats_out, std::ios::trunc);
             f << js;
@@ -214,6 +271,7 @@ int main(int argc, char ** argv) {
             f.write((const char *)last_logits->data(), (std::streamsize)(last_logits->size() * sizeof(float)));
         }
         write_stats();
+        cleanup_runtime(stats_out);
         return 0;
     }
 
@@ -262,5 +320,6 @@ int main(int argc, char ** argv) {
                      std::chrono::duration<double, std::milli>(t2 - t0).count());
     }
     write_stats();
+    cleanup_runtime(stats_out);
     return 0;
 }
