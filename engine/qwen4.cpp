@@ -43,6 +43,13 @@ inline float softplusf(float x) {
     return std::log1p(std::exp(x));
 }
 
+inline int argmax_vec(const std::vector<float> & v) {
+    int best = 0;
+    for (int i = 1; i < (int)v.size(); ++i)
+        if (v[(size_t)i] > v[(size_t)best]) best = i;
+    return best;
+}
+
 void rmsnorm(const float * x, const float * w, int n, float eps, float * y) {
     double ss = 0.0;
     for (int i = 0; i < n; ++i) ss += double(x[i]) * x[i];
@@ -141,6 +148,17 @@ struct Qwen4Engine::Impl {
         QsaW qsa;
         MoeW moe;
     };
+    // blk.40 MTP block + nextn.* projection/head weights. The MTP block is a
+    // single non-recurrent QSA layer (recurrent_layers[40]=false, kpool=4) with
+    // its own private KV/indexer state; it is never part of the trunk loop.
+    struct MtpW {
+        bool ok = false;
+        LayerW layer;
+        const Tensor * eh_proj = nullptr; // [2*hidden=4096 in, hidden=2048 out]
+        const float * enorm = nullptr;    // [hidden]
+        const float * hnorm = nullptr;    // [hc*hidden=8192], one RMS over all streams
+        HcW head;                         // nextn.hc_head_{norm,down,up}
+    };
     struct GdnState {
         std::vector<float> conv_hist; // [conv_channels][conv_k-1]
         std::vector<float> ssm;       // [32][128][128] (row-major transposed state M[j][i])
@@ -163,6 +181,16 @@ struct Qwen4Engine::Impl {
     std::vector<LayerW> layers;
     std::vector<GdnState> gdn_states;
     std::vector<QsaState> qsa_states;
+
+    // ---- MTP (blk.40) draft state ----
+    MtpW mtp;
+    QsaState mtp_qsa;                 // private QSA KV + indexer cache for blk.40
+    int mtp_pos = 0;                  // number of MTP KV cells / next position
+    std::vector<float> mtp_h;         // last MTP h_next residual (hc_dim)
+    std::vector<float> mtp_logits;    // latest draft logits (vocab)
+    // Trunk post-layer residual (pre output-HC-head) for every processed token,
+    // used to seed the MTP cache and as the boundary h input. Index == position.
+    std::vector<std::vector<float>> trunk_res_hist;
 
     // PLE weights / metadata.
     const Tensor * tok_embd = nullptr;
@@ -333,6 +361,7 @@ struct Qwen4Engine::Impl {
         if (dd && *dd) { dump_enabled = true; dump_dir = dd; }
         parse_config();
         bind_weights();
+        bind_mtp();
         reset_state();
         if (use_gpu) init_gpu();
     }
@@ -842,6 +871,72 @@ struct Qwen4Engine::Impl {
         output_weight = &need(model, "output.weight");
     }
 
+    // Bind the single MTP block (blk.40) and its nextn.* projection/head.
+    // Structural mirror of the trunk non-recurrent (QSA) layer binding.
+    void bind_mtp() {
+        const int il = cfg.n_layer; // 40
+        const std::string p = "blk." + std::to_string(il) + ".";
+        if (!model.find_tensor(p + "attn_q.weight") ||
+            !model.find_tensor(p + "nextn.eh_proj.weight")) {
+            if (verbose)
+                std::fprintf(stderr, "[engine] MTP blk.%d/nextn.* absent; MTP disabled\n", il);
+            return;
+        }
+        MtpW & M = mtp;
+        M.ok = true;
+        LayerW & L = M.layer;
+        L.recr = false;
+        L.gdn_idx = -1;
+        L.qsa_idx = -1;
+
+        L.hc_attn.norm = (const float *)need(model, p + "hc_attn_norm.weight").data;
+        L.hc_attn.down_inject = &need(model, p + "hc_attn_down_inject.weight");
+        L.hc_attn.up = &need(model, p + "hc_attn_up.weight");
+        L.hc_ffn.norm = (const float *)need(model, p + "hc_ffn_norm.weight").data;
+        L.hc_ffn.down_inject = &need(model, p + "hc_ffn_down_inject.weight");
+        L.hc_ffn.up = &need(model, p + "hc_ffn_up.weight");
+
+        L.qsa.wq = &need(model, p + "attn_q.weight");
+        L.qsa.wk = &need(model, p + "attn_k.weight");
+        L.qsa.wv = &need(model, p + "attn_v.weight");
+        L.qsa.wo = &need(model, p + "attn_output.weight");
+        L.qsa.q_norm = (const float *)need(model, p + "attn_q_norm.weight").data;
+        L.qsa.k_norm = (const float *)need(model, p + "attn_k_norm.weight").data;
+        L.qsa.kpool = cfg.compress_ratio; // compress_ratios[40] = 4
+        {
+            const std::string iq = p + "indexer.q_proj.weight";
+            const std::string ik = p + "indexer.k_proj.weight";
+            if (model.find_tensor(iq) && model.find_tensor(ik)) {
+                L.qsa.idx_q = model.find_tensor(iq);
+                L.qsa.idx_k = model.find_tensor(ik);
+                const Tensor * qn = model.find_tensor(p + "indexer.q_norm.weight");
+                const Tensor * kn = model.find_tensor(p + "indexer.k_norm.weight");
+                L.qsa.idx_q_norm = qn ? (const float *)qn->data : nullptr;
+                L.qsa.idx_k_norm = kn ? (const float *)kn->data : nullptr;
+            }
+        }
+
+        L.moe.router = &need(model, p + "ffn_gate_inp.weight");
+        L.moe.shexp_gate_inp = (const float *)need(model, p + "ffn_gate_inp_shexp.weight").data;
+        L.moe.gate_shexp = &need(model, p + "ffn_gate_shexp.weight");
+        L.moe.up_shexp = &need(model, p + "ffn_up_shexp.weight");
+        L.moe.down_shexp = &need(model, p + "ffn_down_shexp.weight");
+        L.moe.gate_exps = &need(model, p + "ffn_gate_exps.weight");
+        L.moe.up_exps = &need(model, p + "ffn_up_exps.weight");
+        L.moe.down_exps = &need(model, p + "ffn_down_exps.weight");
+
+        M.eh_proj = &need(model, p + "nextn.eh_proj.weight");
+        M.enorm = (const float *)need(model, p + "nextn.enorm.weight").data;
+        M.hnorm = (const float *)need(model, p + "nextn.hnorm.weight").data;
+        M.head.norm = (const float *)need(model, p + "nextn.hc_head_norm.weight").data;
+        M.head.head_down = &need(model, p + "nextn.hc_head_down.weight");
+        M.head.up = &need(model, p + "nextn.hc_head_up.weight");
+        M.head.down_inject = nullptr;
+        if (verbose)
+            std::fprintf(stderr, "[engine] MTP blk.%d + nextn.* bound (QSA kpool=%d)\n", il,
+                         L.qsa.kpool);
+    }
+
     void reset_state() {
         for (auto & g : gdn_states) {
             g.conv_hist.assign((size_t)gdn_conv_channels() * (cfg.ssm_conv_k - 1), 0.0f);
@@ -861,6 +956,11 @@ struct Qwen4Engine::Impl {
         history.clear();
         pos = 0;
         logits.clear();
+        trunk_res_hist.clear();
+        mtp_qsa = QsaState{};
+        mtp_pos = 0;
+        mtp_h.clear();
+        mtp_logits.clear();
     }
 
     void matvec_raw(const uint8_t * base, GgufType type, uint64_t cols, uint64_t rows,
@@ -1129,14 +1229,13 @@ struct Qwen4Engine::Impl {
         return out;
     }
 
-    std::vector<float> qsa_forward(const LayerW & L, int il) {
-        QsaState & st = qsa_states[(size_t)L.qsa_idx];
+    std::vector<float> qsa_forward(const LayerW & L, QsaState & st, int position, int il) {
         const int hd = cfg.head_dim;
         const int nq = cfg.n_heads;
         const int nkv = cfg.n_kv_heads;
         const int kv_dim = nkv * hd;
         const int q_dim = nq * hd;
-        if ((int)(st.k_cache.size() / (size_t)kv_dim) != pos) {
+        if ((int)(st.k_cache.size() / (size_t)kv_dim) != position) {
             throw std::runtime_error("QSA KV cache out of sync with position");
         }
         std::vector<float> qpacked((size_t)(q_dim * 2));
@@ -1149,16 +1248,16 @@ struct Qwen4Engine::Impl {
         for (int h = 0; h < nq; ++h) {
             float * q = qpacked.data() + (size_t)h * (2 * hd);
             rmsnorm_inplace(q, L.qsa.q_norm, hd, cfg.rms_eps);
-            rope_partial(q, hd, pos, cfg.rope_dim, cfg.rope_base);
+            rope_partial(q, hd, position, cfg.rope_dim, cfg.rope_base);
         }
         for (int h = 0; h < nkv; ++h) {
             float * k = kcur.data() + (size_t)h * hd;
             rmsnorm_inplace(k, L.qsa.k_norm, hd, cfg.rms_eps);
-            rope_partial(k, hd, pos, cfg.rope_dim, cfg.rope_base);
+            rope_partial(k, hd, position, cfg.rope_dim, cfg.rope_base);
         }
         st.k_cache.insert(st.k_cache.end(), kcur.begin(), kcur.end());
         st.v_cache.insert(st.v_cache.end(), vcur.begin(), vcur.end());
-        const int n = pos + 1;
+        const int n = position + 1;
 
         // ---- QSA block indexer: score compressed blocks and select cells ----
         // At n <= indexer_top_k every complete block is selected and the cell
@@ -1189,7 +1288,7 @@ struct Qwen4Engine::Impl {
             for (int h = 0; h < inh; ++h) {
                 float * qh = iq.data() + (size_t)h * idim;
                 idx_rmsnorm(qh, L.qsa.idx_q_norm, idim, cfg.rms_eps);
-                idx_rope(qh, idim, pos, cfg.rope_dim, cfg.rope_base);
+                idx_rope(qh, idim, position, cfg.rope_dim, cfg.rope_base);
             }
             std::vector<float> scores;
             const float iscale = 1.0f / std::sqrt(float(idim));
@@ -1397,7 +1496,9 @@ struct Qwen4Engine::Impl {
 
             hc_mix(res, L.hc_attn, inject, "attn", il);
             cur_ = mixed_;
-            std::vector<float> block = L.recr ? gdn_forward(L, il) : qsa_forward(L, il);
+            std::vector<float> block = L.recr
+                ? gdn_forward(L, il)
+                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il);
             hc_combine(res, block, inject);
 
             hc_mix(res, L.hc_ffn, inject, "ffn", il);
@@ -1406,6 +1507,10 @@ struct Qwen4Engine::Impl {
             hc_combine(res, block, inject);
         }
         end_token_experts();
+
+        // h_nextn source for MTP: wide HC residual after the final trunk layer,
+        // before the output HC head. Indexed by the position just processed.
+        trunk_res_hist.push_back(res);
 
         HcW head;
         head.norm = head_norm;
@@ -1431,6 +1536,279 @@ struct Qwen4Engine::Impl {
         return logits;
     }
 
+    // ---------------- MTP speculative decoding (blk.40 + nextn.*) ----------------
+
+    // Complete rollback surface for the authoritative target. Expert slot cache
+    // / GPU copy events are intentionally NOT snapshotted: they are a rebuildable
+    // residency layer and are numerically transparent (CPU fallback equals slot
+    // GEMV), so rolling back token state must not invalidate slot bookkeeping.
+    struct TargetSnapshot {
+        std::vector<GdnState> gdn;
+        std::vector<QsaState> qsa;
+        std::vector<float> ple_hist;
+        std::vector<int> history;
+        std::vector<float> logits;
+        int pos = 0;
+        std::vector<std::vector<float>> res_hist;
+    };
+
+    TargetSnapshot snapshot_target() const {
+        TargetSnapshot s;
+        s.gdn = gdn_states;
+        s.qsa = qsa_states;
+        s.ple_hist = ple_hist;
+        s.history = history;
+        s.logits = logits;
+        s.pos = pos;
+        s.res_hist = trunk_res_hist;
+        return s;
+    }
+
+    void restore_target(const TargetSnapshot & s) {
+        gdn_states = s.gdn;
+        qsa_states = s.qsa;
+        ple_hist = s.ple_hist;
+        history = s.history;
+        logits = s.logits;
+        pos = s.pos;
+        trunk_res_hist = s.res_hist;
+    }
+
+    // One blk.40 MTP step. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
+    // the trunk post-layer residual for the boundary call, or the previous MTP
+    // h_next residual for autoregressive draft calls. Returns draft logits.
+    const std::vector<float> & mtp_run(int token_id, const std::vector<float> & h_in) {
+        const int H = cfg.hidden;
+        const int HC = hc_dim;
+
+        std::vector<float> emb((size_t)H);
+        dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
+                      (size_t)H, emb.data());
+        std::vector<float> e_norm((size_t)H);
+        rmsnorm(emb.data(), mtp.enorm, H, cfg.rms_eps, e_norm.data());
+
+        // nextn.hnorm is one RMS over the full 8192-wide HC residual, then the
+        // result is viewed as hc=4 streams of hidden=2048.
+        std::vector<float> h_norm((size_t)HC);
+        rmsnorm(h_in.data(), mtp.hnorm, HC, cfg.rms_eps, h_norm.data());
+
+        // Per stream: eh_in = concat(e_norm[H], h_norm_c[H]) (2H=4096), then
+        // eh_proj [4096,2048] -> one 2048 residual slice. Layout matches the
+        // ggml concat+reshape: four contiguous 4096 blocks, block c = [e;h_c].
+        std::vector<float> res_hc((size_t)HC);
+        std::vector<float> eh((size_t)(2 * H));
+        std::vector<float> proj((size_t)H);
+        for (int c = 0; c < cfg.hc; ++c) {
+            std::memcpy(eh.data(), e_norm.data(), (size_t)H * sizeof(float));
+            std::memcpy(eh.data() + H, h_norm.data() + (size_t)c * H,
+                        (size_t)H * sizeof(float));
+            matvec(*mtp.eh_proj, eh.data(), proj.data());
+            std::memcpy(res_hc.data() + (size_t)c * H, proj.data(),
+                        (size_t)H * sizeof(float));
+        }
+
+        // Full blk.40 block: HC-attn -> QSA (private cache) -> HC-FFN -> MoE.
+        // No PLE and no GDN in the MTP graph (mirrors llama.cpp graph_mtp).
+        std::vector<float> inject;
+        hc_mix(res_hc, mtp.layer.hc_attn, inject, "mtp_attn", 40);
+        cur_ = mixed_;
+        std::vector<float> block = qsa_forward(mtp.layer, mtp_qsa, mtp_pos, 40);
+        hc_combine(res_hc, block, inject);
+
+        hc_mix(res_hc, mtp.layer.hc_ffn, inject, "mtp_ffn", 40);
+        cur_ = mixed_;
+        block = moe_forward(mtp.layer, 40); // il=40 => CPU experts (not slot-managed)
+        hc_combine(res_hc, block, inject);
+
+        mtp_h = res_hc;
+        ++mtp_pos;
+
+        // nextn HC head (same structure as the trunk output head), then the
+        // shared lm_head output.weight.
+        hc_mix(res_hc, mtp.head, inject, "mtp_head", 40); // result in mixed_
+        mtp_logits.resize(output_weight->rows());
+        matvec(*output_weight, mixed_.data(), mtp_logits.data());
+        return mtp_logits;
+    }
+
+    // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
+    // speculative suffix on rollback; replays missing prefix positions using the
+    // stored trunk residuals (the graph_mtp "prefill with target h" semantics).
+    uint64_t mtp_seed_to(int target_len) {
+        const int kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const int idim = cfg.indexer_head_dim;
+        const int kp = mtp.layer.qsa.kpool > 0 ? mtp.layer.qsa.kpool : cfg.compress_ratio;
+        uint64_t seeded = 0;
+        if (mtp_pos > target_len) {
+            mtp_qsa.k_cache.resize((size_t)target_len * kv_dim);
+            mtp_qsa.v_cache.resize((size_t)target_len * kv_dim);
+            mtp_qsa.idx_raw.resize((size_t)target_len * idim);
+            mtp_qsa.idx_pools.resize((size_t)(target_len / kp) * idim);
+            mtp_pos = target_len;
+        }
+        while (mtp_pos < target_len) {
+            const int i = mtp_pos;
+            mtp_run(history[(size_t)i], trunk_res_hist[(size_t)i]);
+            ++seeded;
+        }
+        return seeded;
+    }
+
+    std::vector<int> generate_greedy_mtp(const std::vector<int> & prompt_ids,
+                                         int max_tokens, int D, MtpStats * st) {
+        const auto wall0 = std::chrono::steady_clock::now();
+        std::vector<int> out;
+
+        // Fallback: no MTP weights -> plain authoritative greedy loop.
+        if (!mtp.ok) {
+            for (int id : prompt_ids) forward(id);
+            while ((int)out.size() < max_tokens) {
+                int nx = argmax_vec(logits);
+                if (nx == tok.eos_id()) break;
+                out.push_back(nx);
+                if ((int)out.size() < max_tokens) forward(nx);
+            }
+            if (st) {
+                st->enabled = 0;
+                st->final_pos = pos;
+                st->total_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - wall0).count();
+            }
+            return out;
+        }
+
+        D = std::max(1, D);
+        uint64_t mtp_fwd = 0, tgt_fwd = 0, seed_fwd = 0;
+        double mtp_ms = 0.0, tgt_ms = 0.0;
+        uint64_t proposed = 0, accepted = 0;
+        int rounds = 0;
+
+        auto now_ms = []() {
+            return std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+
+        for (int id : prompt_ids) {
+            const double a = now_ms();
+            forward(id);
+            tgt_ms += now_ms() - a;
+            ++tgt_fwd;
+        }
+
+        const int eos = tok.eos_id();
+        while ((int)out.size() < max_tokens) {
+            ++rounds;
+            const int y0 = argmax_vec(logits);
+
+            // Align MTP cache to the prefix excluding the last processed token;
+            // the boundary MTP call below re-processes that token with trunk h.
+            {
+                const double a = now_ms();
+                seed_fwd += mtp_seed_to(pos - 1);
+                mtp_ms += now_ms() - a;
+            }
+
+            // Boundary call: last processed token + its trunk residual -> m0.
+            {
+                const double a = now_ms();
+                mtp_run(history[(size_t)(pos - 1)], trunk_res_hist[(size_t)(pos - 1)]);
+                ++mtp_fwd;
+                mtp_ms += now_ms() - a;
+            }
+
+            // Autoregressive draft chain: feed y0 then each draft, feeding back
+            // the previous MTP h_next. Produces d1..dD (predictions for the next
+            // D positions after y0).
+            std::vector<int> drafts;
+            drafts.reserve((size_t)D);
+            int feed = y0;
+            for (int j = 0; j < D; ++j) {
+                const double a = now_ms();
+                const std::vector<float> & lg = mtp_run(feed, mtp_h);
+                ++mtp_fwd;
+                mtp_ms += now_ms() - a;
+                const int d = argmax_vec(lg);
+                drafts.push_back(d);
+                feed = d;
+            }
+
+            // Transactional target verification. Over-feed the candidate block
+            // (f0=y0, f1=d1, ..., f_{D-1}=d_{D-1}), snapshot before every feed,
+            // then restore to the accepted-prefix boundary and commit its last
+            // token with one authoritative forward.
+            std::vector<TargetSnapshot> snaps;
+            snaps.reserve((size_t)D);
+            snaps.push_back(snapshot_target());
+            std::vector<int> outs;
+            outs.reserve((size_t)D);
+            int feed_tok = y0;
+            for (int j = 1; j <= D; ++j) {
+                if (j >= 2) snaps.push_back(snapshot_target()); // S_{j-1} before f_{j-1}
+                const double a = now_ms();
+                const std::vector<float> & lg = forward(feed_tok);
+                ++tgt_fwd;
+                tgt_ms += now_ms() - a;
+                outs.push_back(argmax_vec(lg));
+                if (j < D) feed_tok = drafts[(size_t)(j - 1)];
+            }
+
+            int a = 0;
+            for (int j = 1; j <= D; ++j) {
+                if (outs[(size_t)(j - 1)] == drafts[(size_t)(j - 1)]) ++a;
+                else break;
+            }
+            proposed += (uint64_t)D;
+            accepted += (uint64_t)a;
+
+            if (a < D) restore_target(snaps[(size_t)a]);
+            // a == D: current target state is already after all D verification feeds.
+            const int pending = argmax_vec(logits);
+            {
+                const double t = now_ms();
+                forward(pending);
+                ++tgt_fwd;
+                tgt_ms += now_ms() - t;
+            }
+
+            out.push_back(y0);
+            for (int j = 1; j <= a; ++j) out.push_back(drafts[(size_t)(j - 1)]);
+
+            bool hit_eos = false;
+            for (int id : out)
+                if (id == eos) { hit_eos = true; break; }
+            if (hit_eos) {
+                std::vector<int> clean;
+                for (int id : out) {
+                    if (id == eos) break;
+                    clean.push_back(id);
+                }
+                out.swap(clean);
+                break;
+            }
+        }
+
+        if ((int)out.size() > max_tokens) out.resize(max_tokens);
+        const double total_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - wall0).count();
+
+        if (st) {
+            st->enabled = 1;
+            st->draft_d = D;
+            st->rounds = rounds;
+            st->drafts_proposed = proposed;
+            st->drafts_accepted = accepted;
+            st->acceptance_rate = proposed ? double(accepted) / double(proposed) : 0.0;
+            st->mtp_forwards = mtp_fwd;
+            st->target_forwards = tgt_fwd;
+            st->seed_forwards = seed_fwd;
+            st->mtp_ms = mtp_ms;
+            st->target_ms = tgt_ms;
+            st->total_ms = total_ms;
+            st->final_pos = pos;
+        }
+        return out;
+    }
+
     std::vector<float> cur_;
     std::vector<float> mixed_;
 };
@@ -1447,6 +1825,12 @@ const Qwen4Config & Qwen4Engine::config() const { return impl_->cfg; }
 void Qwen4Engine::reset() { impl_->reset_state(); }
 
 const std::vector<float> & Qwen4Engine::forward(int token_id) { return impl_->forward(token_id); }
+
+std::vector<int> Qwen4Engine::generate_greedy_mtp(const std::vector<int> & prompt_ids,
+                                                  int max_tokens, int draft_d,
+                                                  MtpStats * stats) {
+    return impl_->generate_greedy_mtp(prompt_ids, max_tokens, draft_d, stats);
+}
 
 int Qwen4Engine::seq_len() const { return impl_->pos; }
 

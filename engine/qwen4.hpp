@@ -15,6 +15,24 @@ namespace si {
 
 using ExpertPredictionMap = std::map<int, std::vector<uint16_t>>;
 
+// Telemetry for the greedy MTP speculative-decoding path (blk.40 + nextn.*).
+// The target trunk remains authoritative; MTP only proposes drafts.
+struct MtpStats {
+    int enabled = 0;
+    int draft_d = 0;
+    int rounds = 0;
+    uint64_t drafts_proposed = 0;
+    uint64_t drafts_accepted = 0;
+    uint64_t mtp_forwards = 0;     // blk.40 draft forwards (incl. boundary call)
+    uint64_t target_forwards = 0;  // trunk forwards during verification + commit
+    uint64_t seed_forwards = 0;    // one-time / alignment MTP prefix replays
+    double acceptance_rate = 0.0;  // accepted drafts / proposed drafts
+    double total_ms = 0.0;
+    double mtp_ms = 0.0;
+    double target_ms = 0.0;
+    int final_pos = 0;
+};
+
 struct Qwen4Config {
     int n_layer = 40;           // trunk layers (MTP layer 40 excluded)
     int hidden = 2048;
@@ -59,6 +77,14 @@ public:
     // Process one token at the next sequence position and return its full logits.
     const std::vector<float> & forward(int token_id);
     int seq_len() const;
+
+    // Greedy speculative decoding with the blk.40 MTP head. The trunk target
+    // is authoritative: drafts are verified and the target state is snapshotted
+    // / restored to the accepted prefix. Returns the generated token ids
+    // (prompt excluded), identical to the non-MTP greedy path.
+    std::vector<int> generate_greedy_mtp(const std::vector<int> & prompt_ids,
+                                        int max_tokens, int draft_d,
+                                        MtpStats * stats = nullptr);
 
     // Dynamic expert slot-cache / QSA indexer telemetry (JSON).
     std::string expert_stats_json() const;

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <system_error>
 #include <string>
 #include <vector>
@@ -20,7 +21,8 @@ static void usage() {
     std::fprintf(stderr,
         "Usage: shallow-infra-engine --model-dir DIR --prompt TEXT [--max-tokens N] [--threads T]\n"
         "                           [--ids id1,id2,...] [--verbose] [--temp F]\n"
-        "                           [--once] [--logits-out FILE] [--gpu]\n");
+        "                           [--once] [--logits-out FILE] [--gpu]\n"
+        "                           [--mtp D] [--mtp-stats-out FILE]\n");
 }
 
 static int argmax(const std::vector<float> & v) {
@@ -53,6 +55,8 @@ int main(int argc, char ** argv) {
     bool once = false;
     bool use_gpu = false;
     float temp = 0.0f;
+    int mtp_d = 0;
+    std::string mtp_stats_out;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -71,6 +75,8 @@ int main(int argc, char ** argv) {
         else if (a == "--verbose") verbose = true;
         else if (a == "--once") once = true;
         else if (a == "--gpu") use_gpu = true;
+        else if (a == "--mtp") mtp_d = std::stoi(next());
+        else if (a == "--mtp-stats-out") mtp_stats_out = next();
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -122,6 +128,55 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "[engine] prompt_ids:");
         for (int id : prompt_ids) std::fprintf(stderr, " %d", id);
         std::fprintf(stderr, "\n");
+    }
+
+    if (mtp_d > 0) {
+        // Greedy MTP speculative path (target authoritative; private MTP state).
+        MtpStats mst;
+        const auto tg0 = std::chrono::steady_clock::now();
+        std::vector<int> generated =
+            engine.generate_greedy_mtp(prompt_ids, max_tokens, mtp_d, &mst);
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - tg0).count();
+        for (int id : generated) {
+            std::string text = tok.token_text(id);
+            std::fwrite(text.data(), 1, text.size(), stdout);
+        }
+        std::printf("\n");
+        std::fprintf(stderr, "[mtp] ids:");
+        for (int id : generated) std::fprintf(stderr, " %d", id);
+        std::fprintf(stderr, "\n");
+
+        char num[1024];
+        std::string js = "{\"mtp\":{";
+        std::snprintf(num, sizeof(num),
+            "\"enabled\":%d,\"D\":%d,\"rounds\":%d,"
+            "\"drafts_proposed\":%llu,\"drafts_accepted\":%llu,\"acceptance_rate\":%.6f,"
+            "\"mtp_forwards\":%llu,\"target_forwards\":%llu,\"seed_forwards\":%llu,"
+            "\"mtp_ms\":%.1f,\"target_ms\":%.1f,\"total_ms\":%.1f,\"wall_ms\":%.1f,"
+            "\"final_pos\":%d,\"ids\":[",
+            mst.enabled, mst.draft_d, mst.rounds,
+            (unsigned long long)mst.drafts_proposed,
+            (unsigned long long)mst.drafts_accepted, mst.acceptance_rate,
+            (unsigned long long)mst.mtp_forwards,
+            (unsigned long long)mst.target_forwards,
+            (unsigned long long)mst.seed_forwards,
+            mst.mtp_ms, mst.target_ms, mst.total_ms, wall_ms, mst.final_pos);
+        js += num;
+        for (size_t i = 0; i < generated.size(); ++i) {
+            if (i) js += ",";
+            js += std::to_string(generated[i]);
+        }
+        js += "]},";
+        js += "\"expert\":" + engine.expert_stats_json() +
+              ",\"qsa\":" + engine.qsa_stats_json() + "}\n";
+        std::fprintf(stderr, "[mtp] stats %s", js.c_str());
+        const std::string out_path = !mtp_stats_out.empty() ? mtp_stats_out : stats_out;
+        if (!out_path.empty()) {
+            std::ofstream f(out_path, std::ios::trunc);
+            f << js;
+        }
+        return 0;
     }
 
     const std::vector<float> * last_logits = nullptr;
