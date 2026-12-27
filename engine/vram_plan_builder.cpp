@@ -228,6 +228,11 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
     }
 
     // --- 8. Expert slots per MoE layer -------------------------------------
+    size_t sum_kv_page_bytes = 0;
+    for (int layer : result.layout.attention_layers) {
+        const LayerLayout * ll = result.layout.find(layer);
+        if (ll) sum_kv_page_bytes += ll->kv_page_bytes;
+    }
     int expert_slots = params.expert_slots_per_layer;
     size_t expert_total = 0;
     if (expert_slots > 0) {
@@ -241,9 +246,29 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
         }
     } else {
         size_t expert_budget = params.expert_pool_budget_bytes;
-        if (expert_budget == 0)
-            expert_budget = std::min(remaining * 45 / 100,
-                                     static_cast<size_t>(8) * kGiB);
+        if (expert_budget == 0) {
+            // W7-02: size the automatic expert tier from what is actually
+            // left after the explicitly-requested KV pages and a 768 MiB
+            // workspace/compat reserve (still capped at 8 GiB), instead of
+            // blindly taking 45% of `remaining`.  On the 16 GB MI50 that 45%
+            // rule stopped at 72 slots (6.1 GiB) even though 96 slots (8 GiB)
+            // fit and eliminated ~95% of evictions in the W7 sweep.  When KV
+            // is left automatic (kv_pages_per_layer == 0) the legacy 45% rule
+            // still applies so KV still gets the majority of what is left.
+            if (params.kv_pages_per_layer > 0 && sum_kv_page_bytes > 0) {
+                const size_t kv_known =
+                    static_cast<size_t>(params.kv_pages_per_layer) * sum_kv_page_bytes;
+                const size_t compat_reserve = 768ULL * 1024ULL * 1024ULL;
+                const size_t avail =
+                    remaining > kv_known + compat_reserve
+                        ? remaining - kv_known - compat_reserve
+                        : 0;
+                expert_budget = std::min<size_t>(avail, static_cast<size_t>(8) * kGiB);
+            }
+            if (expert_budget == 0)
+                expert_budget = std::min(remaining * 45 / 100,
+                                         static_cast<size_t>(8) * kGiB);
+        }
         if (sum_expert_slot_total == 0) {
             expert_slots = 0;
         } else {
@@ -263,11 +288,6 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
     result.expert_slots_per_layer = expert_slots;
 
     // --- 9. KV pages per attention layer ----------------------------------
-    size_t sum_kv_page_bytes = 0;
-    for (int layer : result.layout.attention_layers) {
-        const LayerLayout * ll = result.layout.find(layer);
-        if (ll) sum_kv_page_bytes += ll->kv_page_bytes;
-    }
     int kv_pages = params.kv_pages_per_layer;
     size_t kv_total = 0;
     if (sum_kv_page_bytes > 0) {

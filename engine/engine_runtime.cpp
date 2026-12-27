@@ -353,13 +353,28 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
     if (options_.kv_pages_per_layer <= 0) {
         options_.kv_pages_per_layer = std::max(2, 2 * plan_.layout.max_logical_pages);
     }
+    // Expert slot count: 0 keeps the VramPlanBuilder automatic budget
+    // (min(remaining * 45%, 8 GiB) spread over all MoE layers).  The previous
+    // forced max(top_k*2, 4) = 16 slots/layer threw that budget away and pinned
+    // the whole expert tier at ~1.25 GiB while a mostly-idle compat workspace
+    // held 5.66 GiB; the W7 audit measured 54% demand hit rate and 6.1 GiB of
+    // expert H2D traffic per 20 forwards as a direct result.  SI_W5_EXPERT_SLOTS
+    // remains as an explicit sweep/test override.
     if (options_.expert_slots_per_layer <= 0 && !plan_.layout.moe_layers.empty()) {
-        options_.expert_slots_per_layer = std::max(spec_.moe.top_k * 2, 4);
+        const char * env_slots = std::getenv("SI_W5_EXPERT_SLOTS");
+        if (env_slots != nullptr) {
+            char * end = nullptr;
+            const long n = std::strtol(env_slots, &end, 10);
+            if (end != env_slots && *end == '\0' && n > 0)
+                options_.expert_slots_per_layer = static_cast<int>(n);
+        }
     }
-    // The builder consumed the original zero override; mutate the result and
-    // rebuild once so PageManager/ExpertCache geometry and pool counts agree.
+    // Rebuild once when an explicit override (CLI/env) disagrees with the
+    // builder's automatic choice, so PageManager/ExpertCache geometry and pool
+    // counts agree.  An automatic (0) request needs no rebuild.
     if (plan_.kv_pages_per_layer != options_.kv_pages_per_layer ||
-        plan_.expert_slots_per_layer != options_.expert_slots_per_layer) {
+        (options_.expert_slots_per_layer > 0 &&
+         plan_.expert_slots_per_layer != options_.expert_slots_per_layer)) {
         params.kv_pages_per_layer = options_.kv_pages_per_layer;
         params.expert_slots_per_layer = options_.expert_slots_per_layer;
         params.expert_w_type = options_.expert_w_type > 0
@@ -405,7 +420,11 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                                ? static_cast<size_t>(mb) * 1024ULL * 1024ULL
                                : 0;
         } else {
-            compat_bytes = std::min<size_t>(6ULL * 1024ULL * 1024ULL * 1024ULL,
+            // The chain's compatibility arena only holds transient activation
+            // slots (measured < 200 MiB live).  Hoarding half of the remaining
+            // VRAM here starved the expert tier; keep a 512 MiB default with
+            // 2.5x headroom and let SI_W5_COMPAT_WORKSPACE_MB grow it.
+            compat_bytes = std::min<size_t>(512ULL * 1024ULL * 1024ULL,
                                             room * 5 / 10);
         }
     }
