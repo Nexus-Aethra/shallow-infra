@@ -135,6 +135,7 @@ ENGINE_OBJS=(
   ${VM_OBJS[@]+"${VM_OBJS[@]}"}
   gpu_qsa_indexer.cpp
   gpu_qsa_attention.cpp
+  gpu_matmul_ops.cpp
   model_spec.cpp
 )
 LINKFLAGS=(

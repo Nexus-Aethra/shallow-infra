@@ -21,8 +21,9 @@ fi
 echo "==> Building gfx906 helper library"
 bash "$PLUGIN_DIR/build_hip_gfx906.sh" "$HIP_DIR"
 
-echo "==> Compiling frozen gpu_hip.cpp object"
-hipcc -O3 -fPIC -std=c++17 -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" \
+echo "==> Compiling frozen gpu_hip.cpp object (thin C ABI + si::memory wrapper)"
+g++ -O3 -fPIC -std=c++17 \
+  -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
   -c "$ENGINE_DIR/gpu_hip.cpp" -o "$BUILD_DIR/gpu_hip.o"
 
 ENGINE_SRCS=(
@@ -30,6 +31,9 @@ ENGINE_SRCS=(
   "$ENGINE_DIR/gpu_gdn.cpp"
   "$ENGINE_DIR/gpu_moe_ops.cpp"
   "$ENGINE_DIR/gpu_ple.cpp"
+  "$ENGINE_DIR/gpu_matmul_ops.cpp"
+  "$ENGINE_DIR/model_spec.cpp"
+  "$ROOT_DIR/memory/src/vram_manager.cpp"
 )
 
 TESTS=(test_gpu_vec test_gpu_gdn test_gpu_moe test_gpu_ple)
@@ -38,7 +42,7 @@ BINARIES=()
 for test_name in "${TESTS[@]}"; do
   echo "==> Linking $test_name"
   g++ -O2 -std=c++17 -Wall -Wextra \
-    -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" \
+    -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
     "$ENGINE_DIR/tests/$test_name.cpp" \
     "${ENGINE_SRCS[@]}" "$BUILD_DIR/gpu_hip.o" \
     -L"$HIP_DIR" -lshallow_infra_hip_gfx906 \

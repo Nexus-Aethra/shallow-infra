@@ -66,8 +66,8 @@ echo "[1/3] compiling qwen4.cpp"
 "$CXX" "${CPPFLAGS_COMMON[@]}" -march=native -funroll-loops -Wall -Wextra \
   -c "$ENGINE/qwen4.cpp" -o "$OBJ_DIR/qwen4.o"
 
-echo "[2/3] compiling gpu_hip.cpp"
-"$HIPCC" -O3 -fPIC -fvisibility=hidden -std=c++17 -I"$ENGINE" \
+echo "[2/3] compiling gpu_hip.cpp (thin C ABI + si::memory wrapper)"
+"$CXX" "${CPPFLAGS_COMMON[@]}" -Wall -Wextra \
   -c "$ENGINE/gpu_hip.cpp" -o "$OBJ_DIR/gpu_hip.o"
 
 # --- Plugin entry + link ----------------------------------------------------
