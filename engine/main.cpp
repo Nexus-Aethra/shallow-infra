@@ -23,7 +23,9 @@ static void usage() {
         "Usage: shallow-infra-engine --model-dir DIR --prompt TEXT [--max-tokens N] [--threads T]\n"
         "                           [--ids id1,id2,...] [--ids-file FILE] [--verbose] [--temp F]\n"
         "                           [--once] [--logits-out FILE] [--gpu]\n"
-        "                           [--mtp D] [--mtp-stats-out FILE]\n");
+        "                           [--mtp D] [--mtp-stats-out FILE]\n"
+        "                           [--mtp-gpu|--mtp-gpu-auto|--mtp-cpu]\n"
+        "                           (SI_MTP_GPU=1|auto|0|ab; ab dumps CPU/GPU alignment)\n");
 }
 
 static int argmax(const std::vector<float> & v) {
@@ -89,6 +91,9 @@ int main(int argc, char ** argv) {
                 mtp_d = 1;
         }
         else if (a == "--mtp-stats-out") mtp_stats_out = next();
+        else if (a == "--mtp-gpu") setenv("SI_MTP_GPU", "1", 1);
+        else if (a == "--mtp-gpu-auto") setenv("SI_MTP_GPU", "auto", 1);
+        else if (a == "--mtp-cpu") setenv("SI_MTP_GPU", "0", 1);
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -229,14 +234,15 @@ int main(int argc, char ** argv) {
             "\"drafts_proposed\":%llu,\"drafts_accepted\":%llu,\"acceptance_rate\":%.6f,"
             "\"mtp_forwards\":%llu,\"target_forwards\":%llu,\"seed_forwards\":%llu,"
             "\"mtp_ms\":%.1f,\"target_ms\":%.1f,\"total_ms\":%.1f,\"wall_ms\":%.1f,"
-            "\"final_pos\":%d,\"ids\":[",
+            "\"final_pos\":%d,\"gpu_enabled\":%d,\"gpu_forwards\":%llu,\"ids\":[",
             mst.enabled, mst.draft_d, mst.rounds,
             (unsigned long long)mst.drafts_proposed,
             (unsigned long long)mst.drafts_accepted, mst.acceptance_rate,
             (unsigned long long)mst.mtp_forwards,
             (unsigned long long)mst.target_forwards,
             (unsigned long long)mst.seed_forwards,
-            mst.mtp_ms, mst.target_ms, mst.total_ms, wall_ms, mst.final_pos);
+            mst.mtp_ms, mst.target_ms, mst.total_ms, wall_ms, mst.final_pos,
+            mst.gpu_enabled, (unsigned long long)mst.gpu_forwards);
         js += num;
         for (size_t i = 0; i < generated.size(); ++i) {
             if (i) js += ",";

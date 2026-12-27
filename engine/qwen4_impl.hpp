@@ -36,6 +36,8 @@
 
 namespace si {
 
+class MtpGpuAdapter;  // qwen4_mtp_gpu.hpp (GPU migration of the MTP draft block)
+
 struct Qwen4Engine::Impl {
     struct GdnW {
         const Tensor * qkv_gate = nullptr;
@@ -145,6 +147,13 @@ struct Qwen4Engine::Impl {
     std::vector<float> mtp_h;         // last MTP h_next residual (hc_dim)
 
     std::vector<float> mtp_logits;    // latest draft logits (vocab)
+
+    // Optional GPU adapter for the blk.<n_layer> private QSA/MoE draft compute.
+    // Owned via raw pointer so this header stays light; deleted in ~Impl.
+    MtpGpuAdapter * mtp_gpu = nullptr;
+    // Set permanently after an auto-mode init/step failure so later MTP calls
+    // stay on the CPU reference instead of retrying a broken adapter.
+    bool mtp_gpu_disabled = false;
 
     // Trunk post-layer residual (pre output-HC-head) for every processed token,
     // used to seed the MTP cache and as the boundary h input. Index == position.
@@ -571,10 +580,14 @@ TargetSnapshot snapshot_target () const ;
 
 void restore_target (const TargetSnapshot & s) ;
 
-// One blk.40 MTP step. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
-    // the trunk post-layer residual for the boundary call, or the previous MTP
-    // h_next residual for autoregressive draft calls. Returns draft logits.
+// One MTP draft step, dispatched to the GPU adapter (when enabled/available)
+// or the CPU reference. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
+// the trunk post-layer residual for the boundary call, or the previous MTP
+// h_next residual for autoregressive draft calls. Returns draft logits.
 const std::vector<float> & mtp_run (int token_id, const std::vector<float> & h_in) ;
+
+// CPU reference implementation (private host QSA cache + CPU experts).
+const std::vector<float> & mtp_run_cpu (int token_id, const std::vector<float> & h_in) ;
 
 // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
     // speculative suffix on rollback; replays missing prefix positions using the

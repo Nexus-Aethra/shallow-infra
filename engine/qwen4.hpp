@@ -33,6 +33,8 @@ struct MtpStats {
     double mtp_ms = 0.0;
     double target_ms = 0.0;
     int final_pos = 0;
+    int gpu_enabled = 0;       // 1 when the MTP GPU adapter stayed active
+    uint64_t gpu_forwards = 0; // successful GPU draft steps (incl. shadow/AB)
 };
 
 struct Qwen4Config {
@@ -65,6 +67,9 @@ struct Qwen4Config {
     int indexer_head_dim = 128;
     std::vector<int> compress_ratios; // per trunk layer, 0 for recurrent layers
 };
+
+class MtpGpuAdapter;  // GPU migration of the MTP draft block (qwen4_mtp_gpu.*)
+struct MtpGpuState;    // adapter pimpl state (qwen4_mtp_gpu_internal.hpp)
 
 class Qwen4Engine {
 public:
@@ -99,6 +104,8 @@ public:
     void set_expert_prediction(const ExpertPredictionMap & prediction);
 
 private:
+    friend class MtpGpuAdapter;
+    friend struct MtpGpuState;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

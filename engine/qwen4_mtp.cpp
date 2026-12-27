@@ -1,6 +1,22 @@
 #include "qwen4_impl.hpp"
+#include "qwen4_mtp_gpu.hpp"
+
+#include <cctype>
+#include <cstdlib>
 
 namespace si {
+
+// SI_MTP_GPU selection:
+//   unset / "auto" : use the GPU adapter under --gpu, fall back to CPU on error
+//   "1" / "gpu"    : strict GPU (throw on init/step failure)
+//   "0" / "cpu"    : CPU reference only (baseline behavior)
+//   "ab"           : shadow GPU per step, compare against CPU logits, CPU wins
+static std::string mtp_gpu_mode() {
+    const char * s = std::getenv("SI_MTP_GPU");
+    std::string m = s ? s : "auto";
+    for (char & c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return m;
+}
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
 
     Qwen4Engine::Impl::TargetSnapshot Qwen4Engine::Impl::snapshot_target() const {
@@ -25,12 +41,15 @@ namespace si {
         trunk_res_hist = s.res_hist;
     }
 
-    // One blk.40 MTP step. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
-    // the trunk post-layer residual for the boundary call, or the previous MTP
-    // h_next residual for autoregressive draft calls. Returns draft logits.
-    const std::vector<float> & Qwen4Engine::Impl::mtp_run(int token_id, const std::vector<float> & h_in) {
+    // CPU reference MTP step (private host QSA cache + CPU experts).  The MTP
+    // block index is cfg.n_layer (blk.<n_layer>), never hard-coded.  h_in is the
+    // hc_dim-wide hidden fed to nextn.eh_proj: the trunk post-layer residual for
+    // the boundary call, or the previous MTP h_next residual for draft calls.
+    const std::vector<float> & Qwen4Engine::Impl::mtp_run_cpu(
+            int token_id, const std::vector<float> & h_in) {
         const int H = cfg.hidden;
         const int HC = hc_dim;
+        const int mtp_il = cfg.n_layer;  // e.g. blk.40 for the 40-trunk-layer model
 
         std::vector<float> emb((size_t)H);
         dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
@@ -38,14 +57,14 @@ namespace si {
         std::vector<float> e_norm((size_t)H);
         rmsnorm(emb.data(), mtp.enorm, H, cfg.rms_eps, e_norm.data());
 
-        // nextn.hnorm is one RMS over the full 8192-wide HC residual, then the
-        // result is viewed as hc=4 streams of hidden=2048.
+        // nextn.hnorm is one RMS over the full HC-wide residual, then the
+        // result is viewed as cfg.hc streams of hidden width.
         std::vector<float> h_norm((size_t)HC);
         rmsnorm(h_in.data(), mtp.hnorm, HC, cfg.rms_eps, h_norm.data());
 
-        // Per stream: eh_in = concat(e_norm[H], h_norm_c[H]) (2H=4096), then
-        // eh_proj [4096,2048] -> one 2048 residual slice. Layout matches the
-        // ggml concat+reshape: four contiguous 4096 blocks, block c = [e;h_c].
+        // Per stream: eh_in = concat(e_norm[H], h_norm_c[H]) (2H), then
+        // eh_proj [2H,H] -> one H residual slice. Layout matches the ggml
+        // concat+reshape: contiguous 2H blocks, block c = [e;h_c].
         std::vector<float> res_hc((size_t)HC);
         std::vector<float> eh((size_t)(2 * H));
         std::vector<float> proj((size_t)H);
@@ -58,17 +77,17 @@ namespace si {
                         (size_t)H * sizeof(float));
         }
 
-        // Full blk.40 block: HC-attn -> QSA (private cache) -> HC-FFN -> MoE.
+        // Full MTP block: HC-attn -> QSA (private cache) -> HC-FFN -> MoE.
         // No PLE and no GDN in the MTP graph (mirrors llama.cpp graph_mtp).
         std::vector<float> inject;
-        hc_mix(res_hc, mtp.layer.hc_attn, inject, "mtp_attn", 40);
+        hc_mix(res_hc, mtp.layer.hc_attn, inject, "mtp_attn", mtp_il);
         cur_ = mixed_;
-        std::vector<float> block = qsa_forward(mtp.layer, mtp_qsa, mtp_pos, 40);
+        std::vector<float> block = qsa_forward(mtp.layer, mtp_qsa, mtp_pos, mtp_il);
         hc_combine(res_hc, block, inject);
 
-        hc_mix(res_hc, mtp.layer.hc_ffn, inject, "mtp_ffn", 40);
+        hc_mix(res_hc, mtp.layer.hc_ffn, inject, "mtp_ffn", mtp_il);
         cur_ = mixed_;
-        block = moe_forward(mtp.layer, 40); // il=40 => CPU experts (not slot-managed)
+        block = moe_forward(mtp.layer, mtp_il); // il == n_layer => CPU experts
         hc_combine(res_hc, block, inject);
 
         mtp_h = res_hc;
@@ -76,10 +95,87 @@ namespace si {
 
         // nextn HC head (same structure as the trunk output head), then the
         // shared lm_head output.weight.
-        hc_mix(res_hc, mtp.head, inject, "mtp_head", 40); // result in mixed_
+        hc_mix(res_hc, mtp.head, inject, "mtp_head", mtp_il); // result in mixed_
         mtp_logits.resize(output_weight->rows());
         matvec(*output_weight, mixed_.data(), mtp_logits.data());
         return mtp_logits;
+    }
+
+    // Dispatcher: GPU adapter (W1/W2/W3/W4) or the CPU reference.  In "ab"
+    // mode the GPU shadow run is compared against the CPU result for identical
+    // inputs and the CPU trajectory stays authoritative.
+    const std::vector<float> & Qwen4Engine::Impl::mtp_run(
+            int token_id, const std::vector<float> & h_in) {
+        const std::string mode = mtp_gpu_mode();
+        const bool gpu_available = use_gpu && gpu && runtime_ && chain && mtp.ok;
+        const bool want_gpu = mode == "1" || mode == "gpu" || mode == "auto" ||
+                              mode == "ab";
+        const bool strict = mode == "1" || mode == "gpu";
+        const bool ab = mode == "ab";
+        if (mtp_gpu_disabled || !want_gpu || !gpu_available)
+            return mtp_run_cpu(token_id, h_in);
+
+        if (!mtp_gpu) {
+            auto * adapter = new MtpGpuAdapter(*this);
+            std::string err;
+            bool init_ok = false;
+            try {
+                init_ok = adapter->init(&err);
+            } catch (const std::exception & ex) {
+                err = ex.what();  // e.g. W2 scratch allocation failure
+                init_ok = false;
+            } catch (...) {
+                err = "unknown exception during MTP GPU init";
+                init_ok = false;
+            }
+            if (!init_ok) {
+                delete adapter;
+                mtp_gpu_disabled = true;  // permanent: do not retry a broken init
+                if (strict || ab)
+                    throw std::runtime_error("MTP GPU adapter init failed: " + err);
+                std::fprintf(stderr,
+                             "[mtp-gpu] init failed (%s); using CPU reference\n",
+                             err.c_str());
+                return mtp_run_cpu(token_id, h_in);
+            }
+            mtp_gpu = adapter;
+        }
+
+        if (ab) {
+            mtp_gpu->run(token_id, h_in, /*shadow=*/true);
+            const std::vector<float> & cpu_logits = mtp_run_cpu(token_id, h_in);
+            mtp_gpu->compare_cpu(cpu_logits);
+            return cpu_logits;
+        }
+
+        try {
+            return mtp_gpu->run(token_id, h_in, /*shadow=*/false);
+        } catch (const std::exception & ex) {
+            if (strict) {
+                mtp_gpu_disabled = true;
+                throw;
+            }
+            const uint64_t committed = mtp_gpu ? mtp_gpu->steps() : 0;
+            std::fprintf(stderr,
+                         "[mtp-gpu] step failed (%s); disabling GPU MTP and "
+                         "rebuilding CPU cache from %llu recorded step(s)\n",
+                         ex.what(), (unsigned long long)committed);
+            // Snapshot the committed inputs before destroying the adapter.
+            std::vector<std::pair<int, std::vector<float>>> replay;
+            if (mtp_gpu) replay = mtp_gpu->take_replay_inputs();
+            delete mtp_gpu;
+            mtp_gpu = nullptr;
+            mtp_gpu_disabled = true;
+
+            // The GPU-primary path never populated the host mtp_qsa cache, so
+            // rebuild it from position 0 with the exact committed (token,h_in)
+            // sequence, then evaluate the failed call on the CPU reference.
+            mtp_qsa = QsaState{};
+            mtp_pos = 0;
+            for (auto & step : replay)
+                mtp_run_cpu(step.first, step.second);
+            return mtp_run_cpu(token_id, h_in);
+        }
     }
 
     // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
@@ -90,12 +186,17 @@ namespace si {
         const int idim = cfg.indexer_head_dim;
         const int kp = mtp.layer.qsa.kpool > 0 ? mtp.layer.qsa.kpool : cfg.compress_ratio;
         uint64_t seeded = 0;
+        // Cover reset_state() clearing mtp_pos while the adapter still holds
+        // a private PM at the old position (no-op when already in lockstep).
+        if (mtp_gpu) mtp_gpu->reconcile(mtp_pos);
         if (mtp_pos > target_len) {
             mtp_qsa.k_cache.resize((size_t)target_len * kv_dim);
             mtp_qsa.v_cache.resize((size_t)target_len * kv_dim);
             mtp_qsa.idx_raw.resize((size_t)target_len * idim);
             mtp_qsa.idx_pools.resize((size_t)(target_len / kp) * idim);
             mtp_pos = target_len;
+            // Mirror the host cache truncation on the adapter's private W4 PM.
+            if (mtp_gpu) mtp_gpu->truncate_to(target_len);
         }
         while (mtp_pos < target_len) {
             const int i = mtp_pos;
@@ -270,6 +371,8 @@ namespace si {
             st->target_ms = tgt_ms;
             st->total_ms = total_ms;
             st->final_pos = pos;
+            st->gpu_enabled = mtp_gpu ? 1 : 0;
+            st->gpu_forwards = mtp_gpu ? mtp_gpu->steps() : 0;
         }
         return out;
     }
