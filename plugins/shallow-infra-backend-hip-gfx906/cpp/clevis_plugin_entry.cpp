@@ -24,10 +24,11 @@ namespace sdk = clevis::sdk::shallow_infra_backend_hip_gfx906;
 namespace {
 
 constexpr uint32_t kAbiVersion = 6;
-constexpr uint32_t kApiMin = 1;
-// HostApi is append-only; a high api_max keeps this plugin loadable across
-// the v10 -> v11 ABI growth without changing its behavior.
-constexpr uint32_t kApiMax = 32;
+// Clevis HostApi v11 is the only supported table (ABI v6).  The v11 host
+// rejects every pre-v11 / spanning-legacy descriptor range (1..=9, 9..=11,
+// 10..=11, 10..=10, 1..=32, ...), so the descriptor advertises exactly 11..=11.
+constexpr uint32_t kApiMin = 11;
+constexpr uint32_t kApiMax = 11;
 constexpr uint64_t kCapSync = 1ULL << 0;
 constexpr uint32_t kStateSchema = sdk::STATE_SCHEMA;
 constexpr std::string_view kPluginId = sdk::PLUGIN_ID;

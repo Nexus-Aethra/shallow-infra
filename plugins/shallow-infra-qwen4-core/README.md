@@ -1,82 +1,81 @@
-# shallow-infra-qwen4-core
+# shallow-infra-qwen4-core（纯 C++17 Clevis 插件）
 
-Clevis 原型插件：为 Qwen4-35B-A3B（`qwen4exp`，30 GDN 线性层 + 10 QSA 块稀疏全注意力层 + L40 MTP + 41 层 MoE）提供：
+Qwen4-35B-A3B（`qwen4exp`：30 GDN 线性层 + 10 QSA 块稀疏全注意力层 + L40 MTP + 41 层 MoE）自研引擎的 Clevis 插件。插件**静态内嵌** `engine/` 自研 C++17 引擎（不链接 ggml/llama.cpp），通过 Clevis 进程内 bincode RPC 对外提供初始化、单步前向、greedy 生成、状态/统计、重置与 HIP 信息。
 
-- 按参数类型/位置管理的参数目录与专家槽状态机（L0–L39 10,240 个路由专家常驻宿主 RAM，GPU 默认 40×138=5,520 槽，L40 静态驻留）；
-- 页式 KV（16-token/32 KiB/层）与 30 层 GDN 状态（2 MiB/层/序列，FP32 recurrent）管理器，支持序列 step commit/abort 与 MTP tentative reserve/commit/rollback；
-- 逐 step 专家 pin/prefetch 调度、当前与下一轮预测重合统计、最小置换保护；
-- 面向 gfx906 HIP helper 的执行计划生成与 dry-run 校验（当前不提交到 GPU kernel）。
+- 服务路径：`/shallow-infra/qwen4-core`
+- 插件 ABI：Clevis plugin ABI **v6**；HostApi 协商区间 **`api_min=api_max=11`**（仅 v11 host；旧 `1..=9/10/32` 兼容区间已删除）
+- 接口 hash：`0xc9e42ece4010bdd0`（由 `plugin.clevis` 经 `clevis sdk generate --lang cpp` 生成，见 `generated/cpp/`）
+- 统一原生入口模板：`plugins/common/cpp/clevis_cpp_abi.hpp`（bincode v1 编解码 + descriptor/PluginApi + `CLEVIS_CPP_PLUGIN_ENTRY` 宏）。Clevis 侧未来提供统一 C++ 入口模板时可整体替换该头，插件业务代码不变。
+- 旧 Rust `cdylib` 实现已归档到 [`legacy/rust/`](legacy/rust/)（仅参考，不再构建）。
 
-服务路径：`/shallow-infra/qwen4-core`。当前是核心逻辑的 Clevis 集成/验证壳，最终核心将下沉为嵌入式库 + gfx906 原生执行器；接口与设计说明见仓库 `docs/QWEN4_HIP_BACKEND_ANALYSIS.md`。
+## 11 个 RPC 的实际语义
 
-## 构建与测试
+| 方法 | 本 C++ 插件行为 |
+| --- | --- |
+| `info` | 插件/引擎版本、接口 hash、方法清单、默认模型目录；**不**加载模型 |
+| `hip_info` | 直接调用 HIP runtime 返回设备名/gcn 架构/CU 数/HBM/运行时版本（不依赖引擎加载） |
+| `begin_step` | 懒加载 GGUF 分片 + Tokenizer + 引擎（可在 payload 传 `model_dir/gpu/threads`）；返回 `seq_len=0`。兼容 ack：专家槽状态机由引擎在每次 `forward()` 内部驱动，**不**在这里重复 begin/end |
+| `step` | 两种模式：① 带 `prompt`/`ids`/`max_tokens` → 自包含 greedy 生成（生成前自动 `reset()`，可重复调用）；② 仅 `token_id` → 单 token 有状态前向，返回 `next_token`/`next_text` |
+| `end_step` | 兼容 ack，返回当前 `seq_len` 与 expert/QSA 统计 |
+| `state` | 未加载时 `loaded:false`；已加载返回 `seq_len`、加载耗时、`expert_stats_json` 与 `qsa_stats_json` |
+| `reset` | 清空 KV/GDN/QSA/PLE 序列状态与位置（**不**卸载模型、不丢失已驻留专家槽），`seq_len=0` |
+| `kv_tentative` | 返回 KV/GDN/QSA 布局概要与 `seq_len`（见下方“迁移边界”） |
+| `nexus_map_attach` | **明确返回 `ok:false, code:"NOT_SUPPORTED"`**：C++ 自研引擎的 KV/SSM/PLE 目前驻留进程内，尚未接入 NexusDB mmap/共享内存映射；不伪造挂载成功 |
+| `nexus_map_detach` | 幂等 ack：`attached:false, implemented:false` |
+| `upload_complete` | 兼容 ack：专家预取拷贝由引擎内部 copy-stream/event 自动完成，无外部上传事件注册表；`external_events:false` |
+
+所有调用由插件内 `std::mutex` 串行化（引擎非线程安全；manifest `concurrency=2` 仅表示 host 可并发派发，插件内部排队）。
+
+## 构建
 
 ```bash
 cd /home/wpp/shallow-infra/plugins/shallow-infra-qwen4-core
-# 计算站在线环境若默认 crates 源不可达，用临时 TUNA 源覆盖
-cargo --config 'source.crates-io.replace-with="tuna-sparse"' test --release --offline
-cargo --config 'source.crates-io.replace-with="tuna-sparse"' build --release --offline
+# 计算站：先 source /home/wpp/shallow-infra-p0/env.sh（提供 hipcc/ROCm 6.3.3）
+bash build_clevis_plugin.sh
+# 产物：build/clevis-plugin/libclevis_shallow_infra_qwen4_core.so（约 0.5 MB）
 ```
 
-产物：`target/release/libclevis_shallow_infra_qwen4_core.so`。若修改了 RPC 定义，先在插件目录执行：
+脚本会：① 用 `$CLEVIS_CLI`（或 `target/release/clevis`）重新生成 C++ SDK 头；② 以 `-fPIC -fvisibility=hidden -fopenmp` 编译 `engine/qwen4.cpp` 与 `engine/gpu_hip.cpp`；③ 编译 `cpp/clevis_plugin_entry.cpp` 并链接 HIP helper（`-lshallow_infra_hip_gfx906`，rpath 指向 `/home/wpp/shallow-infra-runtime/hip-gfx906`）与 `libamdhip64`。最终 `.so` 仅强导出 `clevis_plugin_descriptor`、`clevis_plugin_entry` 两个 C 符号。**不使用 cargo/Rust。**
 
-```bash
-/home/wpp/shallow-infra-runtime/clevis/bin/clevis rpc generate .
-/home/wpp/shallow-infra-runtime/clevis/bin/clevis rpc check .
-```
+## 部署与调用（v11 host）
 
-## 安装到计算站 Clevis runtime
+> 注意：Dec26 部署的 `/home/wpp/shallow-infra-runtime/clevis/bin/clevis-host` 仅支持 HostApi 10，会拒绝 `11..=11`。需要与 v11 匹配的 host/sys 插件（本轮使用 `/home/wpp/nexus/clevis/target/release/` 下同次构建的 `clevis-host`、`clevis`、`libclevis_cli_control.so`、`libclevis_system_nexusdb.so` 及 `plugins/sys/*/plugin.clevis`）。
 
 ```bash
 RT=/home/wpp/shallow-infra-runtime/clevis
-mkdir -p "$RT/plugins/shallow-infra/qwen4-core"
-cp plugin.clevis "$RT/plugins/shallow-infra/qwen4-core/plugin.clevis"
-cp target/release/libclevis_shallow_infra_qwen4_core.so "$RT/plugins/shallow-infra/qwen4-core/"
-# 确保该目录只有这一个 .so
-# 重启 host（run_host.sh 会 source /home/wpp/shallow-infra-p0/env.sh 并配置 HIP helper 路径）
-if [[ -f "$RT/host.pid" ]] && kill -0 "$(cat "$RT/host.pid")" 2>/dev/null; then kill "$(cat "$RT/host.pid")"; fi
-nohup "$RT/run_host.sh" > "$RT/host.log" 2>&1 & echo $! > "$RT/host.pid"
-sleep 2
-"$RT/bin/clevis" plugin status --socket "$RT/control.sock"
-"$RT/bin/clevis" grant cli /shallow-infra/qwen4-core --socket "$RT/control.sock"
+SOCK="$RT/control.sock"; CLI="$RT/bin/clevis"
+# 部署 .so 到 $RT/plugins/shallow-infra/qwen4-core/ 后：
+nohup "$RT/run_host.sh" > "$RT/host_v11.log" 2>&1 &   # run_host.sh 已 source ROCm env
+sleep 6
+"$CLI" plugin status --socket "$SOCK"
+"$CLI" grant cli /shallow-infra/qwen4-core --socket "$SOCK"
+"$CLI" call /shallow-infra/qwen4-core info --payload '{}' --as cli --socket "$SOCK"
+"$CLI" call /shallow-infra/qwen4-core begin_step --payload '{"gpu":true,"threads":10}' --as cli --socket "$SOCK"
+"$CLI" call /shallow-infra/qwen4-core step --payload '{"prompt":"The capital of France is","max_tokens":16}' --as cli --socket "$SOCK"
+"$CLI" call /shallow-infra/qwen4-core state --payload '{}' --as cli --socket "$SOCK"
+# 测试后停止 host 并确认显存释放
+kill "$(cat "$RT/host_v11.pid")"; pkill -x clevis-host
 ```
 
-## 调用示例
+## 与旧 Rust 插件的语义对照 / 迁移边界
 
-```bash
-RT=/home/wpp/shallow-infra-runtime/clevis
-CALL="$RT/bin/clevis"
-SOCK="$RT/control.sock"
+已保留：
 
-$CALL call /shallow-infra/qwen4-core info --payload '{}' --as cli --socket "$SOCK"
+- **专家槽/驻留状态机语义**：`Free/Loading/Ready/InUse`、current∪next 保护、最小置换、在途事件与完成、L40 静态层；C++ 实现为 `engine/expert_slot_manager.hpp`（由旧 `src/param.rs` 忠实移植，11 组单测，含逐层 one-token-ahead 预测覆盖）。
+- **参数目录**：直接从真实 GGUF 张量绑定（含 256 专家三矩阵、GDN/QSA/HC/PLE、indexer 与 MTP 张量元数据），不再依赖 Rust 侧手写目录。
+- **KV/GDN/QSA 状态**：由自研引擎在进程内维护（连续/分页 KV、GDN conv+ssm recurrent、QSA indexer key cache 与稀疏选择），数值路径与命令行引擎一致。
+- **调度驱动**：专家预测→admission/prefetch/pin、异步 copy-stream/event、LRU 仅作无预测兜底，均在引擎内闭环（见 `docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md`）。
 
-# 一步调度：current 专家 demand pin + next_predicted 异步预取；返回 41 层计划和 dry-run HIP receipt
-$CALL call /shallow-infra/qwen4-core step --as cli --socket "$SOCK" --payload '{
-  "seq_id": 1, "tokens": 1, "tag": "demo",
-  "current_experts": {"0": [1,2,3,4,5,6,7,8], "3": [10,11,12,13,14,15,16,17], "40": [1,2]},
-  "next_predicted": {"0": [3,4,5,6,7,8,9,10], "3": [11,12,13,14,15,16,17,18], "40": [2,3]}
-}'
+未 1:1 迁移（如实说明，避免把兼容 ack 误当完整能力）：
 
-# MTP tentative KV/SSM 预留、回滚
-$CALL call /shallow-infra/qwen4-core kv_tentative --as cli --socket "$SOCK" --payload '{"seq_id":1,"op":"reserve","k":3}'
-$CALL call /shallow-infra/qwen4-core kv_tentative --as cli --socket "$SOCK" --payload '{"seq_id":1,"op":"rollback"}'
+- 旧 `step` 的 **41 层执行计划/dry-run 校验**（`execution_mode=plan_validated_not_submitted_to_gpu`）与 `scheduler.rs` 的跨进程调度/收据模型：现在 `step` 直接执行真实前向并返回真实统计，不再产出独立 dry-run 计划。
+- `kv_tentative` 的**跨进程 KV 预留/提交/回滚**（`seq_id/op=reserve/commit/rollback`）与 `scheduler.rs` 的 step commit/abort：引擎内部状态随 `forward()` 即时推进，`reset` 可整体清空；没有对外的多序列 tentative 事务接口。
+- `nexus_map_attach` 的**只读全文件 mmap / NexusDB 共享内存映射**（`nexus_full_mapped`）：未接入，返回 `NOT_SUPPORTED`。
+- `upload_complete` 的**外部上传事件注册表**：引擎内部事件自动完成，RPC 仅作兼容 ack。
+- 旧 Rust 侧 23 个单元测试中的 `kv/nexus_map/hip_bridge/scheduler` 用例未迁移；槽位状态机等价测试在 C++ 侧（`engine/tests/test_expert_slot_manager.cpp`），QSA 选择逻辑在 `engine/tests/test_qsa_indexer.cpp`。
 
-# Nexus 全量映射宿主层（只读全文件 mmap），以及显式异步上传事件完成
-$CALL call /shallow-infra/qwen4-core nexus_map_attach --as cli --socket "$SOCK" \
-  --payload '{"path":"/path/to/expert_manifest_blob.bin"}'
-$CALL call /shallow-infra/qwen4-core upload_complete --as cli --socket "$SOCK" --payload '{}'
-$CALL call /shallow-infra/qwen4-core nexus_map_detach --as cli --socket "$SOCK"
+## 限制
 
-# 真实 gfx906 探针（会加载 HIP runtime；执行后建议停 host 释放显存）
-$CALL call /shallow-infra/qwen4-core hip_info --as cli --socket "$SOCK" \
-  --payload '{"lib_path":"/home/wpp/shallow-infra-runtime/hip-gfx906/libshallow_infra_hip_gfx906.so"}'
-```
-
-## 当前状态与限制
-
-- 23 个单元测试通过（`qwen4`/`param`/`kv`/`nexus_map`/`hip_bridge`/`scheduler`）。
-- 计算站 Clevis 端到端已验证 `info`、`step`（41 层计划、专家 demand/prefetch、KV/SSM metadata）、`kv_tentative` reserve/rollback、`hip_info`（AMD Radeon Pro VII，gfx906，warp 64，60 CU）。
-- `step` 目前只生成并校验 HIP 执行计划（`execution_mode=plan_validated_not_submitted_to_gpu`）；**没有真实 Qwen4 数值 kernel 执行、权重 HBM 分配或 PCIe 搬运**（gfx906 原生执行器 ABI 与双线预取已在 `backend-hip-gfx906.executor_selftest` 验证，逐层计划接入待下一步）。
-- 专家参数管理器现已支持双线异步预取：`end_step` 不自动把在途 `Loading` 槽提升为 `Ready`，需 `upload_complete` 单事件/全部完成；若在途 prefetch 被下一步 demand 命中，会复用已有事件并加入该层 `KernelGroup.depends_on_events`。`nexus_map_attach` 可把 host 参数层切到只读全文件 `mmap`（`host_tier_mapping=nexus_full_mapped`），H2D 计划源切换为 `nexus.fullmap.expert.*`。
-- 尚未实现：类 SGLang 前缀树 KV 共享、KV LRU/offload、NexusDB 逻辑页接入、专家预测器 sidecar 通信、conv/hyper/indexer state 精确字节布局、host pinned staging（受 8 MiB memlock 限制）。
-- 测试完请停止 Clevis host，确认 `rocm-smi --showpids` 无残留；`hip_info` 触发过 HIP 初始化，host 停止后显存释放。
+- 仅实现 greedy 采样（`temp>0` 时回退 greedy）；RPC 生成上限 512 token 以防单次调用过长。
+- 单进程单引擎实例、单序列（无多会话/前缀树）；多实例与 vkernel 兼容性是后续工作。
+- 模型加载依赖本机 GGUF 分片路径，默认 `/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL`，可用 `SHALLOW_INFRA_MODEL_DIR` 或 payload `model_dir` 覆盖。

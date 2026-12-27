@@ -796,13 +796,14 @@ struct Qwen4Engine::Impl {
                 L.qsa.k_norm = (const float *)need(model, p + "attn_k_norm.weight").data;
                 L.qsa.kpool = cfg.compress_ratios[(size_t)il];
                 // QSA block indexer (present on the compressed QSA layers).
-                const std::string iq = p + "indexer_q_proj.weight";
-                const std::string ik = p + "indexer_k_proj.weight";
+                // GGUF tensor names use a dot segment: blk.N.indexer.{q,k}_*.
+                const std::string iq = p + "indexer.q_proj.weight";
+                const std::string ik = p + "indexer.k_proj.weight";
                 if (model.find_tensor(iq) && model.find_tensor(ik)) {
                     L.qsa.idx_q = model.find_tensor(iq);
                     L.qsa.idx_k = model.find_tensor(ik);
-                    const Tensor * qn = model.find_tensor(p + "indexer_q_norm.weight");
-                    const Tensor * kn = model.find_tensor(p + "indexer_k_norm.weight");
+                    const Tensor * qn = model.find_tensor(p + "indexer.q_norm.weight");
+                    const Tensor * kn = model.find_tensor(p + "indexer.k_norm.weight");
                     L.qsa.idx_q_norm = qn ? (const float *)qn->data : nullptr;
                     L.qsa.idx_k_norm = kn ? (const float *)kn->data : nullptr;
                 }
