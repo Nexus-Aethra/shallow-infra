@@ -14,14 +14,15 @@
 // Threading: Clevis may invoke concurrently (manifest concurrency=2); the
 // engine is single-threaded, so every call is serialized by a mutex.
 //
-// The Clevis C++ SDK generator only emits types/Transport/ServerHandler; the
-// ABI v6 descriptor + bincode runtime comes from the shared header
-// plugins/common/cpp/clevis_cpp_abi.hpp (the replaceable unified entry
-// template).
+// The ABI v6 descriptor + bincode runtime is the canonical Clevis C++ plugin
+// runtime, vendored verbatim from
+// clevis-codegen/templates/clevis_plugin.hpp (HostApi v11-only, Option tags
+// encoded as one u8).  Do not hand-edit plugins/common/cpp/clevis_plugin.hpp;
+// regenerate it with `clevis sdk generate --lang cpp`.
 
 #include "shallow_infra_qwen4_core.hpp"
 
-#include "../../common/cpp/clevis_cpp_abi.hpp"
+#include "../../common/cpp/clevis_plugin.hpp"
 #include "gguf.hpp"
 #include "qwen4.hpp"
 #include "tokenizer.hpp"
@@ -42,9 +43,16 @@
 #include <vector>
 
 namespace sdk = clevis::sdk::shallow_infra_qwen4_core;
-namespace abi = clevis::cppabi;
 
 namespace {
+
+// Builds the canonical v11 RpcFailure (the runtime encodes RpcResponse.error
+// as Option<RpcError> with a one-byte u8 Some/None tag).
+clevis::plugin::RpcFailure rpc_fail(const std::string& code,
+                                   const std::string& message) {
+  return clevis::plugin::RpcFailure(
+      clevis::plugin::RpcError(code, message));
+}
 
 constexpr const char* kDefaultModelDir =
     "/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL";
@@ -230,18 +238,20 @@ int argmax_logits(const std::vector<float>& v) {
 
 }  // namespace
 
-class Qwen4CoreHandler final : public sdk::ServerHandler {
+class Qwen4CoreHandler final : public clevis::plugin::Plugin {
  public:
-  static Qwen4CoreHandler* create(const std::string& config) {
-    return new Qwen4CoreHandler(config);
-  }
+  // Constructed by the canonical CLEVIS_PLUGIN_ENTRY macro.
+  Qwen4CoreHandler(clevis::plugin::HostContext host,
+                   const std::vector<uint8_t>& config)
+      : clevis::plugin::Plugin(std::move(host)),
+        config_(config.begin(), config.end()) {}
 
   std::vector<uint8_t> handle(const std::string& service,
                               const std::string& method,
                               const std::vector<uint8_t>& payload) override {
     std::lock_guard<std::mutex> lock(mu_);
     if (service != sdk::PROVIDE_SHALLOW_INFRA_QWEN4_CORE_PATH)
-      throw abi::RpcFailure("NOT_FOUND", "unknown service path: " + service);
+      throw rpc_fail("NOT_FOUND", "unknown service path: " + service);
 
     const std::string text(payload.begin(), payload.end());
 
@@ -274,13 +284,11 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
     if (method == "nexus_map_detach") return json_bytes(nexus_detach_json());
     if (method == "upload_complete") return json_bytes(upload_complete_json(text));
 
-    throw abi::RpcFailure("NOT_FOUND",
+    throw rpc_fail("NOT_FOUND",
                            "unknown qwen4-core method: " + method);
   }
 
  private:
-  explicit Qwen4CoreHandler(std::string config) : config_(std::move(config)) {}
-
   static std::vector<uint8_t> json_bytes(const std::string& s) {
     return std::vector<uint8_t>(s.begin(), s.end());
   }
@@ -442,10 +450,10 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
 
     // Single-token forward mode.
     if (!json_has(payload, "token_id"))
-      throw abi::RpcFailure("BAD_REQUEST",
+      throw rpc_fail("BAD_REQUEST",
                             "step requires token_id, or prompt/ids for generation");
     const int token_id = static_cast<int>(json_int(payload, "token_id", -1));
-    if (token_id < 0) throw abi::RpcFailure("BAD_REQUEST", "invalid token_id");
+    if (token_id < 0) throw rpc_fail("BAD_REQUEST", "invalid token_id");
     const std::vector<float>& logits = engine_->forward(token_id);
     const int next = argmax_logits(logits);
     return "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" +
@@ -461,11 +469,11 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
     if (prompt_ids.empty()) {
       const std::string prompt = json_string(payload, "prompt", "");
       if (prompt.empty())
-        throw abi::RpcFailure("BAD_REQUEST", "generate needs prompt or ids");
+        throw rpc_fail("BAD_REQUEST", "generate needs prompt or ids");
       prompt_ids = tok_->encode(prompt);
     }
     if (prompt_ids.empty())
-      throw abi::RpcFailure("BAD_REQUEST", "empty prompt after tokenization");
+      throw rpc_fail("BAD_REQUEST", "empty prompt after tokenization");
 
     long long max_tokens = json_int(payload, "max_tokens", 16);
     if (max_tokens <= 0) max_tokens = 16;
@@ -524,5 +532,6 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
   std::mutex mu_;
 };
 
-CLEVIS_CPP_PLUGIN_ENTRY(Qwen4CoreHandler, sdk::PLUGIN_ID, sdk::PLUGIN_VERSION,
-                        sdk::INTERFACE_HASH, sdk::STATE_SCHEMA)
+CLEVIS_PLUGIN_ENTRY(Qwen4CoreHandler, sdk::PLUGIN_ID, sdk::PLUGIN_VERSION,
+                    sdk::INTERFACE_HASH, sdk::STATE_SCHEMA,
+                    clevis::plugin::CAP_SYNC)
