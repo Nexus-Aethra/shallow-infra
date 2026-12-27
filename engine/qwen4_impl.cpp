@@ -46,7 +46,7 @@ namespace si {
 
     Qwen4Engine::Impl::~Impl() {
         if (gpu) {
-            for (auto & own : gpu_owned) gpu_free_weight(gpu, own.first, own.second);
+            for (auto & own : gpu_owned) gpu_free(gpu, own.first, own.second);
             gpu_owned.clear();
             if (owns_gpu) gpu_destroy(gpu);
             gpu = nullptr;

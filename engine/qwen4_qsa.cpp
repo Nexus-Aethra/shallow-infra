@@ -94,6 +94,12 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
 
         const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
                                      std::getenv("SI_QSA_DENSE") == nullptr;
+        // The projected indexer takes its dense fast path while the complete
+        // prefix fits the selected-cell budget; in that mode it emits cells
+        // directly and does not score sparse pools.
+        const bool sparse_pool_selection =
+            indexer_enabled && (position + 1) > cfg.indexer_top_k;
+        gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats));
         if (indexer_enabled) {
             std::vector<float> ik((size_t)idim), iq((size_t)inh * idim);
             const Tensor & ikw = *L.qsa.idx_k;
@@ -109,8 +115,6 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
 
             void * w4_pools = runtime_->sessions()->qsaIndexerPoolsDev(sid, il);
             if (!w4_pools) throw std::runtime_error("W4 QSA indexer pools are not allocated");
-            gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats));
-
             QsaIndexerForwardArgs ia;
             ia.k_proj = static_cast<const float *>(qd.idx_k);
             ia.q_proj = static_cast<float *>(qd.idx_q);
@@ -145,7 +149,10 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
             const int rc = gpu_qsa_indexer_forward_projected(gpu, ia);
             if (rc != QSA_OK) throw std::runtime_error("W2 indexer forward rc=" + std::to_string(rc));
             ++chain->counters().w2_indexer_chunks;
+            if (sparse_pool_selection) ++st.idx_sparse_select_queries;
+            else ++st.idx_dense_fast_queries;
         } else {
+            ++st.idx_dense_fast_queries;
             const int rc = gpu_qsa_idx_dense_cells(
                 gpu, static_cast<int32_t *>(qd.cells),
                 static_cast<int32_t *>(qd.cells_count),
@@ -217,6 +224,23 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
             throw std::runtime_error("W2 attention launch failed");
         ++chain->counters().w2_attention;
         if (!gpu_compute_sync(gpu)) throw std::runtime_error("W2 attention sync failed");
+
+        int64_t indexer_stats[3] = {0, 0, 0};
+        if (!gpu_d2h_sync(gpu, indexer_stats, qd.stats, sizeof(indexer_stats)))
+            throw std::runtime_error("W2 QSA indexer stats download failed");
+        st.idx_queries += static_cast<uint64_t>(indexer_stats[0]);
+        st.idx_pools_total += static_cast<uint64_t>(indexer_stats[1]);
+        st.idx_selected_cells_total += static_cast<uint64_t>(indexer_stats[2]);
+        if (indexer_enabled) {
+            // append_pool creates one pool for each complete kp-token block.
+            // The dense fast path returns before the select kernel writes
+            // pools_count, so derive the observed pool count from the same
+            // deterministic block geometry instead of reading an uninitialized
+            // device scratch word.
+            const uint64_t pools_available =
+                static_cast<uint64_t>((position + 1) / kp);
+            st.idx_pools_available_total += pools_available;
+        }
 
         int32_t err_code = 0;
         if (!gpu_d2h_sync(gpu, &err_code, qd.err, sizeof(int32_t)) || err_code != 0)

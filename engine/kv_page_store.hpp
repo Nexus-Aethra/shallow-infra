@@ -102,7 +102,7 @@ public:
 // is null; prefer make_default_copy_backend for the nullptr -> mock fallback.
 //
 // All device allocations are leases from the injected si::memory::VramManager
-// (TestScratch pool) — the backend never calls gpu_alloc/hipMalloc itself.
+// formal pools — the backend never calls gpu_alloc/hipMalloc itself.
 // W5's EngineRuntime owns the manager (init with buildVramBudgetPlan + an
 // IMemoryBackend).  If vram is null or uninitialized, alloc() returns nullptr
 // instead of bypassing the ledger.

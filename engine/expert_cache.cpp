@@ -179,6 +179,8 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     }
 
     // 2) Prefetch path: predicted experts outside the current working set.
+    // Demand admission has priority under slot pressure; prefetch may use free
+    // slots or evict only victims allowed by the prediction protection policy.
     for (uint16_t e : pred) {
         if (cur_set.count(e)) continue;
         auto it = p->resident.find(e);

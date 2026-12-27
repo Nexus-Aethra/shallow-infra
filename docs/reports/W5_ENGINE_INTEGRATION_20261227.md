@@ -386,3 +386,47 @@ SI_W5_SKIP_QWEN=1 bash engine/tests/run_w5_tests.sh
 - 本次源码、测试、脚本、runtime 统计 additive 字段和本报告显式 `git add` 后提交到 `gpu/w5-engine-integration`，不 push。
 - 仅提交本次有意变更的源码、测试、脚本和报告；临时脚本、`build/` 日志和其他构建产物不纳入提交，`build/w5-logs/` 仅作为本地验证证据保留。
 - 不修改主仓 `/home/wpp/shallow-infra`，不修改 `/home/wpp/si-wt/w4` 等其他 worktree。
+
+## 11. W6 终审 Blocker / Major 修复对照（2026-12-28 冻结）
+
+本节关闭 W6_FINAL_AUDIT_20261227.md 的 3 个 Blocker 与 4 个 Major；证据均来自 `/home/wpp/si-wt/w5` 工作树和 `build/w5-logs/` 本地日志。`build/` 日志不提交。
+
+### 11.1 逐条对照
+
+| 项 | 修复与代码位置 | 验证证据 |
+|---|---|---|
+| **F-FINAL-01：插件未注入 runtime，插件路径不走新链** | `plugins/shallow-infra-qwen4-core/cpp/clevis_plugin_entry.cpp:344-362` 创建 `EngineRuntime`，并在 `Qwen4Engine` 构造时传入 `use_gpu ? runtime_.get() : nullptr`，与 standalone `engine/main.cpp` 一致；`step_json()`/`generate_json()` 输出 `gpu_chain`，且在 runtime 存在时追加完整 `runtime` JSON（`clevis_plugin_entry.cpp:484-487,544-547`）。同时把 standalone 的专家量化类型扫描下沉为 `EngineRuntime::scanExpertQuantTypes()`（`engine/engine_runtime.hpp:83`、`engine/engine_runtime.cpp:225`），插件在构造 runtime 前调用，避免插件池几何按默认类型计算导致 `ExpertCache: lease pointer offset mismatch`。 | 新增 host-free harness `plugins/shallow-infra-qwen4-core/tests/plugin_path_harness.cpp:163-232`：`dlopen` 真实 `.so`，取 `clevis_plugin_entry`/`clevis_plugin_descriptor`，构造 ABI v6 零值 `HostApi`，经 `PluginApi.create()` 后发 RPC `step`（prompt=`The capital of France is`，`max_tokens=16`）。最终日志 `build/w5-logs/w6_freeze_runner7_console.log` 中 `PLUGIN_PATH_HARNESS_PASS ids=16 compute_ops=10860 w4_expert_plans=800 predictor_compared=6080 predictor_hits=3469 predictor_prefetch_loads=297 qsa_queries=200 cpu_matvec_calls=0`；插件 ids/text 与 standalone 基线一致。`nm -D --defined-only` 仅导出 `clevis_plugin_descriptor`、`clevis_plugin_entry`。**真实 Clevis host/RPC 仍未验证**：本机没有 live Clevis host，harness 只覆盖 ABI 入口、dlopen、插件 handler 与新链 stats。 |
+| **F-FINAL-02：`poll_reap(nullptr)` 绕过 fence** | `engine/gpu_hip.cpp:148-152` 新增 `gpu_poll_reap_ready()`，从 `gpu_get_vram_manager()` 取 manager，并以 `gpu_event_ready(h, event)` 作为 `VramManager::poll_reap` 回调；分配失败重试（`gpu_hip.cpp:220-226`）和 `lease_info()` 失败路径（`gpu_hip.cpp:230-233`）均走该 fence-aware 回收。`gpu_destroy()` 先同步 compute/copy 双 stream，再释放本 handle leases、执行 fence-aware reap，最后 `vm->reap_all()`（`gpu_hip.cpp:154-170`）。 | `engine/tests/test_w5_engine_runtime.cpp:214-283` 的 `test_fence_aware_reap()` 填满 `WorkspaceActivations`/`UploadStaging`，用 `UINT64_MAX` 模拟未就绪 fence：未就绪 lease 不被 `gpu_poll_reap_ready()` 回收，`gpu_alloc()` 分配压力失败也不回收；真实 `gpu_compute_marker()` + sync 后 ready fence 可回收。`w6_freeze_runner7_console.log` 中该组 14 项 OK 全部通过。 |
+| **F-FINAL-03：生产路径使用 `TestScratch` 兼容池** | `engine/engine_runtime.cpp:397-423` 将 `w5_compat_scratch` 的 purpose 改为正式 `mem::Purpose::WorkspaceActivations`（Arena），env 优先读 `SI_W5_COMPAT_WORKSPACE_MB`，旧 `SI_W5_COMPAT_SCRATCH_MB` 仅作 fallback。`engine/gpu_hip.cpp:239-254` 的 `gpu_alloc()` 依次尝试命名正式池 `w5_compat_scratch`、通用 `WorkspaceActivations` 池、`UploadStaging`，不再尝试 `TestScratch`。显式按名取池是必要修复：manager 的 `alloc(Purpose)` 取第一个同 purpose 池，否则会选中 128 MiB 的通用 `workspace_activations` 并遮蔽 6.08 GiB 兼容 arena，MTP 常量分配会失败。 | 生产 engine/plugin 顶层 grep `Purpose::TestScratch|TestScratch`（排除 `engine/tests`、`plugins/.../tests`）无命中；`TestScratch` 仅保留在 `memory/include/shallow_infra/memory/types.hpp:34` 的枚举、`memory/tests/test_vram_manager.cpp:180` 和测试专用 `engine/tests/gpu_test_vram_lane.cpp:24,58-60`。runner 静态 guard 位于 `engine/tests/run_w5_tests.sh`，防止生产代码回退。 |
+| **Major 4：PredictorBridge 实际路由闭环** | `engine/predictor_bridge.cpp:321-342` 新增 `evaluateActualExperts(layer, actual, forecast*)`，`noteActualExperts()` 委托给它；`engine/qwen4_moe.cpp:122-138` 在 W4 路由后先捕获上一 token forecast，再用当前实际路由评估命中，最后 `submitHostProbs()` 提交当前 token probs，避免 sidecar 异步发布当前预测造成竞态。预测候选宽度为 `min(n_experts, top_k*2)`（`engine/engine_runtime.cpp:531-536`）。 | 正常 16-token 运行：`predictor.submitted/consumed/published=800`，`compared=6080`、`hits=3469`、`prefetch_loads=297`、`prefetch_hits=3260`（`build/w5-logs/qwen_gpu_stats.json`）。预测源仍是 CPU sidecar 上确定性的 router-probability top-K/top-2K 候选，不是学习型 one-token-ahead 模型；当前只证明反馈/预取闭环与计数正确。 |
+| **Major 5：普通运行重复 CPU router** | `engine/qwen4_moe.cpp:189-196` 在 `runtime_ && chain && runtime_->experts()` 的 trunk MoE 层提前走 `moe_route_w3()` + `run_w4_routed_experts()` + `run_w3_shared_expert()` 并返回；CPU router/legacy expert 路径仅保留给无 runtime、MTP blk.40 等 fallback。 | 正常 16-token：`gpu_chain.cpu_matvec_calls=0`、`gpu_matvec_calls=3220`、`w4_expert_plans=800`、`w4_expert_launches=800`。MTP smoke 中 blk.40 仍走 CPU fallback，因此 MTP 统计 `cpu_matvec_calls=912`，这是显式 fallback 计数，不是普通 trunk 重复路由。 |
+| **Major 6：旧 stats 字段回填** | `engine/qwen4_stats.cpp:61-116` 在 runtime 存在时输出顶层 `expert.enabled=true`、`backend="w4-expert-cache"`、slot/字节/调用、cumulative expert 与 predictor 字段；`engine/qwen4_stats.cpp:165-187` 汇总 QSA `idx_queries`、`idx_pools_total`、`idx_selected_cells_total`，并补充 `pools_available`、`dense_fast_queries`、`sparse_select_queries`、`indexer_mode`。`engine/qwen4_stats.cpp:40-43` 增加 `cpu_matvec_calls/gpu_matvec_calls`。 | 最终正常运行：`expert.enabled=true`、`backend=w4-expert-cache`、`slots_per_layer=16`、`total_slots=640`；`qsa.queries=200`、`pools_available=450`、`cells_selected=2100`、`dense_fast_queries=200`、`sparse_select_queries=0`。16-token 上下文小于 `indexer_top_k=2048`，GPU indexer 走 dense fast path，因此 `pools_scored=0` 是真实语义；`pools_available` 按确定性 block 几何累计。`engine/tests/check_w5_stats.py:35-52` 已断言这些字段。 |
+| **Major 7：`gpu_legacy_compat.hpp` 隔离** | `engine/qwen4_impl.hpp` 不再 include 兼容头；旧 host-staging matvec/GEMV shim 移入 `engine/qwen4_legacy_matvec.cpp`，旧 `ExpertSlotManager`/copy event/prefetch 适配移入 `engine/qwen4_legacy_expert.cpp`。新链模块不再调用 `gpu_copy_async/gpu_free_weight/gpu_gemv`，旧 `gpu_free_weight` 调用替换为核心 `gpu_free`。 | `grep -RIn 'gpu_legacy_compat.hpp' engine` 仅命中 `engine/qwen4_legacy_matvec.cpp:8` 与 `engine/qwen4_legacy_expert.cpp:7`（另一处为注释）；排除两个 legacy TU 后，`qwen4_*.cpp/.hpp` 中无 `gpu_copy_async|gpu_free_weight|gpu_gemv`。runner 静态 guard 同时检查该隔离。 |
+
+### 11.2 回归结果
+
+最终 W5 套件：`bash engine/tests/run_w5_tests.sh` 退出码 **0**，日志 `build/w5-logs/w6_freeze_runner7_console.log`，末尾为 `W5_TESTS: ALL PASSED`。
+
+- tiny-synth：W1 F32 matmul、W3 RMSNorm、`GpuChainRunner` logits、W4 PageManager COW/session tentative rollback/commit、F-FINAL-02 fence 回收全部 OK。
+- Qwen4 16-token：文本与 ids 均匹配 `/home/wpp/si-wt/baseline/cpu_base16.out`；基线文本为 ` Paris. The capital of France is not London. Therefore, the capital of France`，ids 为 `11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338`。
+- 插件 host-free harness：通过，证据见上表。
+- MTP D=1 smoke：`rounds=10 proposed=10 accepted=7 acceptance_rate=0.70`，ids 与基线一致；`page_cache={cow_pages:100,tentative_begins:100,tentative_rollbacks:30}`。
+- 卫生：post-run VRAM `88,506,368 B`（与基线相同，容差 +256 MiB）；`No KFD PIDs`；无本 worktree 残留 `shallow-infra-engine`/`test_w5_engine_runtime`；`:8080` 未监听；未启动 llama-server。
+
+补充回归：
+
+- `bash memory/tests/run_tests.sh`：rc=0，`test_vram_manager: OK (59 checks)`、`test_vram_residency: OK (55 checks)`，日志 `build/w5-logs/memory_tests_w6_freeze.log`。
+- `bash engine/tests/run_w4_tests.sh --gpu`：rc=0，`W4_TESTS: ALL PASSED`，日志 `build/w5-logs/w4_gpu_freeze2_console.log`。CPU 计数：session 115、page manager 207、expert cache 95、predictor bridge 60、VRAM W4 integration 456；GPU smoke 通过后 expert cache 141 checks，VRAM 回 `88,506,368 B`。
+- 冻结窗口未重跑独立 `run_w1/w2/w3_tests.sh`；其关键 W1 matmul、W3 RMSNorm、W4 page/COW 路径已由 W5 runtime 套件覆盖，且 W4 全量套件通过。
+
+回归中发现一次调度语义回退：曾把 prefetch 阶段整体移到 demand 之前，虽然能改变计数归类，但在 slot 紧张时会让 prefetch 先占满槽位，破坏 W4 严格保护与 demand 优先级，导致 `test_expert_cache` 8 项失败。已恢复为 **demand 优先、prefetch 随后**（`engine/expert_cache.cpp:181-214`），保留 Predictor 反馈闭环与非零 prefetch 计数；W4 95/141 checks 与 W5 全套随后均通过。
+
+### 11.3 仍存在的非阻塞限制
+
+1. `GpuChainRunner::matvec()` 仍逐次 H2D→W1→D2H，`host_staging_bytes=95,242,240`、`host_syncs` 与 H2D/D2H 流量仍高；本轮只关闭正确性/接入问题，不做性能优化。
+2. 正常 16-token 引擎耗时约 `9,181.9 ms`（`573.9 ms/token`，含加载后统计口径），MTP total 约 `14,897.2 ms`；这是正确性/集成验证耗时，不能作为吞吐或延迟基准。
+3. tiny-synth 是模型无关的组件级 E2E，不是完整 6 层 Transformer 语义 E2E；完整模型正确性以 Qwen4 16-token 基线和 MTP smoke 为准。
+4. 插件只完成 host-free ABI/dlopen harness；真实 Clevis host、RPC 序列化、host 生命周期与 UI/token 流仍未验证。
+5. `ExpertHostSource` 仍直接指向 GGUF mmap 原始字节，独立 host canonical tier / HostBacking 尚未完成。
+6. MTP draft `mtp_run()` 的 blk.40 QSA/MoE 仍保留 CPU fallback；普通 trunk 已走 W3/W4 GPU 链，MTP 统计中的 `cpu_matvec_calls=912` 来自该 fallback。
+7. 本轮未改 `docs/STATE.md`、`README.md`、`GPU_VRAM_MANAGER §7`；漂移由 Organizer 合并后统一更新。

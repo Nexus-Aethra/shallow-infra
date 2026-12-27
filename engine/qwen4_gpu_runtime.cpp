@@ -24,7 +24,7 @@ namespace si {
             try {
                 gpu_owned.emplace_back(dev, nbytes);
             } catch (...) {
-                gpu_free_weight(gpu, dev, nbytes);
+                gpu_free(gpu, dev, nbytes);
                 throw;
             }
         };
@@ -57,7 +57,7 @@ namespace si {
                     (int)async_prefetch);
             }
         } catch (...) {
-            for (auto & own_pair : gpu_owned) gpu_free_weight(gpu, own_pair.first, own_pair.second);
+            for (auto & own_pair : gpu_owned) gpu_free(gpu, own_pair.first, own_pair.second);
             gpu_owned.clear();
             gpu_weights.clear();
             copy_events.clear();
@@ -82,33 +82,6 @@ namespace si {
         moe_out_dev = gpu_alloc(gpu, bytes);
         if (!moe_x_dev || !moe_out_dev)
             throw std::runtime_error("W5 MoE device scratch allocation failed");
-    }
-
-    void Qwen4Engine::Impl::matvec_raw(const uint8_t * base, GgufType type, uint64_t cols, uint64_t rows,
-                    const float * x, float * y) const {
-        if (use_gpu && gpu && cols <= 1048576 && rows <= 1048576 && cols * rows >= 262144) {
-            void * dev = nullptr;
-            auto it = gpu_weights.find(base);
-            if (it != gpu_weights.end()) dev = it->second;
-            if (dev && gpu_gemv(gpu, dev, (int)type, (int)rows, (int)cols, x, y)) {
-                ++gpu_calls;
-                ++gpu_calls_total;
-                return;
-            }
-        }
-        ++cpu_calls;
-        ++cpu_calls_total;
-        const size_t rb = type_row_bytes(type, (size_t)cols);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(rows >= 32)
-#endif
-        for (int64_t r = 0; r < (int64_t)rows; ++r) {
-            y[r] = row_dot(base + (size_t)r * rb, type, (size_t)cols, x);
-        }
-    }
-
-    void Qwen4Engine::Impl::matvec(const Tensor & t, const float * x, float * y) const {
-        matvec_raw(t.data, t.type, t.ne0(), t.rows(), x, y);
     }
 
     const uint8_t * Qwen4Engine::Impl::expert_ptr(const Tensor & t, int e) const {

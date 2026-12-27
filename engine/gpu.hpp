@@ -30,6 +30,8 @@ struct GpuWorkspace;
 // ---------------------------------------------------------------------------
 GpuHandle * gpu_create_hip(char * err, size_t err_cap);
 void gpu_destroy(GpuHandle * h);
+// Reap retired VramManager leases whose event fences are ready for this handle.
+size_t gpu_poll_reap_ready(GpuHandle * h);
 
 // ---------------------------------------------------------------------------
 // Streams

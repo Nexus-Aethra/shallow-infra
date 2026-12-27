@@ -190,6 +190,11 @@ public:
     // Feedback: compare actual top-k experts for a layer against the latest
     // published prediction and accumulate hit counters.
     void noteActualExperts(int layer, const std::vector<uint16_t> & actual);
+    // Feedback against a specific forecast snapshot.  The W4 MoE path captures
+    // the forecast before submitting the current token's probabilities, avoiding
+    // a race with the asynchronous sidecar publishing current-token probs.
+    void evaluateActualExperts(int layer, const std::vector<uint16_t> & actual,
+                               const std::vector<uint16_t> * forecast);
 
     struct Stats {
         uint64_t submitted = 0;
