@@ -1,0 +1,58 @@
+==> compiling gpu_hip.cpp (thin C ABI + si::memory wrapper, g++)
+==> build test_session_state
+==> run test_session_state (CPU)
+  [qwen4] bytes/session device = 629446656 (600.29 MiB); attention page = 65536 B; indexer pool/page = 51200000 B
+test_session_state: OK (115 checks)
+==> build test_page_manager
+==> run test_page_manager (CPU)
+test_page_manager: OK (207 checks)
+==> build test_expert_cache
+==> run test_expert_cache (CPU)
+test_expert_cache: OK (112 checks)
+==> build test_predictor_bridge
+==> run test_predictor_bridge (CPU)
+test_predictor_bridge: OK (78 checks)
+==> build test_vram_w4_integration
+==> run test_vram_w4_integration (CPU)
+[w4-vram] alloc_slot failed on 'w4_expert_gate_L0' hint=0
+test_vram_w4_integration: OK (456 checks)
+==> build test_w7_expert_sync
+==> run test_w7_expert_sync (CPU)
+test_w7_expert_sync: OK (721 checks)
+==> GPU smoke under flock /home/wpp/si-wt/.gpu_test.lock
+[vram] using initialised VramManager: pools=26 pool_total=9491328 B used=0 B live_leases=0
+W4_GPU_SMOKE: backend=hip-gfx906 total=17163091968 B (15.984 GiB) free=17142120448 B (15.965 GiB)
+W4_GPU_SMOKE: VramManager init pools=26 pool_total=9491328 B
+W4_GPU_SMOKE: GpuHandle created (compute+copy streams)
+W4_GPU_SMOKE: expert gate slot round-trip OK (19584 bytes)
+W4_GPU_SMOKE: expert evict/reload migration OK (gen bumped)
+W4_GPU_SMOKE: page evict/prefetch round-trip OK (8192 bytes)
+W4_GPU_SMOKE: session GDN spill/resume round-trip OK (4096 bytes)
+W4_GPU_SMOKE: after shutdown free=16984834048 B (baseline ~97353728 B used)
+W4_GPU_SMOKE: OK
+test_expert_cache: OK (158 checks)
+==> GPU smoke rc=0
+OK: W4 GPU smoke passed
+==> GPU hygiene check
+
+
+============================ ROCm System Management Interface ============================
+===================================== KFD Processes ======================================
+No KFD PIDs currently running
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+OK: No KFD PIDs
+
+
+============================ ROCm System Management Interface ============================
+================================== Memory Usage (Bytes) ==================================
+GPU[0]		: VRAM Total Memory (B): 17163091968
+GPU[0]		: VRAM Total Used Memory (B): 88506368
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+VRAM used=88506368 B (idle baseline ~97353728 B)
+OK: VRAM usage at baseline
+OK: no shallow-infra-engine process
+OK: :8080 not listening
+OK: GPU hygiene clean
+W4_TESTS: ALL PASSED

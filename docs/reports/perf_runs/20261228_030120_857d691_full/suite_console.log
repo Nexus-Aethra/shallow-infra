@@ -1,0 +1,22 @@
+[perf] output: docs/reports/perf_runs/20261228_030120_857d691_full
+[perf] commit=55332a4b0c3cacac31ab2039ad3e566d332ff48f dirty_files=4 host=wpp-To-be-filled-by-O-E-M
+[perf] VRAM used before suite: 88506368 B
+[perf] === canonical_t16_r1 (max_tokens=16) ===
+[perf] done canonical_t16_r1 wall=10898.9ms vram_after=88506368B residual=[]
+[perf] === canonical_t16_r2 (max_tokens=16) ===
+[perf] done canonical_t16_r2 wall=10770.5ms vram_after=88506368B residual=[]
+[perf] === canonical_t16_r3 (max_tokens=16) ===
+[perf] done canonical_t16_r3 wall=10691.1ms vram_after=5679304704B residual=[]
+[perf] === sweep_n1 (max_tokens=1) ===
+[perf] done sweep_n1 wall=4682.7ms vram_after=88506368B residual=[]
+[perf] === sweep_n8 (max_tokens=8) ===
+[perf] done sweep_n8 wall=7392.8ms vram_after=5889110016B residual=[]
+[perf] === sweep_n32 (max_tokens=32) ===
+[perf] done sweep_n32 wall=18094.4ms vram_after=88506368B residual=[]
+[perf] === once_prefill (max_tokens=16 once) ===
+[perf] done once_prefill wall=4633.4ms vram_after=88506368B residual=[]
+[perf] no residual engine process
+[perf] VRAM used after suite: 88506368 B (before 88506368 B)
+[perf] VRAM delta after suite: 0 B (0.0 MiB)
+[perf] report: docs/reports/perf_runs/20261228_030120_857d691_full/report.md
+[perf] metrics: docs/reports/perf_runs/20261228_030120_857d691_full/metrics.json

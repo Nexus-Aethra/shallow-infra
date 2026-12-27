@@ -142,6 +142,22 @@ def extract_stats(stats: dict | None):
     ec_clean = cleanup.get("expert_cache", {}) or {}
     chain = stats.get("gpu_chain", {}) or {}
     qsa = stats.get("qsa", {}) or {}
+    # 857d691+ emits the authoritative rich expert block at top-level "expert"
+    # (qwen4_stats.cpp): cumulative.prediction_hits / prediction_resident_rate
+    # and expert.predictor.dropped live there; runtime.expert_cache is a flat
+    # mirror that still lacks prediction_hits. Backfill the flat dicts so the
+    # rest of the parser sees one uniform schema.
+    expert_top = stats.get("expert", {}) if isinstance(stats.get("expert"), dict) else {}
+    expert_cum = expert_top.get("cumulative", {}) if isinstance(expert_top.get("cumulative"), dict) else {}
+    expert_pred = expert_top.get("predictor", {}) if isinstance(expert_top.get("predictor"), dict) else {}
+    if not ec.get("prediction_hits") and expert_cum.get("prediction_hits") is not None:
+        ec["prediction_hits"] = expert_cum.get("prediction_hits")
+    if not ec.get("prediction_resident_rate") and expert_cum.get("prediction_resident_rate") is not None:
+        ec["prediction_resident_rate"] = expert_cum.get("prediction_resident_rate")
+    if not ec.get("slots_per_layer") and expert_top.get("slots_per_layer") is not None:
+        ec["slots_per_layer"] = expert_top.get("slots_per_layer")
+    if not pred.get("dropped") and expert_pred.get("dropped") is not None:
+        pred["dropped"] = expert_pred.get("dropped")
 
     def pick(*pairs):
         out = {}
@@ -252,6 +268,8 @@ def extract_stats(stats: dict | None):
             ("demand_loads", ec.get("demand_loads")),
             ("prefetch_hits", ec.get("prefetch_hits")),
             ("prefetch_loads", ec.get("prefetch_loads")),
+            ("prediction_hits", ec.get("prediction_hits")),
+            ("prediction_resident_rate", ec.get("prediction_resident_rate")),
             ("evictions", ec.get("evictions")),
             ("evicted_next", ec.get("evicted_next")),
             ("skipped", ec.get("skipped")),
@@ -274,6 +292,9 @@ def extract_stats(stats: dict | None):
         ),
         "gpu_chain": chain if isinstance(chain, dict) else {},
         "qsa": qsa if isinstance(qsa, dict) else {},
+        "expert_cumulative": expert_cum if isinstance(expert_cum, dict) else {},
+        "expert_top_predictor": expert_pred if isinstance(expert_pred, dict) else {},
+        "prefetch_semantics": expert_top.get("prefetch_semantics"),
         "cleanup_present": bool(cleanup),
     }
 
@@ -334,10 +355,26 @@ def build_run(run_dir: Path, legacy=False, prompt_n=None, max_tokens=None,
     rates = {}
     dh, dl = ec.get("demand_hits"), ec.get("demand_loads")
     ph, pl = ec.get("prefetch_hits"), ec.get("prefetch_loads")
+    pred_h = ec.get("prediction_hits")
+    dropped = ec.get("prefetch_dropped")
     if isinstance(dh, (int, float)) and isinstance(dl, (int, float)) and dh + dl > 0:
         rates["demand_hit_rate"] = dh / (dh + dl)
         rates["demand_miss_rate"] = dl / (dh + dl)
-    if isinstance(ph, (int, float)) and isinstance(pl, (int, float)) and ph + pl > 0:
+    if isinstance(pred_h, (int, float)):
+        # strict-lifecycle-v2 schema (857d691+): prefetch_hits is the one-shot
+        # demand yield of real prefetch loads, so the yield is hits/loads;
+        # prediction_hits is the planning-time residency overlap and joins
+        # loads+dropped in the candidate funnel.
+        rates["prefetch_rate_semantics"] = "strict-lifecycle-v2"
+        rates["prefetch_yield_strict"] = (ph / pl) if isinstance(pl, (int, float)) and pl > 0 else 0.0
+        rates["prefetch_hit_rate"] = rates["prefetch_yield_strict"]
+        funnel = pred_h + (pl or 0) + (dropped or 0)
+        rates["planning_funnel"] = funnel
+        rates["prediction_resident_rate"] = (pred_h / funnel) if funnel > 0 else None
+    elif isinstance(ph, (int, float)) and isinstance(pl, (int, float)) and ph + pl > 0:
+        # Legacy schema (<857d691): prefetch_hits was the overlap metric and
+        # the reported rate used hits/(hits+loads); kept for historical suites.
+        rates["prefetch_rate_semantics"] = "legacy-overlap"
         rates["prefetch_hit_rate"] = ph / (ph + pl)
     if isinstance(pred.get("compared"), (int, float)) and pred["compared"] > 0:
         rates["predictor_feedback_hit_rate"] = pred.get("hits", 0) / pred["compared"]
@@ -401,6 +438,7 @@ def build_run(run_dir: Path, legacy=False, prompt_n=None, max_tokens=None,
         "predictor_cleanup": ex.get("predictor_cleanup", {}),
         "expert_cache": ec,
         "expert_cache_cleanup": ex.get("expert_cache_cleanup", {}),
+        "expert_cumulative": ex.get("expert_cumulative", {}),
         "expert_rates": rates,
         "gpu_chain": ex.get("gpu_chain", {}),
         "qsa": ex.get("qsa", {}),
@@ -486,6 +524,12 @@ def aggregate(runs):
             "expert_demand_loads": ("expert_cache", "demand_loads"),
             "expert_prefetch_hits": ("expert_cache", "prefetch_hits"),
             "expert_prefetch_loads": ("expert_cache", "prefetch_loads"),
+            "expert_prediction_hits": ("expert_cache", "prediction_hits"),
+            "expert_prefetch_dropped": ("expert_cache", "prefetch_dropped"),
+            "expert_slots_per_layer": ("expert_cache", "slots_per_layer"),
+            "expert_prefetch_yield": ("expert_rates", "prefetch_yield_strict"),
+            "prediction_resident_rate": ("expert_rates", "prediction_resident_rate"),
+            "planning_funnel": ("expert_rates", "planning_funnel"),
             "expert_evictions": ("expert_cache", "evictions"),
             "expert_h2d_bytes": ("expert_cache", "h2d_bytes"),
             "expert_device_bytes": ("expert_cache", "device_bytes"),
@@ -506,8 +550,18 @@ def aggregate(runs):
         # Rates from median counters.
         dh, dl = med.get("expert_demand_hits"), med.get("expert_demand_loads")
         ph, pl = med.get("expert_prefetch_hits"), med.get("expert_prefetch_loads")
+        pred_h = med.get("expert_prediction_hits")
         med["demand_hit_rate"] = (dh / (dh + dl)) if dh is not None and dl is not None and dh + dl else None
-        med["prefetch_hit_rate"] = (ph / (ph + pl)) if ph is not None and pl is not None and ph + pl else None
+        if pred_h is not None:
+            med["prefetch_rate_semantics"] = "strict-lifecycle-v2"
+            med["prefetch_hit_rate"] = (ph / pl) if ph is not None and pl else 0.0
+            dropped = med.get("expert_prefetch_dropped")
+            funnel = (pred_h or 0) + (pl or 0) + (dropped or 0)
+            med["planning_funnel"] = funnel
+            med["prediction_resident_rate"] = (pred_h / funnel) if funnel else None
+        else:
+            med["prefetch_rate_semantics"] = "legacy-overlap"
+            med["prefetch_hit_rate"] = (ph / (ph + pl)) if ph is not None and pl is not None and ph + pl else None
         med["predictor_feedback_hit_rate"] = None
         if med.get("predictor_compared"):
             med["predictor_feedback_hit_rate"] = (med.get("predictor_hits") or 0) / med["predictor_compared"]
@@ -573,7 +627,11 @@ def render_markdown(agg, ref=None, check=None, meta=None):
             ("D2H 字节 / 每 forward", f"{fmt_bytes(m.get('d2h_bytes'))} / {fmt_bytes(m.get('d2h_bytes_per_forward'))}"),
             ("copy_ops / compute_ops", f"{m.get('copy_ops')} / {m.get('compute_ops')}"),
             ("专家 demand 命中率", fmt_pct(m.get("demand_hit_rate"))),
-            ("专家 prefetch 命中率", fmt_pct(m.get("prefetch_hit_rate"))),
+            ("专家槽位/层 (slots_per_layer)", str(m.get("expert_slots_per_layer")) if m.get("expert_slots_per_layer") is not None else "n/a"),
+            ("预取严格 yield (strict hits/loads)", fmt_pct(m.get("expert_prefetch_yield")) if m.get("prefetch_rate_semantics") == "strict-lifecycle-v2" else fmt_pct(m.get("prefetch_hit_rate"))),
+            ("预测驻留率 prediction_hits/漏斗", fmt_pct(m.get("prediction_resident_rate")) if m.get("prediction_resident_rate") is not None else "n/a"),
+            ("prediction_hits / prefetch_loads / dropped", f"{m.get('expert_prediction_hits')} / {m.get('expert_prefetch_loads')} / {m.get('expert_prefetch_dropped')}"),
+            ("规划漏斗 (pred+load+drop)", str(m.get("planning_funnel")) if m.get("planning_funnel") is not None else "n/a"),
             ("专家 demand_loads / evictions", f"{m.get('expert_demand_loads')} / {m.get('expert_evictions')}"),
             ("专家 H2D 字节", fmt_bytes(m.get("expert_h2d_bytes"))),
             ("Predictor 反馈命中率", "未接线(compared=0)" if m.get("predictor_compared") in (0, None) else fmt_pct(m.get("predictor_feedback_hit_rate"))),
