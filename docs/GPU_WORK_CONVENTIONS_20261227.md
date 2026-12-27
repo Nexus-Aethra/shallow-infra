@@ -11,16 +11,15 @@
 
 ## 0. 统一显存管理器（2026-12-27 用户决定，强制）
 
-详细设计与冻结接口见 **`docs/GPU_VRAM_MANAGER_20261227.md`** 与 `engine/vram_manager.hpp`：
-- engine primary 进程内唯一 `si::VramManager`；**只有 `engine/vram_manager_hip.cpp` 允许 `hipMalloc/hipFree/hipMemGetInfo`**；
-  模块/插件/内核/测试不得直接调用 HIP 分配，只能用 `VramManager` lease（`alloc / alloc_slot / retain / release_after(fence) / poll_reap`）。
-- 启动按 `ModelSpec` + 实测 16GB HBM 预算预分配池（StaticWeights / ExpertSlotPool / QsaKvPages / GdnStateSlots / IndexerCache / WorkspaceActivations / MtpTentative / TestScratch）；
-  热路径只传 `lease.ptr`，不做每 token/每层分配，无管理器 RPC。
-- 控制面 host 侧元数据 + 配额 + fence 延迟回收；释放必须等 event/fence 完成；支持 pin/refcount/generation。
-- VramManager 只管物理池/配额/生命周期/统计；淘汰与预取策略归 ExpertSlotManager/ExpertCache、PageManager、SessionManager。
+详细设计与冻结接口见 **`docs/GPU_VRAM_MANAGER_20261227.md`**、`engine/memory/vram_manager.hpp`、`engine/memory/vram_types.hpp`、`plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory_abi.h`：
+- **两层落地**：逻辑 `VramManager` 在 `engine/memory/`（engine-core 模型无关 memory 模块，随 standalone engine 与 shallow-infra-qwen4-core 插件静态编译，`EngineRuntime` 持有其实例）；物理 HBM 分配/释放/`hipMemGetInfo`/copy stream/event/H2D/D2H 在 helper 内 `gfx906_memory.cpp`（C ABI），`gpu_hip.cpp` 只做薄封装。bundle 维持现有两个插件，不新增第三个；后端插件模型无关，策略只在 engine 层。
+- **只有 `plugins/.../cpp/gfx906_memory.cpp` 允许 `hipMalloc/hipFree/hipHostMalloc/hipHostFree/hipMemGetInfo`**；模块/插件/内核/测试不得直接调用 HIP 分配，只能用 `VramManager` lease（`alloc / alloc_slot / retain / release_after(fence) / poll_reap`）。
+- 启动按 `ModelSpec` + 实测 16GB HBM 预算预分配池（StaticWeights / ExpertSlotPool / QsaKvPages / GdnStateSlots / IndexerCache / WorkspaceActivations / MtpTentative / UploadStaging / TestScratch）；热路径只传 `lease.ptr`，无每 token/每层分配、无管理器 RPC。
+- 控制面 host 侧元数据/配额/fence 延迟回收；支持 pin/refcount/generation；**迁移/Residency**：`FREE/RESERVED/LOADING/READY/ACTIVE/PINNED/EVICTING/SPILLING`，`begin_load/begin_spill/poll_transitions/commit_speculative/rollback_speculative/release_after`；`HostBacking` 管 host 页/host expert tier；ACTIVE/PINNED 不可淘汰；所有迁移走 copy stream + event 与 compute stream 排序；冷 indexer 跨 PCIe 扫描有风险，优先保持活跃长上下文 indexer 常驻。
+- VramManager 只管物理池/配额/生命周期/统计/迁移记账；淘汰与预取策略归 ExpertSlotManager/ExpertCache、PageManager、SessionManager。
 - 跨进程插件组不默认共享 HBM；首版 GPU 热路径留在 engine 主组，禁止 per-step 中央显存服务。
-- W1：`gpu_hip.cpp` 去掉直接 `hipMalloc/hipFree`，`gpu_alloc/gpu_free/gpu_upload` 改走 VramManager。
-- W4：真实 GPU 路径的 `ICopyBackend` / SessionManager / PageManager / ExpertCache 的 device alloc/free 走 VramManager lease（mock CPU 后端例外）。
+- W1：实现 `gfx906_memory.cpp`（ABI 全部函数）；`gpu_hip.cpp` 去掉所有直接 `hip*` 运行时调用改为薄封装 C ABI；`gpu_alloc/gpu_free/gpu_upload` 走 VramManager。
+- W4：真实 GPU 路径的 `ICopyBackend` / SessionManager / PageManager / ExpertCache 的 device alloc/free 走 VramManager lease/状态机（mock CPU 后端例外），并实现 `HostBacking`（host 页/host expert tier）与迁移验收测试。
 
 ## 1. 硬约束（不可违反）
 
