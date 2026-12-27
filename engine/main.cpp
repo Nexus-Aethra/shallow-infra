@@ -82,7 +82,10 @@ int main(int argc, char ** argv) {
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else throw std::runtime_error("unknown arg: " + a);
     }
-    if (model_dir.empty() || (prompt.empty() && ids_str.empty())) { usage(); return 1; }
+    if (model_dir.empty() || (prompt.empty() && ids_str.empty() && ids_file.empty())) {
+        usage();
+        return 1;
+    }
 
     namespace fs = std::filesystem;
     std::error_code ec;
