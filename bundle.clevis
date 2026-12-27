@@ -1,0 +1,7 @@
+# Shallow Infra Clevis integration bundle
+bundle shallow-infra-bundle 0.1.0
+description Shallow Infra inference framework plugins (MI50/gfx906 backend + Qwen4 core)
+plugins {
+  plugins/shallow-infra-backend-hip-gfx906
+  plugins/shallow-infra-qwen4-core
+}

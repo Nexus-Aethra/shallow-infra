@@ -25,7 +25,8 @@ Shallow Infra 是自研大模型推理框架项目（仓库名 `shallow-infra`�
 | `docs/reports/MI50_ENV_AUDIT.md` | MI50 环境只读审计报告 |
 | `docs/reports/NEXUSDB_P1_API_REPORT.md` | NexusDB P1 API/事务/持久化/PLE 支撑实现报告 |
 | `docs/reports/PLUGIN_GROUP_SPIKE_REPORT.md` | 插件组 / 进程分裂 / 共享内存传输最小 spike 报告（原件 `plugin-group-spike/REPORT.md`） |
-| `.gitignore` | 排除本地敏感文件 `docs/SSH.md`（本目录当前未初始化 git） |
+| `bundle.clevis` | Clevis 整合包声明：`bundle shallow-infra-bundle 0.1.0`，列出 HIP gfx906 后端与 Qwen4 core 两个插件 |
+| `.gitignore` | 排除本地敏感文件 `docs/SSH.md`、构建产物与 target/build 目录；仓库已推送至 https://github.com/Nexus-Aethra/shallow-infra |
 
 > 凭据提醒：`docs/SSH.md` 是本地凭据文件，只保存在本机且权限为 600；任何报告、README、STATE、架构文档、git 历史与对外消息中都不得包含其中密码。
 
