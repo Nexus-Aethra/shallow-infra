@@ -43,17 +43,20 @@ else
 fi
 
 KERNEL_INC="$REPO/plugins/shallow-infra-backend-hip-gfx906/cpp"
-CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$ENGINE/memory" -I"$KERNEL_INC" -I"$ROCM_PATH/include")
+MEMORY_LIB="$REPO/memory"
+CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$MEMORY_LIB/include" -I"$KERNEL_INC" -I"$ROCM_PATH/include")
 
-# --- Engine memory module (logical VramManager, plain C++17) ----------------
-# EngineRuntime (cpp/clevis_plugin_entry.cpp) owns the VramManager instance, so
-# engine/memory/*.cpp is compiled statically into this plugin as well as into
-# the standalone engine.  Physical HBM alloc comes from the backend helper C ABI.
+# --- shallow-infra-memory (model-agnostic, backend-agnostic VramManager) ----
+# Every model plugin / standalone engine links the SAME memory library; here it
+# is compiled statically into the .so (PIC, hidden visibility).  EngineRuntime
+# (cpp/clevis_plugin_entry.cpp) owns the VramManager instance; physical HBM
+# allocation comes from the backend helper's IMemoryBackend implementation.
 MEM_OBJS=()
-echo "[1/3] compiling engine/memory/*.cpp"
-for src in "$ENGINE"/memory/*.cpp; do
+echo "[1/3] compiling memory/src/*.cpp (shallow-infra-memory)"
+for src in "$MEMORY_LIB"/src/*.cpp; do
   base="$(basename "$src" .cpp)"
-  "$CXX" "${CPPFLAGS_COMMON[@]}" -march=native -Wall -Wextra \
+  "$CXX" -std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -Wall -Wextra \
+    -I"$MEMORY_LIB/include" \
     -c "$src" -o "$OBJ_DIR/mem_${base}.o"
   MEM_OBJS+=("$OBJ_DIR/mem_${base}.o")
 done

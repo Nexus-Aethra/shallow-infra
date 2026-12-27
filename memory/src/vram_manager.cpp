@@ -1,17 +1,20 @@
-// Shallow Infra engine — VramManager host-side core.
+// shallow-infra-memory — VramManager host-side core.
 //
-// Pure C++17, no HIP dependency: physical memory comes only through the
-// injected VramPlatform hooks (engine/vram_manager_hip.cpp in production,
-// a fake allocator in engine/tests/test_vram_manager.cpp).
+// Pure C++17, model-agnostic and backend-agnostic: physical memory comes only
+// through the injected IMemoryBackend (implemented by a backend plugin such
+// as gfx906_memory.cpp, or a fake backend in CPU tests).
 //
-// Responsibilities (see engine/vram_manager.hpp and
+// Responsibilities (see shallow_infra/memory/vram_manager.hpp and
 // docs/GPU_VRAM_MANAGER_20261227.md):
 //   * own the declared pools (Arena / FixedSlot), quotas and bookkeeping;
-//   * hand out leases carrying owner / purpose / session / generation;
+//   * hand out leases carrying owner/purpose/session/layer/block/expert tags,
+//     generation and residency state;
 //   * pin / refcount / deferred-retire (fence-bound) lifetime;
+//   * residency state machine + migration tickets (begin_load / begin_spill /
+//     poll_transitions / commit_speculative / rollback_speculative);
 //   * host-side stats.  No per-token work: every method is a control-plane
 //     call made at startup, session create, page alloc or expert load.
-#include "vram_manager.hpp"
+#include "shallow_infra/memory/vram_manager.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -20,7 +23,7 @@
 #include <mutex>
 #include <utility>
 
-namespace si {
+namespace si::memory {
 
 namespace {
 
@@ -40,7 +43,7 @@ struct FreeBlock {
 };
 
 struct Pool {
-    VramPoolSpec spec;
+    PoolSpec spec;
     void * base = nullptr;
 
     // Arena free list: sorted by offset, coalesced.
@@ -57,7 +60,7 @@ struct Pool {
 };
 
 struct LeaseRec {
-    VramLease info;
+    Lease info;
     uint32_t refcount = 1;
     bool pinned = false;
     bool live = true;        // false == retired, waiting for reap
@@ -87,8 +90,8 @@ const char * residency_state_name(ResidencyState s) {
 
 struct VramManager::Impl {
     bool initialized = false;
-    VramBudgetPlan plan;
-    VramPlatform platform;
+    BudgetPlan plan;
+    IMemoryBackend * backend = nullptr;
     std::vector<Pool> pools;
     std::map<uint64_t, LeaseRec> leases; // live + retired, keyed by lease id
     uint64_t next_lease_id = 1;
@@ -115,7 +118,7 @@ struct VramManager::Impl {
                 if (rec.info.bytes <= p.used_bytes) p.used_bytes -= rec.info.bytes;
                 else p.used_bytes = 0;
                 if (p.live_leases > 0) --p.live_leases;
-                if (p.spec.kind == VramPoolKind::FixedSlot && rec.info.slot_index >= 0 &&
+                if (p.spec.kind == PoolKind::FixedSlot && rec.info.slot_index >= 0 &&
                     static_cast<uint32_t>(rec.info.slot_index) < p.slot_count) {
                     p.slot_used[static_cast<size_t>(rec.info.slot_index)] = 0;
                     if (p.live_slots > 0) --p.live_slots;
@@ -129,8 +132,8 @@ struct VramManager::Impl {
             leases.erase(it);
         }
         for (Pool & p : pools) {
-            if (p.base != nullptr && platform.free != nullptr) {
-                platform.free(platform.ctx, p.base, p.spec.bytes);
+            if (p.base != nullptr && backend != nullptr) {
+                backend->device_free(p.base, p.spec.bytes);
             }
             p.base = nullptr;
         }
@@ -153,7 +156,7 @@ struct VramManager::Impl {
     // Actually free the underlying slot/range once a retired lease is reaped.
     void free_resources_locked(LeaseRec & rec) {
         Pool & p = pools[rec.info.pool_index];
-        if (p.spec.kind == VramPoolKind::FixedSlot) {
+        if (p.spec.kind == PoolKind::FixedSlot) {
             if (rec.info.slot_index >= 0 && static_cast<uint32_t>(rec.info.slot_index) < p.slot_count) {
                 p.slot_used[static_cast<size_t>(rec.info.slot_index)] = 0;
                 if (p.live_slots > 0) --p.live_slots;
@@ -200,29 +203,24 @@ struct VramManager::Impl {
 VramManager::VramManager() : impl_(new Impl()) {}
 VramManager::~VramManager() { delete impl_; }
 
-VramManager & VramManager::instance() {
-    static VramManager mgr;
-    return mgr;
-}
-
-bool VramManager::init(const VramBudgetPlan & plan, const VramPlatform & platform, std::string * err) {
+bool VramManager::init(const BudgetPlan & plan, IMemoryBackend * backend, std::string * err) {
     auto fail = [&](const std::string & msg) {
         if (err) *err = msg;
         return false;
     };
     if (impl_->initialized) return fail("VramManager already initialised");
-    if (!platform.alloc || !platform.free) return fail("VramPlatform alloc/free hooks are null");
-    if (plan.pools.empty()) return fail("VramBudgetPlan has no pools");
-    if (plan.usable_bytes == 0) return fail("VramBudgetPlan usable_bytes is 0");
+    if (backend == nullptr) return fail("IMemoryBackend is null");
+    if (plan.pools.empty()) return fail("BudgetPlan has no pools");
+    if (plan.usable_bytes == 0) return fail("BudgetPlan usable_bytes is 0");
 
     // Validate plan before touching device memory.
     size_t sum = 0;
     for (size_t i = 0; i < plan.pools.size(); ++i) {
-        const VramPoolSpec & s = plan.pools[i];
+        const PoolSpec & s = plan.pools[i];
         if (s.bytes == 0) return fail("pool " + s.name + ": zero bytes");
         if (s.name.empty()) return fail("pool #" + std::to_string(i) + ": empty name");
         if (!is_power_of_two(s.alignment)) return fail("pool " + s.name + ": alignment must be power of two");
-        if (s.kind == VramPoolKind::FixedSlot) {
+        if (s.kind == PoolKind::FixedSlot) {
             if (s.slot_bytes == 0) return fail("pool " + s.name + ": FixedSlot needs slot_bytes");
             if (s.bytes % s.slot_bytes != 0) return fail("pool " + s.name + ": bytes % slot_bytes != 0");
             if (s.bytes / s.slot_bytes > std::numeric_limits<uint32_t>::max())
@@ -242,25 +240,25 @@ bool VramManager::init(const VramBudgetPlan & plan, const VramPlatform & platfor
     }
 
     impl_->plan = plan;
-    impl_->platform = platform;
+    impl_->backend = backend;
     impl_->pools.clear();
     impl_->pools.reserve(plan.pools.size());
 
-    for (const VramPoolSpec & spec : plan.pools) {
+    for (const PoolSpec & spec : plan.pools) {
         Pool p;
         p.spec = spec;
         p.spec.alignment = spec.alignment ? spec.alignment : kDefaultAlign;
-        p.base = platform.alloc(platform.ctx, spec.bytes);
+        p.base = backend->device_alloc(spec.bytes);
         if (p.base == nullptr) {
             // Roll back already allocated pools.
             for (Pool & done : impl_->pools) {
-                if (done.base && platform.free) platform.free(platform.ctx, done.base, done.spec.bytes);
+                if (done.base && backend) backend->device_free(done.base, done.spec.bytes);
             }
             impl_->pools.clear();
             return fail("platform alloc failed for pool " + spec.name + " (" +
                         std::to_string(spec.bytes) + " bytes)");
         }
-        if (p.spec.kind == VramPoolKind::FixedSlot) {
+        if (p.spec.kind == PoolKind::FixedSlot) {
             p.slot_count = static_cast<uint32_t>(p.spec.bytes / p.spec.slot_bytes);
             p.slot_used.assign(p.slot_count, 0);
         } else {
@@ -282,9 +280,9 @@ bool VramManager::init(const VramBudgetPlan & plan, const VramPlatform & platfor
 
 void VramManager::shutdown() { impl_->shutdown(); }
 bool VramManager::initialized() const { return impl_->initialized; }
-const VramBudgetPlan & VramManager::plan() const { return impl_->plan; }
+const BudgetPlan & VramManager::plan() const { return impl_->plan; }
 
-uint64_t VramManager::alloc(VramOwner owner, VramPurpose purpose, uint32_t session_id,
+uint64_t VramManager::alloc(Owner owner, Purpose purpose, uint32_t session_id,
                             size_t bytes, size_t alignment) {
     if (!impl_->initialized || bytes == 0) return kInvalidLease;
     for (size_t i = 0; i < impl_->pools.size(); ++i) {
@@ -295,21 +293,21 @@ uint64_t VramManager::alloc(VramOwner owner, VramPurpose purpose, uint32_t sessi
     return kInvalidLease;
 }
 
-uint64_t VramManager::alloc_in_pool(uint32_t pool_index, VramOwner owner, VramPurpose purpose,
+uint64_t VramManager::alloc_in_pool(uint32_t pool_index, Owner owner, Purpose purpose,
                                     uint32_t session_id, size_t bytes, size_t alignment) {
     if (!impl_->initialized) return kInvalidLease;
     if (pool_index >= impl_->pools.size() || bytes == 0) return kInvalidLease;
     Pool & p = impl_->pools[pool_index];
     ++impl_->alloc_calls;
 
-    VramLease info;
+    Lease info;
     info.pool_index = pool_index;
     info.owner = owner;
-    info.purpose = (purpose == VramPurpose::Custom) ? p.spec.purpose : purpose;
+    info.purpose = (purpose == Purpose::Custom) ? p.spec.purpose : purpose;
     info.session_id = session_id;
     info.bytes = bytes;
 
-    if (p.spec.kind == VramPoolKind::FixedSlot) {
+    if (p.spec.kind == PoolKind::FixedSlot) {
         // Whole-slot allocations only; size is rounded up to slot multiple.
         size_t slots = (bytes + p.spec.slot_bytes - 1) / p.spec.slot_bytes;
         if (slots != 1) return kInvalidLease; // multi-slot use alloc_slot in a loop or a bigger pool
@@ -373,11 +371,11 @@ uint64_t VramManager::alloc_in_pool(uint32_t pool_index, VramOwner owner, VramPu
     return info.id;
 }
 
-uint64_t VramManager::alloc_slot(uint32_t pool_index, VramOwner owner, uint32_t session_id,
+uint64_t VramManager::alloc_slot(uint32_t pool_index, Owner owner, uint32_t session_id,
                                  int32_t slot_index) {
     if (!impl_->initialized || pool_index >= impl_->pools.size()) return kInvalidLease;
     Pool & p = impl_->pools[pool_index];
-    if (p.spec.kind != VramPoolKind::FixedSlot) return kInvalidLease;
+    if (p.spec.kind != PoolKind::FixedSlot) return kInvalidLease;
     ++impl_->alloc_calls;
 
     int32_t chosen = -1;
@@ -397,7 +395,7 @@ uint64_t VramManager::alloc_slot(uint32_t pool_index, VramOwner owner, uint32_t 
     p.slot_used[static_cast<size_t>(chosen)] = 1;
     ++p.live_slots;
 
-    VramLease info;
+    Lease info;
     info.id = impl_->next_lease_id++;
     info.pool_index = pool_index;
     info.slot_index = chosen;
@@ -611,7 +609,7 @@ bool VramManager::rollback_speculative(uint64_t lease_id, uint64_t fence_event) 
     return true;
 }
 
-bool VramManager::lease_info(uint64_t lease_id, VramLease * out) const {
+bool VramManager::lease_info(uint64_t lease_id, Lease * out) const {
     auto it = impl_->leases.find(lease_id);
     if (it == impl_->leases.end()) return false;
     if (out) *out = it->second.info;
@@ -676,9 +674,9 @@ int VramManager::find_pool(const std::string & name) const {
     return -1;
 }
 
-void VramManager::stats(VramStats * out) const {
+void VramManager::stats(Stats * out) const {
     if (!out) return;
-    VramStats s;
+    Stats s;
     s.usable_bytes = impl_->plan.usable_bytes;
     s.reserve_bytes = impl_->plan.reserve_bytes;
     s.alloc_calls = impl_->alloc_calls;
@@ -687,7 +685,7 @@ void VramManager::stats(VramStats * out) const {
     s.generation_bumps = impl_->generation_bumps;
     s.peak_bytes = impl_->peak_bytes;
     for (const Pool & p : impl_->pools) {
-        VramPoolStats ps;
+        PoolStats ps;
         ps.name = p.spec.name;
         ps.purpose = p.spec.purpose;
         ps.kind = p.spec.kind;
@@ -723,4 +721,45 @@ uint32_t VramManager::live_leases() const {
     return n;
 }
 
-} // namespace si
+
+// ---------------------------------------------------------------------------
+// StateLayout / backend accessor helpers
+// ---------------------------------------------------------------------------
+std::vector<PoolSpec> StateLayout::to_pool_specs() const {
+    std::vector<PoolSpec> out;
+    out.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const StateLayoutEntry & e = entries[i];
+        PoolSpec s;
+        s.name = e.name.empty() ? ("layout_" + std::to_string(i)) : e.name;
+        if (e.layer != 0) s.name += ".layer" + std::to_string(e.layer);
+        // Ensure unique pool names even if entries collide.
+        for (size_t k = 0; out.size() > 0 && k < out.size(); ++k) {
+            if (out[k].name == s.name) {
+                s.name += "#" + std::to_string(i);
+                break;
+            }
+        }
+        s.purpose = e.purpose;
+        s.kind = e.slab ? PoolKind::Arena : PoolKind::FixedSlot;
+        s.slot_bytes = e.slab ? 0 : e.element_bytes;
+        s.bytes = e.element_bytes * e.element_count;
+        s.alignment = e.alignment;
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+bool VramManager::init_from_layout(const StateLayout & layout, size_t usable_bytes,
+                                   size_t reserve_bytes, IMemoryBackend * backend,
+                                   std::string * err) {
+    BudgetPlan plan;
+    plan.usable_bytes = usable_bytes;
+    plan.reserve_bytes = reserve_bytes;
+    plan.pools = layout.to_pool_specs();
+    return init(plan, backend, err);
+}
+
+IMemoryBackend * VramManager::backend() const { return impl_->backend; }
+
+} // namespace si::memory

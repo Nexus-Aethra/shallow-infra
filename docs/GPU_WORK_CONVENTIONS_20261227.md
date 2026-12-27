@@ -9,17 +9,16 @@
 
 > **显存口径（2026-12-27 紧急纠正，所有 agent 必须遵守）**：本机 MI50 实测 `rocm-smi --showmeminfo vram`：`VRAM Total Memory (B): 17163091968` = **15.984 GiB 总显存（16GB 卡）**，空闲基线 `97353728 B`（≈92.8 MiB），可用约 **15.493 GiB**。`rocm-smi --showproductname` 的 `Card Series: Vega 20 [Radeon Pro VII/Radeon Instinct MI50 32GB]` 是 ROCm 产品系列/SKU 字符串误标，**不代表实际显存**。一切显存预算、slot 数量、expert cache 预算、HBM 分配、测试 buffer 上限与验收数字必须按 16GB / 15.493 GiB 可用口径，通过 `rocm-smi --showmeminfo vram` 或 `hipMemGetInfo()` 现场取值；禁止引用 showproductname 的 32GB 字段作为依据。若代码/报告已按 32GB 推导，必须撤回并修正。
 
-## 0. 统一显存管理器（2026-12-27 用户决定，强制）
+## 0. 统一显存管理器（独立库 `shallow-infra-memory`，2026-12-27 用户决定，强制）
 
-详细设计与冻结接口见 **`docs/GPU_VRAM_MANAGER_20261227.md`**、`engine/memory/vram_manager.hpp`、`engine/memory/vram_types.hpp`、`plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory_abi.h`：
-- **两层落地**：逻辑 `VramManager` 在 `engine/memory/`（engine-core 模型无关 memory 模块，随 standalone engine 与 shallow-infra-qwen4-core 插件静态编译，`EngineRuntime` 持有其实例）；物理 HBM 分配/释放/`hipMemGetInfo`/copy stream/event/H2D/D2H 在 helper 内 `gfx906_memory.cpp`（C ABI），`gpu_hip.cpp` 只做薄封装。bundle 维持现有两个插件，不新增第三个；后端插件模型无关，策略只在 engine 层。
-- **只有 `plugins/.../cpp/gfx906_memory.cpp` 允许 `hipMalloc/hipFree/hipHostMalloc/hipHostFree/hipMemGetInfo`**；模块/插件/内核/测试不得直接调用 HIP 分配，只能用 `VramManager` lease（`alloc / alloc_slot / retain / release_after(fence) / poll_reap`）。
-- 启动按 `ModelSpec` + 实测 16GB HBM 预算预分配池（StaticWeights / ExpertSlotPool / QsaKvPages / GdnStateSlots / IndexerCache / WorkspaceActivations / MtpTentative / UploadStaging / TestScratch）；热路径只传 `lease.ptr`，无每 token/每层分配、无管理器 RPC。
-- 控制面 host 侧元数据/配额/fence 延迟回收；支持 pin/refcount/generation；**迁移/Residency**：`FREE/RESERVED/LOADING/READY/ACTIVE/PINNED/EVICTING/SPILLING`，`begin_load/begin_spill/poll_transitions/commit_speculative/rollback_speculative/release_after`；`HostBacking` 管 host 页/host expert tier；ACTIVE/PINNED 不可淘汰；所有迁移走 copy stream + event 与 compute stream 排序；冷 indexer 跨 PCIe 扫描有风险，优先保持活跃长上下文 indexer 常驻。
-- VramManager 只管物理池/配额/生命周期/统计/迁移记账；淘汰与预取策略归 ExpertSlotManager/ExpertCache、PageManager、SessionManager。
-- 跨进程插件组不默认共享 HBM；首版 GPU 热路径留在 engine 主组，禁止 per-step 中央显存服务。
-- W1：实现 `gfx906_memory.cpp`（ABI 全部函数）；`gpu_hip.cpp` 去掉所有直接 `hip*` 运行时调用改为薄封装 C ABI；`gpu_alloc/gpu_free/gpu_upload` 走 VramManager。
-- W4：真实 GPU 路径的 `ICopyBackend` / SessionManager / PageManager / ExpertCache 的 device alloc/free 走 VramManager lease/状态机（mock CPU 后端例外），并实现 `HostBacking`（host 页/host expert tier）与迁移验收测试。
+详细设计与冻结接口见 **`docs/GPU_VRAM_MANAGER_20261227.md`**、`memory/include/shallow_infra/memory/{types,backend,vram_manager}.hpp`、`plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory_abi.h`（namespace `si::memory`）：
+- **独立模型无关、后端无关 memory 库 `shallow-infra-memory`**：顶层 `memory/`（`libshallow_infra_memory.a`，`memory/build_memory.sh`，测试 `bash memory/tests/run_tests.sh`），只依赖抽象 `IMemoryBackend`（alloc/free/copy/event/mem_info）与 `PoolSpec`/`StateLayout`；不含 Qwen4 常量、不含 HIP 头。standalone engine、`shallow-infra-qwen4-core` 与未来模型插件都链接同一库，共享 `EngineRuntime` 持有的 manager 句柄；**不新增第三个 Clevis 插件**，bundle 仍只有现有两个插件；同进程直调零 RPC，若未来独立部署成插件只做控制面服务。
+- **后端可替换**：`shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp` 实现 `IMemoryBackend`（C 工厂 `si_hip_gfx906_memory_backend()`）+ `gfx906_memory_abi.h` 的 mem_*/stream_*/event_* C ABI；**只有它允许 `hipMalloc/hipFree/hipHostMalloc/hipHostFree/hipMemGetInfo` 及 hip 流/事件/拷贝调用**；换卡只换 backend 实现。`engine/gpu_hip.cpp` 只做薄封装（无 hip* 运行时调用/不 include HIP 头）；模块/内核/测试不得直接 hip 分配，只能用 `VramManager` lease。
+- 模型侧只提供 ModelConfig/StateLayout（`configs/qwen4-35b-a3b.json`、`configs/tiny-synth.json`）；Session/Expert/KV 策略只在 engine/模型适配层，后端插件模型无关。
+- 启动按 `ModelSpec` + 实测 16GB HBM 预算（总 15.984 GiB / 可用约 15.493 GiB，`IMemoryBackend::memory_info()`/`hipMemGetInfo`；禁止 showproductname 32GB 误标）预分配池（StaticWeights / ExpertSlotPool / KVCachePages / RecurrentStateSlots / IndexerCache / WorkspaceActivations / SpeculativeState / UploadStaging / TestScratch）；热路径只传 `lease.ptr`，无每 token/每层分配、无管理器 RPC。
+- 生命周期/迁移：`retain/release/release_after(fence)/poll_reap`、`pin/unpin`、`generation`；Residency：`FREE/RESERVED/LOADING/READY/ACTIVE/PINNED/EVICTING/SPILLING`，`begin_load/begin_spill/poll_transitions/commit_speculative/rollback_speculative`；`HostBacking` 管 host 页/host expert tier；ACTIVE/PINNED 不可淘汰；所有迁移走 copy stream + event 与 compute stream 排序；冷 indexer 跨 PCIe 扫描有风险，优先保持活跃长上下文 indexer 常驻。VramManager 管物理池/配额/生命周期/统计/迁移记账；淘汰与预取策略归 ExpertSlotManager/ExpertCache、PageManager、SessionManager。
+- W1：实现 `plugins/.../cpp/gfx906_memory.cpp`（`IMemoryBackend` + 工厂 + ABI 全部函数）；`gpu_hip.cpp` 改为薄封装 C ABI（`#include "gfx906_memory_abi.h"`，无 hip* 调用）；`gpu_alloc/gpu_free/gpu_upload` 走 `VramManager`；`gpu_create_hip` 在 VramManager 未初始化时用 `si_hip_gfx906_memory_backend()->memory_info()` 按 16GB 口径初始化最小计划。
+- W4：真实 GPU 路径的 `ICopyBackend` / SessionManager / PageManager / ExpertCache 的 device alloc/free 走 `si::memory::VramManager` lease/状态机（mock CPU 后端例外）；实现 `HostBacking`（host 页/host expert tier）与迁移验收测试；池推导用 `StateLayout`/`PoolSpec`（`memory_plan_builder` 或等价，输出 `si::memory::StateLayout`/`PoolSpec`）。
 
 ## 1. 硬约束（不可违反）
 

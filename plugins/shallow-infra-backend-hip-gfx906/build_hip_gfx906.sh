@@ -11,6 +11,7 @@ if [[ -f "$P0_ENV" ]]; then
   # shellcheck disable=SC1090
   source "$P0_ENV"
 fi
+REPO="$(cd "$ROOT/../.." && pwd)"
 OUT_DIR="${1:-$ROOT/build/hip-gfx906}"
 mkdir -p "$OUT_DIR"
 export HIPCC="${HIPCC:-hipcc}"
@@ -20,7 +21,7 @@ if [[ ${#SRCS[@]} -eq 0 ]]; then
   echo "no cpp/gfx906_*.cpp sources found under $ROOT" >&2
   exit 1
 fi
-"$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 -I"$ROOT/cpp" \
+"$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 -I"$ROOT/cpp" -I"$REPO/memory/include" \
   -o "$OUT_DIR/libshallow_infra_hip_gfx906.so" \
   "${SRCS[@]}"
 ls -lh "$OUT_DIR/libshallow_infra_hip_gfx906.so"
