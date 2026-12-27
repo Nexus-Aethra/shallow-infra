@@ -46,6 +46,7 @@ int main(int argc, char ** argv) {
     std::string prompt;
     std::string ids_str;
     std::string logits_out;
+    std::string stats_out;
     int max_tokens = 8;
     int threads = 0;
     bool verbose = false;
@@ -66,6 +67,7 @@ int main(int argc, char ** argv) {
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--temp") temp = std::stof(next());
         else if (a == "--logits-out") logits_out = next();
+        else if (a == "--stats-out") stats_out = next();
         else if (a == "--verbose") verbose = true;
         else if (a == "--once") once = true;
         else if (a == "--gpu") use_gpu = true;
@@ -125,6 +127,16 @@ int main(int argc, char ** argv) {
     const std::vector<float> * last_logits = nullptr;
     for (size_t i = 0; i < prompt_ids.size(); ++i) last_logits = &engine.forward(prompt_ids[i]);
 
+    auto write_stats = [&]() {
+        std::string js = "{\"expert\":" + engine.expert_stats_json() +
+                         ",\"qsa\":" + engine.qsa_stats_json() + "}\n";
+        if (!stats_out.empty()) {
+            std::ofstream f(stats_out, std::ios::trunc);
+            f << js;
+        }
+        if (verbose) std::fprintf(stderr, "[engine] stats %s", js.c_str());
+    };
+
     if (once) {
         int best = argmax(*last_logits);
         std::printf("next_token=%d text=", best);
@@ -134,6 +146,7 @@ int main(int argc, char ** argv) {
             std::ofstream f(logits_out, std::ios::binary);
             f.write((const char *)last_logits->data(), (std::streamsize)(last_logits->size() * sizeof(float)));
         }
+        write_stats();
         return 0;
     }
 
@@ -181,5 +194,6 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "[engine] total %.1f ms\n",
                      std::chrono::duration<double, std::milli>(t2 - t0).count());
     }
+    write_stats();
     return 0;
 }

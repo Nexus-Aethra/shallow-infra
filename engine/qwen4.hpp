@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,6 +12,8 @@
 #include "tokenizer.hpp"
 
 namespace si {
+
+using ExpertPredictionMap = std::map<int, std::vector<uint16_t>>;
 
 struct Qwen4Config {
     int n_layer = 40;           // trunk layers (MTP layer 40 excluded)
@@ -38,6 +41,9 @@ struct Qwen4Config {
     int ple_eos_id = 248044;
     int compress_ratio = 4;
     int indexer_top_k = 2048;
+    int indexer_heads = 4;
+    int indexer_head_dim = 128;
+    std::vector<int> compress_ratios; // per trunk layer, 0 for recurrent layers
 };
 
 class Qwen4Engine {
@@ -53,6 +59,14 @@ public:
     // Process one token at the next sequence position and return its full logits.
     const std::vector<float> & forward(int token_id);
     int seq_len() const;
+
+    // Dynamic expert slot-cache / QSA indexer telemetry (JSON).
+    std::string expert_stats_json() const;
+    std::string qsa_stats_json() const;
+    // Inject the one-token-ahead expert prediction from the CPU sidecar / RPC.
+    // Keys are trunk layer ids; values are predicted expert ids. When unset, the
+    // built-in recency predictor drives admission and LRU is the fallback.
+    void set_expert_prediction(const ExpertPredictionMap & prediction);
 
 private:
     struct Impl;

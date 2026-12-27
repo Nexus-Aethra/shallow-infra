@@ -1,6 +1,10 @@
 #include "qwen4.hpp"
 #include "gpu.hpp"
+#include "qsa_indexer.hpp"
+#include "expert_slot_manager.hpp"
 #include <unordered_map>
+#include <deque>
+#include <array>
 
 #include <algorithm>
 #include <array>
@@ -9,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <numeric>
 #include <stdexcept>
@@ -103,6 +108,12 @@ struct Qwen4Engine::Impl {
         const Tensor * wo = nullptr;
         const float * q_norm = nullptr;
         const float * k_norm = nullptr;
+        // QSA block indexer (qwen4exp indexer.* tensors), present on QSA layers.
+        const Tensor * idx_q = nullptr;
+        const Tensor * idx_k = nullptr;
+        const float * idx_q_norm = nullptr;
+        const float * idx_k_norm = nullptr;
+        int kpool = 4;
     };
     struct HcW {
         const float * norm = nullptr;       // F32 [hc*hidden]
@@ -135,8 +146,15 @@ struct Qwen4Engine::Impl {
         std::vector<float> ssm;       // [32][128][128] (row-major transposed state M[j][i])
     };
     struct QsaState {
-        std::vector<float> k_cache; // [tokens][512]
+        std::vector<float> k_cache; // [tokens][kv_dim]
         std::vector<float> v_cache;
+        // Block indexer caches: raw projected keys [n_cells][idx_dim] and the
+        // normed+RoPEd pooled keys [n_pools][idx_dim].
+        std::vector<float> idx_raw;
+        std::vector<float> idx_pools;
+        uint64_t idx_queries = 0;
+        uint64_t idx_selected_cells_total = 0;
+        uint64_t idx_pools_total = 0;
     };
 
     const GgufModel & model;
@@ -181,10 +199,109 @@ struct Qwen4Engine::Impl {
     bool use_gpu = false;
     GpuHandle * gpu = nullptr;
     std::unordered_map<const uint8_t *, void *> gpu_weights;
-    std::unordered_map<const uint8_t *, void *> gpu_experts;
     std::vector<std::pair<void *, size_t>> gpu_owned;
     mutable uint64_t gpu_calls = 0;
     mutable uint64_t cpu_calls = 0;
+    mutable uint64_t gpu_calls_total = 0;
+    mutable uint64_t cpu_calls_total = 0;
+
+    // ---- Prediction-driven dynamic expert slot cache ----
+    // The ExpertSlotManager is the qwen4-core-compatible residency/state
+    // machine (Free/Loading/Ready/InUse, current∪next protection, demand vs
+    // prefetch, event completion, LRU tie-break). slot_dev holds the fixed GPU
+    // slot buffers that the manager assigns to (layer, slot).
+    struct SlotDev {
+        std::array<void *, 3> p{nullptr, nullptr, nullptr};
+        std::array<size_t, 3> b{0, 0, 0};
+    };
+    std::unique_ptr<ExpertSlotManager> expert_mgr;
+    std::vector<std::vector<SlotDev>> slot_dev; // [dynamic layer][slot]
+    // policy copy event id -> one or more HIP copy event ids (3 matrices/expert)
+    std::unordered_map<uint64_t, std::vector<uint64_t>> copy_events;
+    bool expert_cache_enabled = false;
+    bool expert_gpu_ok = false;
+    bool async_prefetch = true;
+    int slots_per_layer_cfg = kQwen4DefaultSlotsPerLayer;
+    // Recency fallback predictor (only used when no sidecar/RPC prediction).
+    //
+    // It is deliberately a *forecast driver*, not a cache policy: the
+    // ExpertSlotManager still owns admission/eviction.  For token t it returns
+    // a candidate set for t+1 = the current experts (persistence) followed by
+    // the most-recently-used experts not in current, up to prefetch_k.  A real
+    // one-token-ahead CPU sidecar replaces this via set_expert_prediction().
+    struct RecencyPredictor {
+        int pred_k = 16; // forecast candidate count (may exceed topk=8)
+        std::map<int, std::deque<uint16_t>> recent;
+        explicit RecencyPredictor(int k) : pred_k(k) {}
+        void observe(int layer, const std::vector<uint16_t> & cur) {
+            auto & dq = recent[layer];
+            std::deque<uint16_t> nd;
+            auto add = [&](uint16_t e) {
+                if (std::find(nd.begin(), nd.end(), e) == nd.end()) nd.push_back(e);
+            };
+            for (uint16_t e : cur) add(e);
+            for (uint16_t e : dq) add(e);
+            while (nd.size() > (size_t)kQwen4NumExperts) nd.pop_back();
+            dq.swap(nd);
+        }
+        // Update MRU with the just-revealed current set and forecast t+1.
+        std::vector<uint16_t> forecast_next(int layer,
+                                              const std::vector<uint16_t> & cur) {
+            observe(layer, cur);
+            std::vector<uint16_t> out;
+            auto push = [&](uint16_t e) {
+                if ((int)out.size() >= pred_k) return;
+                if (std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+            };
+            for (uint16_t e : cur) push(e); // persistence: current experts first
+            for (uint16_t e : recent[layer]) push(e);
+            return out;
+        }
+    };
+    std::unique_ptr<RecencyPredictor> predictor;
+    // One-shot prediction delivered by the external CPU async sidecar / RPC
+    // host for the next forward step (keyed by dynamic layer).
+    ExpertPredictionMap external_prediction_;
+    bool external_active_ = false;
+    // Optional static prediction file (SI_EXPERT_PREDICT_FILE), re-applied
+    // every step as a sidecar stand-in for tests / offline RPC replay.
+    ExpertPredictionMap file_prediction_;
+    uint64_t expert_tokens_seen = 0;
+    std::string predictor_source_ = "recency";
+    // Cumulative counters across all steps (the manager only keeps the last
+    // step report plus the prefetch-completion total).
+    uint64_t cum_overlap = 0, cum_demand_hits = 0, cum_demand_loads = 0;
+    uint64_t cum_prefetch_hits = 0, cum_prefetch_loads = 0, cum_prefetch_dropped = 0;
+    uint64_t cum_evictions = 0, cum_evicted_next = 0, cum_inflight_waits = 0;
+
+    // Parse the simple sidecar prediction text format:
+    //   <layer>[:]<e1>,<e2>,...   (one line per layer; '#' comments)
+    static ExpertPredictionMap parse_prediction_file(const std::string & path) {
+        ExpertPredictionMap out;
+        std::ifstream f(path);
+        if (!f) return out;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::vector<int> nums;
+            int cur = 0;
+            bool have = false;
+            for (char c : line) {
+                if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); have = true; }
+                else if (have) { nums.push_back(cur); cur = 0; have = false; }
+            }
+            if (have) nums.push_back(cur);
+            if (nums.size() < 2) continue;
+            const int layer = nums[0];
+            std::vector<uint16_t> exps;
+            for (size_t i = 1; i < nums.size(); ++i)
+                if (nums[i] >= 0 && nums[i] < kQwen4NumExperts)
+                    exps.push_back((uint16_t)nums[i]);
+            if (layer >= 0 && layer < kQwen4MainLayers && !exps.empty())
+                out[layer] = std::move(exps);
+        }
+        return out;
+    }
 
     void dump_i32(const std::string & name, int il, const int * data, size_t n) {
         if (!dump_enabled) return;
@@ -262,57 +379,319 @@ struct Qwen4Engine::Impl {
                 own(dev, (size_t)t.nbytes);
                 gpu_weights.emplace(t.data, dev);
             }
-            int expert_layers = 0;
-            const char * el = std::getenv("SI_GPU_EXPERT_LAYERS");
-            if (el && *el) {
-                const int want = (std::strcmp(el, "all") == 0) ? cfg.n_layer : std::atoi(el);
-                for (int il = 0; il < want && il < cfg.n_layer; ++il) {
-                    char nm[3][96];
-                    std::snprintf(nm[0], sizeof(nm[0]), "blk.%d.ffn_gate_exps.weight", il);
-                    std::snprintf(nm[1], sizeof(nm[1]), "blk.%d.ffn_up_exps.weight", il);
-                    std::snprintf(nm[2], sizeof(nm[2]), "blk.%d.ffn_down_exps.weight", il);
-                    const Tensor * ts[3] = { model.find_tensor(nm[0]), model.find_tensor(nm[1]), model.find_tensor(nm[2]) };
-                    if (!ts[0] || !ts[1] || !ts[2]) break;
-                    void * dev[3] = { nullptr, nullptr, nullptr };
-                    bool ok = true;
-                    for (int j = 0; j < 3; ++j) {
-                        dev[j] = gpu_upload(gpu, ts[j]->data, (size_t)ts[j]->nbytes);
-                        if (!dev[j]) { ok = false; break; }
-                    }
-                    if (!ok) {
-                        for (int j = 0; j < 3; ++j) if (dev[j]) {
-                            gpu_free_weight(gpu, dev[j], (size_t)ts[j]->nbytes);
-                        }
-                        break;
-                    }
-                    for (int j = 0; j < 3; ++j) own(dev[j], (size_t)ts[j]->nbytes);
-                    for (int j = 0; j < 3; ++j) {
-                        const Tensor & t = *ts[j];
-                        const size_t stride = (size_t)t.dims[1] * t.row_bytes();
-                        for (int e = 0; e < cfg.n_experts; ++e) {
-                            const uint8_t * hp = t.data + (size_t)e * stride;
-                            uint8_t * dp = static_cast<uint8_t *>(dev[j]) + (size_t)e * stride;
-                            gpu_experts.emplace(hp, dp);
-                        }
-                    }
-                    ++expert_layers;
-                }
-            }
+            init_expert_cache();
             if (verbose) {
-                std::fprintf(stderr, "[engine] GPU gfx906 offload: %zu tensors + %d expert layers (%zu slices), %.2f MB (skipped=%zu)\n",
-                             gpu_weights.size(), expert_layers, gpu_experts.size(),
-                             double(gpu_bytes_used(gpu)) / (1024.0 * 1024.0), skipped);
+                const ParamManagerState st = expert_mgr ? expert_mgr->state() : ParamManagerState{};
+                std::fprintf(stderr,
+                    "[engine] GPU gfx906 offload: %zu weight tensors, %.2f MB total (skipped=%zu); "
+                    "dynamic expert pool %zu slots x %d/layer, budget %llu MiB, async_prefetch=%d\n",
+                    gpu_weights.size(), double(gpu_bytes_used(gpu)) / (1024.0 * 1024.0), skipped,
+                    st.total_slots, slots_per_layer_cfg,
+                    (unsigned long long)(expert_mgr ? expert_mgr->state().gpu_expert_cache_mib : 0),
+                    (int)async_prefetch);
             }
         } catch (...) {
             for (auto & own_pair : gpu_owned) gpu_free_weight(gpu, own_pair.first, own_pair.second);
             gpu_owned.clear();
             gpu_weights.clear();
-            gpu_experts.clear();
+            copy_events.clear();
             gpu_destroy(gpu);
             gpu = nullptr;
             use_gpu = false;
             throw;
         }
+    }
+
+    // ---- Dynamic expert slot cache wiring (policy = ExpertSlotManager) ----
+    void init_expert_cache() {
+        const char * dis = std::getenv("SI_GPU_EXPERT_CACHE");
+        if (dis && std::string(dis) == "0") {
+            expert_cache_enabled = false;
+            return;
+        }
+        const char * old_layers = std::getenv("SI_GPU_EXPERT_LAYERS");
+        if (old_layers && *old_layers) {
+            std::fprintf(stderr,
+                "[engine] note: SI_GPU_EXPERT_LAYERS static preload was replaced by the "
+                "prediction-driven dynamic slot cache (SI_GPU_EXPERT_SLOTS_PER_LAYER / "
+                "SI_GPU_EXPERT_CACHE_MB); ignoring '%s'.\n", old_layers);
+        }
+        int per_layer = 0;
+        uint64_t budget_mib = 8192;
+        if (const char * b = std::getenv("SI_GPU_EXPERT_CACHE_MB")) {
+            uint64_t v = std::strtoull(b, nullptr, 10);
+            if (v > 0) budget_mib = v;
+        }
+        if (const char * s = std::getenv("SI_GPU_EXPERT_SLOTS_PER_LAYER")) {
+            int v = std::atoi(s);
+            if (v > 0) per_layer = v;
+        }
+        if (per_layer <= 0) {
+            // MI50 16GB default: size the pool from the real per-expert bytes,
+            // keeping ~8 GiB for experts (non-expert weights occupy ~2.2 GiB).
+            uint64_t slot_bytes = 2ULL * 1024 * 1024;
+            if (layers.size() > 0 && layers[0].moe.gate_exps && layers[0].moe.up_exps &&
+                layers[0].moe.down_exps) {
+                slot_bytes = expert_slice_bytes(*layers[0].moe.gate_exps) +
+                             expert_slice_bytes(*layers[0].moe.up_exps) +
+                             expert_slice_bytes(*layers[0].moe.down_exps);
+            }
+            const uint64_t budget_bytes = budget_mib * 1024ULL * 1024ULL;
+            per_layer = int(budget_bytes / (uint64_t(kQwen4MainLayers) * slot_bytes));
+            per_layer = std::max(8, std::min(per_layer, kQwen4DefaultSlotsPerLayer));
+        }
+        slots_per_layer_cfg = per_layer;
+        expert_mgr = std::make_unique<ExpertSlotManager>(
+            per_layer, kQwen4MainLayers, kQwen4NumLayers, kQwen4NumExperts, budget_mib);
+        slot_dev.assign((size_t)kQwen4MainLayers,
+                        std::vector<SlotDev>((size_t)per_layer));
+        int prefetch_k = 16;
+        if (const char * k = std::getenv("SI_EXPERT_PREFETCH_K")) {
+            int v = std::atoi(k);
+            if (v > 0) prefetch_k = v;
+        }
+        predictor = std::make_unique<RecencyPredictor>(prefetch_k);
+        if (const char * p = std::getenv("SI_EXPERT_PREDICTOR")) {
+            if (std::string(p) == "none") predictor->pred_k = 0; // no forecast: demand + LRU fallback
+        }
+        if (const char * a = std::getenv("SI_GPU_ASYNC_PREFETCH")) {
+            async_prefetch = (std::string(a) != "0");
+        }
+        if (const char * pf = std::getenv("SI_EXPERT_PREDICT_FILE")) {
+            file_prediction_ = parse_prediction_file(pf);
+            if (verbose)
+                std::fprintf(stderr, "[engine] loaded static expert prediction file: %zu layers\n",
+                             file_prediction_.size());
+        }
+        expert_cache_enabled = true;
+        expert_gpu_ok = true;
+    }
+
+    const Tensor * expert_tensor(int il, int j) const {
+        const auto & M = layers[(size_t)il].moe;
+        if (j == 0) return M.gate_exps;
+        if (j == 1) return M.up_exps;
+        return M.down_exps;
+    }
+    size_t expert_slice_bytes(const Tensor & t) const {
+        return (size_t)t.dims[1] * t.row_bytes();
+    }
+    const uint8_t * expert_slice_host(const Tensor & t, int e) const {
+        return t.data + (uint64_t)e * ((uint64_t)t.dims[1] * t.row_bytes());
+    }
+
+    void ensure_slot_device(int il, int si) {
+        SlotDev & sd = slot_dev[(size_t)il][(size_t)si];
+        for (int j = 0; j < 3; ++j) {
+            if (sd.p[j]) continue;
+            const Tensor * t = expert_tensor(il, j);
+            const size_t nbytes = expert_slice_bytes(*t);
+            void * dev = gpu_alloc(gpu, nbytes);
+            if (!dev) throw std::runtime_error("expert slot hipMalloc failed");
+            sd.p[j] = dev;
+            sd.b[j] = nbytes;
+            gpu_owned.emplace_back(dev, nbytes);
+        }
+    }
+
+    // Execute the copy ops emitted by plan_layer; map policy events to HIP.
+    void execute_expert_ops(int il, const std::vector<ExpertCopyOp> & ops) {
+        for (const ExpertCopyOp & op : ops) {
+            ensure_slot_device(il, op.slot);
+            SlotDev & sd = slot_dev[(size_t)il][(size_t)op.slot];
+            std::vector<uint64_t> gevs;
+            bool ok = true;
+            for (int j = 0; j < 3; ++j) {
+                const Tensor * t = expert_tensor(il, j);
+                const uint8_t * host = expert_slice_host(*t, op.expert_id);
+                uint64_t gev = gpu_copy_async(gpu, sd.p[j], host, sd.b[j]);
+                if (!gev) { ok = false; break; }
+                gevs.push_back(gev);
+            }
+            if (!ok) {
+                for (uint64_t g : gevs) gpu_copy_release(gpu, g);
+                throw std::runtime_error("expert H2D copy failed");
+            }
+            if (op.reason == CopyReason::Demand || !async_prefetch) {
+                for (uint64_t g : gevs) {
+                    if (!gpu_copy_wait(gpu, g)) throw std::runtime_error("expert copy wait failed");
+                    gpu_copy_release(gpu, g);
+                }
+                if (op.reason == CopyReason::Prefetch && !async_prefetch) {
+                    // Synchronous fallback: the copy is already complete.
+                    expert_mgr->complete_upload(op.event_id);
+                }
+            } else {
+                copy_events[op.event_id] = std::move(gevs);
+            }
+        }
+    }
+
+    void wait_demand_events(const std::vector<uint64_t> & policy_events) {
+        for (uint64_t pe : policy_events) {
+            auto it = copy_events.find(pe);
+            if (it == copy_events.end()) continue;
+            for (uint64_t g : it->second) {
+                if (!gpu_copy_wait(gpu, g)) throw std::runtime_error("demand prefetch wait failed");
+                gpu_copy_release(gpu, g);
+            }
+            copy_events.erase(it);
+        }
+    }
+
+    // Poll copy-stream prefetch events and promote Loading -> Ready.
+    void poll_prefetch_events() {
+        for (auto it = copy_events.begin(); it != copy_events.end();) {
+            bool ready = true;
+            for (uint64_t g : it->second)
+                if (!gpu_copy_ready(gpu, g)) { ready = false; break; }
+            if (!ready) { ++it; continue; }
+            const uint64_t pe = it->first;
+            for (uint64_t g : it->second) gpu_copy_release(gpu, g);
+            it = copy_events.erase(it);
+            try {
+                expert_mgr->complete_upload(pe);
+            } catch (const std::exception &) {
+                // Already consumed by a demand wait; safe to ignore.
+            }
+        }
+    }
+
+    void begin_token_experts() {
+        if (!expert_cache_enabled || !expert_gpu_ok) return;
+        // External sidecar prediction is one-shot for this step; the static
+        // file stand-in is re-applied each step. Otherwise the online
+        // per-layer recency forecast supplies t+1 inside plan_layer.
+        if (!file_prediction_.empty()) {
+            external_prediction_ = file_prediction_;
+            external_active_ = true;
+            predictor_source_ = "external_file";
+        } else if (external_active_) {
+            predictor_source_ = "external";
+        } else {
+            predictor_source_ = (predictor && predictor->pred_k > 0) ? "recency" : "none";
+        }
+        expert_mgr->begin_token(external_active_ ? external_prediction_ : ExpertPredictionMap{});
+        ++expert_tokens_seen;
+    }
+
+    void end_token_experts() {
+        if (!expert_cache_enabled || !expert_gpu_ok) return;
+        try {
+            expert_mgr->end_step();
+            poll_prefetch_events();
+            const ExpertStepReport & lr = expert_mgr->last_report();
+            cum_overlap += lr.overlap_current_next_total;
+            cum_demand_hits += lr.demand_hits_total;
+            cum_demand_loads += lr.demand_loads_total;
+            cum_prefetch_hits += lr.prefetch_hits_total;
+            cum_prefetch_loads += lr.prefetch_loads_total;
+            cum_prefetch_dropped += lr.prefetch_dropped_total;
+            cum_evictions += lr.evictions_total;
+            cum_evicted_next += lr.evicted_next_predicted_total;
+            cum_inflight_waits += lr.demand_inflight_waits_total;
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "[engine] expert cache end_step error: %s\n", e.what());
+        }
+        external_active_ = false;
+        external_prediction_.clear();
+    }
+
+    // Resolve the per-layer one-token-ahead prediction for this plan call.
+    const std::vector<uint16_t> * resolve_next_prediction(
+            int il, const std::vector<uint16_t> & current,
+            std::vector<uint16_t> & storage) {
+        if (external_active_) {
+            auto it = external_prediction_.find(il);
+            if (it != external_prediction_.end()) storage = it->second;
+            return &storage;
+        }
+        if (predictor && predictor->pred_k > 0) {
+            storage = predictor->forecast_next(il, current);
+            return &storage;
+        }
+        return nullptr;
+    }
+
+    // GPU GEMV for one resident expert slot; returns false on any failure.
+    bool expert_slot_gemv(int il, int si, int j, const Tensor & t, int rows, int cols,
+                          const float * x, float * y) {
+        SlotDev & sd = slot_dev[(size_t)il][(size_t)si];
+        if (!sd.p[j]) return false;
+        if (!gpu_gemv(gpu, sd.p[j], (int)t.type, rows, cols, x, y)) return false;
+        ++gpu_calls;
+        ++gpu_calls_total;
+        return true;
+    }
+
+    std::string expert_stats_json() const {
+        if (!expert_mgr) return "{\"enabled\":false}";
+        const ParamManagerState s = expert_mgr->state();
+        const ExpertStepReport & lr = expert_mgr->last_report();
+        const uint64_t demand_total = cum_demand_hits + cum_demand_loads;
+        const uint64_t prefetch_total = cum_prefetch_hits + cum_prefetch_loads;
+        const double demand_hit_rate = demand_total ? double(cum_demand_hits) / double(demand_total) : 0.0;
+        const double prefetch_hit_rate = prefetch_total ? double(cum_prefetch_hits) / double(prefetch_total) : 0.0;
+        char buf[4096];
+        std::snprintf(buf, sizeof(buf),
+            "{\"enabled\":true,\"predictor\":\"%s\",\"async_prefetch\":%s,"
+            "\"slots_per_layer\":%d,\"total_slots\":%zu,\"free\":%zu,\"loading\":%zu,"
+            "\"ready\":%zu,\"in_use\":%zu,\"resident_experts\":%zu,"
+            "\"inflight_uploads\":%zu,\"inflight_bytes\":%llu,\"completed_uploads\":%llu,"
+            "\"gpu_bytes_used\":%llu,\"gpu_calls_total\":%llu,\"cpu_calls_total\":%llu,"
+            "\"prefetch_k\":%d,\"steps\":%llu,"
+            "\"cumulative\":{\"overlap\":%llu,\"demand_hits\":%llu,\"demand_loads\":%llu,"
+            "\"demand_hit_rate\":%.4f,\"prefetch_hits\":%llu,\"prefetch_loads\":%llu,"
+            "\"prefetch_hit_rate\":%.4f,\"prefetch_dropped\":%llu,\"evictions\":%llu,"
+            "\"evicted_next_predicted\":%llu,\"inflight_demand_waits\":%llu},"
+            "\"last_step\":{\"step_id\":%llu,\"overlap\":%zu,\"demand_hits\":%zu,"
+            "\"demand_loads\":%zu,\"prefetch_hits\":%zu,\"prefetch_loads\":%zu,"
+            "\"prefetch_dropped\":%zu,\"evictions\":%zu,\"evicted_next\":%zu,"
+            "\"working_set_guard\":%s}}",
+            predictor_source_.c_str(),
+            async_prefetch ? "true" : "false",
+            s.slots_per_layer, s.total_slots, s.free_slots, s.loading_slots, s.ready_slots,
+            s.in_use_slots, s.resident_experts, s.inflight_prefetch_uploads,
+            (unsigned long long)s.inflight_prefetch_bytes,
+            (unsigned long long)s.completed_uploads_total,
+            (unsigned long long)(gpu ? gpu_bytes_used(gpu) : 0),
+            (unsigned long long)gpu_calls_total, (unsigned long long)cpu_calls_total,
+            predictor ? predictor->pred_k : 0,
+            (unsigned long long)expert_tokens_seen,
+            (unsigned long long)cum_overlap, (unsigned long long)cum_demand_hits,
+            (unsigned long long)cum_demand_loads, demand_hit_rate,
+            (unsigned long long)cum_prefetch_hits, (unsigned long long)cum_prefetch_loads,
+            prefetch_hit_rate, (unsigned long long)cum_prefetch_dropped,
+            (unsigned long long)cum_evictions, (unsigned long long)cum_evicted_next,
+            (unsigned long long)cum_inflight_waits,
+            (unsigned long long)lr.step_id, lr.overlap_current_next_total,
+            lr.demand_hits_total, lr.demand_loads_total, lr.prefetch_hits_total,
+            lr.prefetch_loads_total, lr.prefetch_dropped_total, lr.evictions_total,
+            lr.evicted_next_predicted_total,
+            lr.working_set_guard_passed ? "true" : "false");
+        return std::string(buf);
+    }
+
+    std::string qsa_stats_json() const {
+        uint64_t queries = 0, cells = 0, pools = 0;
+        for (const auto & q : qsa_states) {
+            queries += q.idx_queries;
+            cells += q.idx_selected_cells_total;
+            pools += q.idx_pools_total;
+        }
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+            "{\"indexer_layers\":%zu,\"queries\":%llu,\"pools_scored\":%llu,"
+            "\"cells_selected\":%llu,\"avg_cells_per_query\":%.2f,\"top_k_cells\":%d}",
+            qsa_states.size(), (unsigned long long)queries, (unsigned long long)pools,
+            (unsigned long long)cells, queries ? double(cells) / double(queries) : 0.0,
+            cfg.indexer_top_k);
+        return std::string(buf);
+    }
+
+    void set_external_prediction(const ExpertPredictionMap & prediction) {
+        external_prediction_ = prediction;
+        external_active_ = true;
     }
 
     static const Tensor & need(const GgufModel & m, const std::string & name) {
@@ -346,6 +725,16 @@ struct Qwen4Engine::Impl {
         cfg.ple_heads = (cfg.ple_ngram - 1) * heads_per_ngram;
         cfg.compress_ratio = 4;
         cfg.indexer_top_k = (int)model.meta_u64("qwen4exp.attention.indexer.top_k", 2048);
+        cfg.indexer_heads = (int)model.meta_u64("qwen4exp.attention.indexer.head_count", 4);
+        cfg.indexer_head_dim = (int)model.meta_u64("qwen4exp.attention.indexer.key_length", 128);
+        cfg.compress_ratios.assign((size_t)cfg.n_layer, cfg.compress_ratio);
+        {
+            auto cr = model.meta().find("qwen4exp.attention.compress_ratios");
+            if (cr != model.meta().end() && !cr->second.au.empty()) {
+                for (int i = 0; i < cfg.n_layer && i < (int)cr->second.au.size(); ++i)
+                    cfg.compress_ratios[(size_t)i] = (int)cr->second.au[(size_t)i];
+            }
+        }
         if (model.meta().count("qwen4exp.ple.layers")) {
             const auto & v = model.meta().at("qwen4exp.ple.layers");
             if (!v.ai.empty()) cfg.ple_layer = (int)v.ai[0];
@@ -405,6 +794,18 @@ struct Qwen4Engine::Impl {
                 L.qsa.wo = &need(model, p + "attn_output.weight");
                 L.qsa.q_norm = (const float *)need(model, p + "attn_q_norm.weight").data;
                 L.qsa.k_norm = (const float *)need(model, p + "attn_k_norm.weight").data;
+                L.qsa.kpool = cfg.compress_ratios[(size_t)il];
+                // QSA block indexer (present on the compressed QSA layers).
+                const std::string iq = p + "indexer_q_proj.weight";
+                const std::string ik = p + "indexer_k_proj.weight";
+                if (model.find_tensor(iq) && model.find_tensor(ik)) {
+                    L.qsa.idx_q = model.find_tensor(iq);
+                    L.qsa.idx_k = model.find_tensor(ik);
+                    const Tensor * qn = model.find_tensor(p + "indexer_q_norm.weight");
+                    const Tensor * kn = model.find_tensor(p + "indexer_k_norm.weight");
+                    L.qsa.idx_q_norm = qn ? (const float *)qn->data : nullptr;
+                    L.qsa.idx_k_norm = kn ? (const float *)kn->data : nullptr;
+                }
             }
 
             L.moe.router = &need(model, p + "ffn_gate_inp.weight");
@@ -448,6 +849,11 @@ struct Qwen4Engine::Impl {
         for (auto & q : qsa_states) {
             q.k_cache.clear();
             q.v_cache.clear();
+            q.idx_raw.clear();
+            q.idx_pools.clear();
+            q.idx_queries = 0;
+            q.idx_selected_cells_total = 0;
+            q.idx_pools_total = 0;
         }
         ple_hist.assign((size_t)hc_dim * ple_hist_len(), 0.0f);
         mixed_.assign((size_t)cfg.hidden, 0.0f);
@@ -462,16 +868,14 @@ struct Qwen4Engine::Impl {
             void * dev = nullptr;
             auto it = gpu_weights.find(base);
             if (it != gpu_weights.end()) dev = it->second;
-            if (!dev) {
-                auto ie = gpu_experts.find(base);
-                if (ie != gpu_experts.end()) dev = ie->second;
-            }
             if (dev && gpu_gemv(gpu, dev, (int)type, (int)rows, (int)cols, x, y)) {
                 ++gpu_calls;
+                ++gpu_calls_total;
                 return;
             }
         }
         ++cpu_calls;
+        ++cpu_calls_total;
         const size_t rb = type_row_bytes(type, (size_t)cols);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(rows >= 32)
@@ -755,6 +1159,52 @@ struct Qwen4Engine::Impl {
         st.v_cache.insert(st.v_cache.end(), vcur.begin(), vcur.end());
         const int n = pos + 1;
 
+        // ---- QSA block indexer: score compressed blocks and select cells ----
+        // At n <= indexer_top_k every complete block is selected and the cell
+        // list is exactly 0..n-1, so this is numerically the old dense path.
+        std::vector<int> cells;
+        const bool idx_enabled = L.qsa.idx_q && L.qsa.idx_k &&
+                                 std::getenv("SI_QSA_DENSE") == nullptr;
+        if (idx_enabled) {
+            const int idim = cfg.indexer_head_dim;
+            const int inh = cfg.indexer_heads;
+            const int kp = L.qsa.kpool > 0 ? L.qsa.kpool : cfg.compress_ratio;
+            std::vector<float> ik((size_t)idim);
+            matvec(*L.qsa.idx_k, cur_.data(), ik.data());
+            st.idx_raw.insert(st.idx_raw.end(), ik.begin(), ik.end());
+            // A block becomes poolable once kp raw keys are present.
+            if (n % kp == 0) {
+                std::vector<float> pooled((size_t)idim);
+                const size_t base = (size_t)(n - kp) * (size_t)idim;
+                pool_index_block(st.idx_raw.data() + base, kp, idim,
+                                 L.qsa.idx_k_norm, n - kp,
+                                 cfg.rope_dim, cfg.rope_base, cfg.rms_eps,
+                                 pooled.data());
+                st.idx_pools.insert(st.idx_pools.end(), pooled.begin(), pooled.end());
+            }
+            const int n_pool = n / kp;
+            std::vector<float> iq((size_t)inh * (size_t)idim);
+            matvec(*L.qsa.idx_q, cur_.data(), iq.data());
+            for (int h = 0; h < inh; ++h) {
+                float * qh = iq.data() + (size_t)h * idim;
+                idx_rmsnorm(qh, L.qsa.idx_q_norm, idim, cfg.rms_eps);
+                idx_rope(qh, idim, pos, cfg.rope_dim, cfg.rope_base);
+            }
+            std::vector<float> scores;
+            const float iscale = 1.0f / std::sqrt(float(idim));
+            score_index_pools(iq.data(), inh, idim, st.idx_pools.data(), n_pool,
+                             iscale, scores);
+            const int n_top = std::min(n_pool, cfg.indexer_top_k / kp);
+            std::vector<int> pools = select_top_pools(scores, n_top);
+            cells = build_selected_cells(n, kp, pools);
+            ++st.idx_queries;
+            st.idx_pools_total += (uint64_t)n_pool;
+            st.idx_selected_cells_total += (uint64_t)cells.size();
+        } else {
+            cells.resize((size_t)n);
+            std::iota(cells.begin(), cells.end(), 0);
+        }
+
         std::vector<float> attn((size_t)q_dim, 0.0f);
         const float scale = 1.0f / std::sqrt(float(hd));
         const int group = nq / nkv;
@@ -764,29 +1214,12 @@ struct Qwen4Engine::Impl {
         for (int h = 0; h < nq; ++h) {
             const int kvh = h / group;
             const float * q = qpacked.data() + (size_t)h * (2 * hd);
-            std::vector<float> scores((size_t)n);
-            float mx = -INFINITY;
-            for (int t = 0; t < n; ++t) {
-                const float * k = st.k_cache.data() + (size_t)t * kv_dim + (size_t)kvh * hd;
-                float dot = 0.0f;
-                for (int d = 0; d < hd; ++d) dot += q[d] * k[d];
-                scores[(size_t)t] = dot * scale;
-                mx = std::max(mx, scores[(size_t)t]);
-            }
-            float sum = 0.0f;
-            for (int t = 0; t < n; ++t) {
-                scores[(size_t)t] = std::exp(scores[(size_t)t] - mx);
-                sum += scores[(size_t)t];
-            }
-            const float inv = 1.0f / sum;
             float * outh = attn.data() + (size_t)h * hd;
-            for (int t = 0; t < n; ++t) {
-                const float p = scores[(size_t)t] * inv;
-                if (p == 0.0f) continue;
-                const float * v = st.v_cache.data() + (size_t)t * kv_dim + (size_t)kvh * hd;
-                for (int d = 0; d < hd; ++d) outh[d] += p * v[d];
-            }
-            const float * g = q + hd; // gate sits right after the 256-d query in each head
+            // Gate is applied with the engine's original fast sigmoid to keep
+            // the <=2048 path bit-identical to the validated dense kernel.
+            attend_head_sparse(q, st.k_cache.data(), st.v_cache.data(), kv_dim, kvh,
+                               cells, hd, scale, nullptr, outh);
+            const float * g = q + hd;
             for (int d = 0; d < hd; ++d) outh[d] *= sigmoidf_fast(g[d]);
         }
         dump("kqv_out", il, attn.data(), attn.size());
@@ -826,6 +1259,33 @@ struct Qwen4Engine::Impl {
         for (int k = 0; k < topk; ++k) wdump[(size_t)k] = float(logits_r[(size_t)idx[(size_t)k]] / wsum);
         dump("ffn_moe_weights", il, wdump.data(), wdump.size());
 
+        // Prediction-driven dynamic expert slot admission for this layer.
+        // The manager decides pin/demand/prefetch/eviction; we execute its copy
+        // ops and wait on any in-flight prefetch that compute now needs.
+        bool use_slots = expert_cache_enabled && expert_gpu_ok && expert_mgr &&
+                         il < kQwen4MainLayers;
+        std::unordered_map<uint16_t, int> slot_of;
+        if (use_slots) {
+            std::vector<uint16_t> current;
+            current.reserve(topk);
+            for (int k = 0; k < topk; ++k) current.push_back((uint16_t)idx[(size_t)k]);
+            std::vector<uint16_t> next_storage;
+            const std::vector<uint16_t> * next_pred =
+                resolve_next_prediction(il, current, next_storage);
+            try {
+                auto pr = expert_mgr->plan_layer(il, current, next_pred);
+                execute_expert_ops(il, pr.new_ops);
+                wait_demand_events(pr.layer.inflight_demand_waits);
+                for (const auto & ps : pr.layer.pinned_slots)
+                    slot_of[ps.expert_id] = ps.slot;
+            } catch (const std::exception & ex) {
+                std::fprintf(stderr, "[engine] expert slot cache disabled after error: %s\n", ex.what());
+                expert_gpu_ok = false;
+                use_slots = false;
+                slot_of.clear();
+            }
+        }
+
         std::vector<float> out((size_t)hidden, 0.0f);
         std::vector<float> gate((size_t)ff), up((size_t)ff), h((size_t)ff), down((size_t)hidden);
         std::vector<float> gate_all, up_all, h_all, down_all;
@@ -838,13 +1298,45 @@ struct Qwen4Engine::Impl {
         for (int k = 0; k < topk; ++k) {
             const int e = idx[(size_t)k];
             const float w = float(double(logits_r[(size_t)e]) / wsum);
-            matvec_raw(expert_ptr(*L.moe.gate_exps, e), L.moe.gate_exps->type,
-                       (uint64_t)hidden, (uint64_t)ff, cur_.data(), gate.data());
-            matvec_raw(expert_ptr(*L.moe.up_exps, e), L.moe.up_exps->type,
-                       (uint64_t)hidden, (uint64_t)ff, cur_.data(), up.data());
-            for (int i = 0; i < ff; ++i) h[(size_t)i] = siluf(gate[(size_t)i]) * up[(size_t)i];
-            matvec_raw(expert_ptr(*L.moe.down_exps, e), L.moe.down_exps->type,
-                       (uint64_t)ff, (uint64_t)hidden, h.data(), down.data());
+            bool slot_done = false;
+            if (use_slots) {
+                auto sit = slot_of.find((uint16_t)e);
+                if (sit != slot_of.end()) {
+                    const int si = sit->second;
+                    bool ok = expert_slot_gemv(il, si, 0, *L.moe.gate_exps, ff, hidden,
+                                                cur_.data(), gate.data());
+                    ok = ok && expert_slot_gemv(il, si, 1, *L.moe.up_exps, ff, hidden,
+                                                cur_.data(), up.data());
+                    if (ok) {
+                        for (int i = 0; i < ff; ++i)
+                            h[(size_t)i] = siluf(gate[(size_t)i]) * up[(size_t)i];
+                        ok = expert_slot_gemv(il, si, 2, *L.moe.down_exps, hidden, ff,
+                                              h.data(), down.data());
+                    }
+                    if (ok) {
+                        slot_done = true;
+                    } else {
+                        // Slot GEMV failed mid-expert: recompute this expert on CPU.
+                        matvec_raw(expert_ptr(*L.moe.gate_exps, e), L.moe.gate_exps->type,
+                                   (uint64_t)hidden, (uint64_t)ff, cur_.data(), gate.data());
+                        matvec_raw(expert_ptr(*L.moe.up_exps, e), L.moe.up_exps->type,
+                                   (uint64_t)hidden, (uint64_t)ff, cur_.data(), up.data());
+                        for (int i = 0; i < ff; ++i)
+                            h[(size_t)i] = siluf(gate[(size_t)i]) * up[(size_t)i];
+                        matvec_raw(expert_ptr(*L.moe.down_exps, e), L.moe.down_exps->type,
+                                   (uint64_t)ff, (uint64_t)hidden, h.data(), down.data());
+                    }
+                }
+            }
+            if (!slot_done) {
+                matvec_raw(expert_ptr(*L.moe.gate_exps, e), L.moe.gate_exps->type,
+                           (uint64_t)hidden, (uint64_t)ff, cur_.data(), gate.data());
+                matvec_raw(expert_ptr(*L.moe.up_exps, e), L.moe.up_exps->type,
+                           (uint64_t)hidden, (uint64_t)ff, cur_.data(), up.data());
+                for (int i = 0; i < ff; ++i) h[(size_t)i] = siluf(gate[(size_t)i]) * up[(size_t)i];
+                matvec_raw(expert_ptr(*L.moe.down_exps, e), L.moe.down_exps->type,
+                           (uint64_t)ff, (uint64_t)hidden, h.data(), down.data());
+            }
             for (int d = 0; d < hidden; ++d) out[(size_t)d] += w * down[(size_t)d];
             if (dump_enabled) {
                 std::memcpy(gate_all.data() + (size_t)k * ff, gate.data(), (size_t)ff * sizeof(float));
@@ -882,9 +1374,9 @@ struct Qwen4Engine::Impl {
 
     const std::vector<float> & forward(int token_id) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (pos >= cfg.indexer_top_k) {
-            throw std::runtime_error("context exceeds dense QSA window (2048 tokens); sparse indexer not yet wired");
-        }
+        // QSA now supports long context via block indexer sparse selection;
+        // SI_QSA_DENSE=1 forces the full dense cell list (debug/reference).
+        begin_token_experts();
         std::vector<float> emb((size_t)cfg.hidden);
         dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
                        (size_t)cfg.hidden, emb.data());
@@ -912,6 +1404,7 @@ struct Qwen4Engine::Impl {
             block = moe_forward(L, il);
             hc_combine(res, block, inject);
         }
+        end_token_experts();
 
         HcW head;
         head.norm = head_norm;
@@ -955,5 +1448,12 @@ void Qwen4Engine::reset() { impl_->reset_state(); }
 const std::vector<float> & Qwen4Engine::forward(int token_id) { return impl_->forward(token_id); }
 
 int Qwen4Engine::seq_len() const { return impl_->pos; }
+
+std::string Qwen4Engine::expert_stats_json() const { return impl_->expert_stats_json(); }
+std::string Qwen4Engine::qsa_stats_json() const { return impl_->qsa_stats_json(); }
+
+void Qwen4Engine::set_expert_prediction(const ExpertPredictionMap & prediction) {
+    impl_->set_external_prediction(prediction);
+}
 
 } // namespace si
