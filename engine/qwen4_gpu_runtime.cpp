@@ -29,10 +29,19 @@ namespace si {
             }
         };
         try {
+            // The MTP draft block is bound separately by bind_mtp() and must
+            // not enter the generic static-weight upload.  Its block index is
+            // read from the ModelSpec when available, otherwise derived from
+            // the parsed trunk layer count (Qwen4: blk.<n_layer>).
+            int mtp_block = cfg.n_layer;
+            if (runtime_ && runtime_->initialized() &&
+                runtime_->spec().mtp.enabled && runtime_->spec().mtp.n_blocks > 0)
+                mtp_block = runtime_->spec().mtp.first_block;
+            const std::string mtp_prefix = "blk." + std::to_string(mtp_block) + ".";
             size_t skipped = 0;
             for (const Tensor * tp : model.all_tensors()) {
                 const Tensor & t = *tp;
-                if (t.name.rfind("blk.40.", 0) == 0) continue;
+                if (t.name.rfind(mtp_prefix, 0) == 0) continue;
                 if (t.name.find("_exps.weight") != std::string::npos) continue;
                 if (!(t.type == GgufType::Q8_0 || t.type == GgufType::Q4_K ||
                       t.type == GgufType::Q5_K || t.type == GgufType::Q6_K)) continue;
@@ -47,13 +56,35 @@ namespace si {
             }
             init_expert_cache();
             if (verbose) {
-                const ParamManagerState st = expert_mgr ? expert_mgr->state() : ParamManagerState{};
+                // Report the active expert tier geometry: the retained legacy
+                // ExpertSlotManager when present, otherwise the production
+                // EngineRuntime ExpertCache (slots from the VRAM plan).
+                size_t expert_total_slots = 0;
+                int expert_slots = slots_per_layer_cfg;
+                uint64_t expert_budget_mib = 0;
+                if (expert_mgr) {
+                    const ParamManagerState st = expert_mgr->state();
+                    expert_total_slots = st.total_slots;
+                    expert_slots = st.slots_per_layer;
+                    expert_budget_mib = st.gpu_expert_cache_mib;
+                } else if (runtime_ && runtime_->experts()) {
+                    const auto & ec = runtime_->experts()->config();
+                    expert_slots = ec.slots_per_layer;
+                    expert_total_slots =
+                        runtime_->experts()->layerIds().size() *
+                        static_cast<size_t>(std::max(0, ec.slots_per_layer));
+                    for (const auto & gl : runtime_->planResult().expert_layers)
+                        expert_budget_mib +=
+                            static_cast<uint64_t>(gl.slots) *
+                            static_cast<uint64_t>(gl.expert_slot_total_bytes) /
+                            (1024ULL * 1024ULL);
+                }
                 std::fprintf(stderr,
                     "[engine] GPU gfx906 offload: %zu weight tensors, %.2f MB total (skipped=%zu); "
                     "dynamic expert pool %zu slots x %d/layer, budget %llu MiB, async_prefetch=%d\n",
                     gpu_weights.size(), double(gpu_bytes_used(gpu)) / (1024.0 * 1024.0), skipped,
-                    st.total_slots, slots_per_layer_cfg,
-                    (unsigned long long)(expert_mgr ? expert_mgr->state().gpu_expert_cache_mib : 0),
+                    expert_total_slots, expert_slots,
+                    (unsigned long long)expert_budget_mib,
                     (int)async_prefetch);
             }
         } catch (...) {

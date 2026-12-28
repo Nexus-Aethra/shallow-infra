@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -289,6 +290,12 @@ public:
         }
     }
     const GgufFile & main_file() const { return *files_[0]; }
+    // Directory holding the first shard; used to locate a co-located
+    // model_spec.json / configs when the caller did not pass one explicitly.
+    std::string shard_dir() const {
+        if (files_.empty()) return {};
+        return std::filesystem::path(files_[0]->path()).parent_path().string();
+    }
     std::vector<const Tensor *> all_tensors() const {
         std::vector<const Tensor *> out;
         out.reserve(tensors_by_name_.size());

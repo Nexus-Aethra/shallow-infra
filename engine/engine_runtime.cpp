@@ -68,7 +68,8 @@ std::vector<fs::path> configDirCandidates() {
 #ifdef SI_W5_REPO_ROOT
     add(std::string(SI_W5_REPO_ROOT) + "/configs");
 #endif
-    add("/home/wpp/si-wt/w5/configs");
+    // No machine-specific absolute worktree path: configs are resolved via
+    // SI_W5_CONFIG_DIR, <exe>/../configs, <cwd>/configs or SI_W5_REPO_ROOT.
 
     std::vector<fs::path> out;
     for (const auto & d : dirs) {

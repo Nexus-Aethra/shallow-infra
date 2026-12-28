@@ -8,6 +8,21 @@
 
 using namespace si;
 
+// Qwen4-35B-A3B fixture geometry (mirrors configs/qwen4-35b-a3b.json and the
+// GGUF metadata).  Production code passes these values from ModelConfig;
+// the generic policy header no longer carries model-specific constants.
+constexpr int kFixtureMainLayers = 40;
+constexpr int kFixtureMtpLayer = 40;
+constexpr int kFixtureNumLayers = 41;
+constexpr int kFixtureNumExperts = 256;
+
+static ExpertSlotManager make_fixture_mgr(int slots_per_layer,
+                                          uint64_t cache_mib = 8192) {
+    return ExpertSlotManager(slots_per_layer, kFixtureMainLayers,
+                             kFixtureNumLayers, kFixtureNumExperts,
+                             cache_mib, kFixtureMtpLayer);
+}
+
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++g_fail; } } while (0)
 
@@ -23,7 +38,7 @@ static const LayerExpertStep * layer(const ExpertStepReport & r, int l) {
 }
 
 static void test_overlap_and_prefetch() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     auto r = mgr.begin_step(M({{0, {1, 2}}}), M({{0, {2, 3}}}));
     CHECK(r.overlap_current_next_total == 1);
     CHECK(r.demand_loads_total == 2);
@@ -58,13 +73,13 @@ static void test_overlap_and_prefetch() {
     CHECK(end.loading_slots == 0);
     CHECK(end.in_use_slots == 0);
     CHECK(end.ready_slots == 3);
-    CHECK(end.free_slots == kQwen4MainLayers * 4 - 3);
+    CHECK(end.free_slots == kFixtureMainLayers * 4 - 3);
     CHECK(end.active_slot_map_generation == 2);
     CHECK(end.next_slot_map_generation == 3);
 }
 
 static void test_prefetch_no_evict_protected() {
-    ExpertSlotManager mgr(2);
+    auto mgr = make_fixture_mgr(2);
     auto r = mgr.begin_step(M({{0, {1, 2}}}), M({{0, {2, 3}}}));
     CHECK(r.demand_loads_total == 2);
     CHECK(r.prefetch_loads_total == 0);
@@ -80,7 +95,7 @@ static void test_prefetch_no_evict_protected() {
 }
 
 static void test_demand_evict_lru_outside() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     mgr.begin_step(M({{0, {10, 11, 12, 13}}}), M({}));
     mgr.end_step();
     mgr.begin_step(M({{0, {10, 11}}}), M({}));
@@ -98,7 +113,7 @@ static void test_demand_evict_lru_outside() {
 }
 
 static void test_demand_may_evict_next_only_when_no_outside() {
-    ExpertSlotManager mgr(2);
+    auto mgr = make_fixture_mgr(2);
     mgr.begin_step(M({{0, {1, 2}}}), M({}));
     mgr.end_step();
     auto r = mgr.begin_step(M({{0, {3}}}), M({{0, {1, 2}}}));
@@ -111,10 +126,10 @@ static void test_demand_may_evict_next_only_when_no_outside() {
 }
 
 static void test_mtp_static() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     auto r = mgr.begin_step(M({{40, {5, 6}}}), M({{40, {6, 7}}}));
     CHECK(r.copy_ops.empty());
-    auto l40 = layer(r, kQwen4MtpLayer);
+    auto l40 = layer(r, kFixtureMtpLayer);
     CHECK(l40->static_gpu_resident);
     CHECK(l40->overlap_current_next == std::vector<uint16_t>({6}));
     CHECK(l40->next_slot_map.size() == 3);
@@ -122,7 +137,7 @@ static void test_mtp_static() {
 }
 
 static void test_loading_until_event() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     auto r = mgr.begin_step(M({{0, {1}}}), M({{0, {2}}}));
     uint64_t ev = 0;
     for (auto & op : r.copy_ops)
@@ -145,7 +160,7 @@ static void test_loading_until_event() {
 }
 
 static void test_demanded_loading_waits_event() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     auto first = mgr.begin_step(M({{0, {1}}}), M({{0, {2}}}));
     uint64_t ev = 0;
     for (auto & op : first.copy_ops)
@@ -164,12 +179,12 @@ static void test_demanded_loading_waits_event() {
 }
 
 static void test_nexus_mode() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     mgr.set_nexus_full_mapped("/tmp/nexus_expert_blob.bin", 4096);
     // After set, state reports nexus mapping and host counts switch.
     CHECK(mgr.state().host_tier_mapping == "nexus_full_mapped");
     CHECK(mgr.state().host_pinned_experts == 0);
-    CHECK(mgr.state().host_mapped_experts == kQwen4MainLayers * kQwen4NumExperts);
+    CHECK(mgr.state().host_mapped_experts == kFixtureMainLayers * kFixtureNumExperts);
     CHECK(mgr.state().host_mapped_bytes == 4096);
     auto r = mgr.begin_step(M({{0, {7}}}), M({{0, {8}}}));
     CHECK(r.host_tier_mapping == "nexus_full_mapped");
@@ -181,7 +196,7 @@ static void test_nexus_mode() {
 
 static void test_streaming_matches_batch() {
     // Engine driver: begin_token(predicted), then plan_layer per reached layer.
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     mgr.begin_token(M({{0, {2, 3}}}));
     auto a = mgr.plan_layer(0, {1, 2});
     CHECK(a.new_ops.size() == 3); // 2 demand + 1 prefetch
@@ -200,7 +215,7 @@ static void test_streaming_matches_batch() {
 static void test_predicted_override_per_layer() {
     // Streaming engine: begin_token carries the step map, but each layer may
     // supply its own one-token-ahead forecast once routers reveal current.
-    ExpertSlotManager mgr(8);
+    auto mgr = make_fixture_mgr(8);
     mgr.begin_token(M({{0, {99}}})); // stale/global prediction that must be ignored
     std::vector<uint16_t> next0 = {1, 2, 3};
     auto a = mgr.plan_layer(0, {1, 2}, &next0);
@@ -218,7 +233,7 @@ static void test_predicted_override_per_layer() {
 }
 
 static void test_validation_errors() {
-    ExpertSlotManager mgr(4);
+    auto mgr = make_fixture_mgr(4);
     bool threw = false;
     try { mgr.begin_step(M({{41, {1}}}), M({})); } catch (const std::exception &) { threw = true; }
     CHECK(threw);
