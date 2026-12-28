@@ -1,23 +1,19 @@
-// shallow-infra-memory — VramManager host-side core.
-//
-// Pure C++17, model-agnostic and backend-agnostic: physical memory comes only
-// through the injected IMemoryBackend (implemented by a backend plugin such
-// as gfx906_memory.cpp, or a fake backend in CPU tests).
-//
+// shallow-infra-memory — VramManager host-side core (physical HBM ledger only).
 // Responsibilities (see shallow_infra/memory/vram_manager.hpp and
-// docs/GPU_VRAM_MANAGER_20261227.md):
-//   * own the declared pools (Arena / FixedSlot), quotas and bookkeeping;
+// docs/GPU_VRAM_MANAGER_20261227.md): own the declared pools (Arena /
+// FixedSlot), quotas and bookkeeping;
 //   * hand out leases carrying owner/purpose/session/layer/block/expert tags,
 //     generation and residency state;
 //   * pin / refcount / deferred-retire (fence-bound) lifetime;
 //   * residency state machine + migration tickets (begin_load / begin_spill /
 //     poll_transitions / commit_speculative / rollback_speculative);
-//   * host-side stats.  No per-token work: every method is a control-plane
-//     call made at startup, session create, page alloc or expert load.
+//   * host-side stats (control-plane only; no per-token work).
 #include "shallow_infra/memory/vram_manager.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <stdexcept>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -200,8 +196,32 @@ struct VramManager::Impl {
     }
 };
 
-VramManager::VramManager() : impl_(new Impl()) {}
-VramManager::~VramManager() { delete impl_; }
+// Single-instance guard: one live VramManager per process (MemoryInstance is
+// the only owner in the production path).  A second construction throws
+// std::logic_error (fail-fast) instead of silently creating a second ledger.
+namespace {
+std::atomic<int> g_live_managers{0};
+}  // namespace
+
+VramManager::VramManager() : impl_(new Impl()) {
+    if (g_live_managers.fetch_add(1) != 0) {
+        g_live_managers.fetch_sub(1);
+        delete impl_;
+        impl_ = nullptr;
+        throw std::logic_error(
+            "VramManager: single instance per process already exists");
+    }
+}
+VramManager::~VramManager() {
+    if (impl_) {
+        delete impl_;
+        impl_ = nullptr;
+        g_live_managers.fetch_sub(1);
+    }
+}
+uint32_t VramManager::live_count() {
+    return static_cast<uint32_t>(g_live_managers.load());
+}
 
 bool VramManager::init(const BudgetPlan & plan, IMemoryBackend * backend, std::string * err) {
     auto fail = [&](const std::string & msg) {
@@ -306,65 +326,83 @@ uint64_t VramManager::alloc_in_pool(uint32_t pool_index, Owner owner, Purpose pu
     info.purpose = (purpose == Purpose::Custom) ? p.spec.purpose : purpose;
     info.session_id = session_id;
     info.bytes = bytes;
+    info.id = impl_->next_lease_id + 1;
+    info.generation = impl_->generation_counter + 1;
 
-    if (p.spec.kind == PoolKind::FixedSlot) {
-        // Whole-slot allocations only; size is rounded up to slot multiple.
-        size_t slots = (bytes + p.spec.slot_bytes - 1) / p.spec.slot_bytes;
-        if (slots != 1) return kInvalidLease; // multi-slot use alloc_slot in a loop or a bigger pool
-        for (uint32_t s = 0; s < p.slot_count; ++s) {
-            if (!p.slot_used[s]) {
-                p.slot_used[s] = 1;
-                ++p.live_slots;
-                info.slot_index = static_cast<int32_t>(s);
-                info.offset = static_cast<size_t>(s) * p.spec.slot_bytes;
-                info.bytes = p.spec.slot_bytes;
-                break;
+    // Strong exception safety (P0-2): perform all potentially-throwing
+    // allocation before mutating persistent pool/lease state; on bad_alloc
+    // return kInvalidLease so callers never see a half-carved lease.
+    try {
+        if (p.spec.kind == PoolKind::FixedSlot) {
+            size_t slots = (bytes + p.spec.slot_bytes - 1) / p.spec.slot_bytes;
+            if (slots != 1) return kInvalidLease;
+            int32_t chosen = -1;
+            for (uint32_t s = 0; s < p.slot_count; ++s) {
+                if (!p.slot_used[s]) {
+                    chosen = static_cast<int32_t>(s);
+                    break;
+                }
             }
-        }
-        if (info.slot_index < 0) return kInvalidLease;
-    } else {
-        const size_t align = alignment ? alignment : p.spec.alignment;
-        if (!is_power_of_two(align)) return kInvalidLease;
-        // First-fit with alignment padding; returned block keeps the trailing
-        // fragment in the free list.
-        std::vector<FreeBlock>::iterator chosen = p.free_blocks.end();
-        size_t chosen_off = 0;
-        for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
-            size_t off = align_up(it->offset, align);
-            size_t pad = off - it->offset;
-            if (it->size >= pad && it->size - pad >= bytes) {
-                chosen = it;
-                chosen_off = off;
-                break;
+            if (chosen < 0) return kInvalidLease;
+            info.slot_index = chosen;
+            info.offset = static_cast<size_t>(chosen) * p.spec.slot_bytes;
+            info.bytes = p.spec.slot_bytes;
+            LeaseRec rec;
+            rec.info = info;
+            impl_->leases.emplace(info.id, rec);  // may throw before mutation
+            p.slot_used[static_cast<size_t>(chosen)] = 1;
+            ++p.live_slots;
+        } else {
+            const size_t align = alignment ? alignment : p.spec.alignment;
+            if (!is_power_of_two(align)) return kInvalidLease;
+            std::vector<FreeBlock>::iterator chosen = p.free_blocks.end();
+            size_t chosen_off = 0;
+            for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
+                size_t off = align_up(it->offset, align);
+                size_t pad = off - it->offset;
+                if (it->size >= pad && it->size - pad >= bytes) {
+                    chosen = it;
+                    chosen_off = off;
+                    break;
+                }
             }
+            if (chosen == p.free_blocks.end()) return kInvalidLease;
+            const size_t blk_off = chosen->offset;
+            const size_t blk_size = chosen->size;
+            // Build the next free list off to the side (may throw; no state
+            // has been modified yet).
+            std::vector<FreeBlock> next;
+            next.reserve(p.free_blocks.size() + 1);
+            for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
+                if (it != chosen) next.push_back(*it);
+            }
+            if (chosen_off > blk_off) {
+                next.push_back(FreeBlock{blk_off, chosen_off - blk_off});
+            }
+            const size_t end = chosen_off + bytes;
+            const size_t blk_end = blk_off + blk_size;
+            if (end < blk_end) {
+                next.push_back(FreeBlock{end, blk_end - end});
+            }
+            std::sort(next.begin(), next.end(),
+                      [](const FreeBlock & a, const FreeBlock & b) { return a.offset < b.offset; });
+            info.offset = chosen_off;
+            info.slot_index = -1;
+            LeaseRec rec;
+            rec.info = info;
+            impl_->leases.emplace(info.id, rec);  // may throw before mutation
+            p.free_blocks.swap(next);             // noexcept commit
         }
-        if (chosen == p.free_blocks.end()) return kInvalidLease;
-        const size_t blk_off = chosen->offset;
-        const size_t blk_size = chosen->size;
-        p.free_blocks.erase(chosen);
-        // Leading padding stays free.
-        if (chosen_off > blk_off) {
-            p.free_blocks.push_back(FreeBlock{blk_off, chosen_off - blk_off});
-        }
-        // Trailing fragment stays free.
-        const size_t end = chosen_off + bytes;
-        const size_t blk_end = blk_off + blk_size;
-        if (end < blk_end) {
-            p.free_blocks.push_back(FreeBlock{end, blk_end - end});
-        }
-        std::sort(p.free_blocks.begin(), p.free_blocks.end(),
-                  [](const FreeBlock & a, const FreeBlock & b) { return a.offset < b.offset; });
-        info.offset = chosen_off;
-        info.slot_index = -1;
+    } catch (...) {
+        return kInvalidLease;
     }
 
-    info.id = impl_->next_lease_id++;
-    info.generation = ++impl_->generation_counter;
+    impl_->next_lease_id = info.id;
+    impl_->generation_counter = info.generation;
     info.ptr = static_cast<char *>(p.base) + info.offset;
-
-    LeaseRec rec;
-    rec.info = info;
-    impl_->leases.emplace(info.id, rec);
+    // Patch the stored LeaseRec.ptr/id view (LeaseRec holds a copy).
+    auto it = impl_->leases.find(info.id);
+    if (it != impl_->leases.end()) it->second.info.ptr = info.ptr;
     p.used_bytes += info.bytes;
     ++p.live_leases;
     impl_->maybe_update_peak();
@@ -475,6 +513,21 @@ size_t VramManager::poll_reap(const std::function<bool(uint64_t)> & event_ready)
         }
     }
     return reap.size();
+}
+
+bool VramManager::release_now(uint64_t lease_id) {
+    if (!impl_->initialized) return false;
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return false;
+    LeaseRec & rec = it->second;
+    if (!rec.live || rec.pinned || rec.refcount > 1) return false;
+    if (rec.info.state == ResidencyState::Active) return false;
+    if (rec.has_pending) return false;
+    ++impl_->release_calls;
+    rec.refcount = 0;
+    LeaseRec copy = rec;
+    impl_->free_resources_locked(copy);
+    return true;
 }
 
 size_t VramManager::reap_all() {

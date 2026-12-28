@@ -2,16 +2,28 @@
 // allocator, Block/Lease/generation tracking, quotas, migration tickets,
 // residency state machine and statistics.
 //
+// DEPRECATION / COMPATIBILITY BOUNDARY: VramManager is no longer a public
+// static-link target; processes must dynamically link the single
+// libshallow_infra_memory.so.0 (MemoryInstance/MemoryInstance C ABI owns the
+// process-wide ledger).  The residency/migration methods below are legacy
+// compatibility only (used by the old VramManager unit tests) and MUST NOT be
+// used by new production paths: logical-page residency/eviction authority is
+// NexusDB vram-engine (Rust).  Only init/shutdown/pool allocation/lease
+// inspection/release_now remain used by the HBM adapter internals.
+//
 // This is a standalone, model-agnostic and backend-agnostic library target
-// (`shallow-infra-memory`) linked statically by the standalone engine, the
-// shallow-infra-qwen4-core plugin, and any future model plugin:
+// (`shallow-infra-memory`) linked as the single shared library:
 //   * depends ONLY on IMemoryBackend (alloc/free/copy/event/mem_info) and
 //     PoolSpec/StateLayout descriptors — no model constants, no HIP headers;
 //   * physical HBM allocation lives in the backend implementation
 //     (e.g. plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp);
 //   * same-process direct calls, zero RPC, zero hot-path overhead;
-//   * a host/engine holds the single VramManager instance (EngineRuntime),
-//     and other modules share its handle / lease ids.
+//   * ONE VramManager may exist per process: MemoryInstance owns the single
+//     instance and injects it into the device adapters (VramPagePool /
+//     DevicePageTable / SegmentSlotPool / SegmentTable / NexusDB backend
+//     adapter); constructing a second live VramManager throws
+//     std::logic_error (fail-fast).  Legacy engine code migrates to the
+//     MemoryInstance-held manager.
 //
 // Design & migration semantics: docs/GPU_VRAM_MANAGER_20261227.md.
 // Budget baseline: MI50 16 GB card = 17163091968 B total (15.984 GiB), about
@@ -48,10 +60,13 @@ public:
     bool init(const BudgetPlan & plan, IMemoryBackend * backend, std::string * err);
     // Convenience: build a plan from a runtime StateLayout (PoolSpec list from
     // layout.to_pool_specs()) with the given device budget/reserve.
+    [[deprecated("legacy VramManager compatibility only; authority is NexusDB vram-engine")]]
     bool init_from_layout(const StateLayout & layout, size_t usable_bytes, size_t reserve_bytes,
                           IMemoryBackend * backend, std::string * err);
     // Release all pools (all leases must already be released; tests).
     void shutdown();
+    // Process-wide live VramManager count (0 or 1; a second construction throws).
+    static uint32_t live_count();
     bool initialized() const;
     const BudgetPlan & plan() const;
     IMemoryBackend * backend() const;
@@ -83,23 +98,38 @@ public:
     // means immediately reapable (caller already synchronised).
     size_t poll_reap(const std::function<bool(uint64_t)> & event_ready);
     size_t reap_all();
+    // Immediately release + free a lease whose owner already drained every
+    // in-flight copy (adapter teardown).  Refuses live refcount>1 / pinned /
+    // Active / non-live leases.
+    bool release_now(uint64_t lease_id);
 
     // --- Residency state machine + migration tickets -----------------------
     // Control-plane host-side calls: set tags / dirty, start async load or
     // spill bound to a copy-stream event token, complete transitions at token
     // / verify-block boundaries.  Never called per token on the hot path.
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool set_tag(uint64_t lease_id, uint32_t layer, int32_t block_id, int32_t expert_id);
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool is_dirty(uint64_t lease_id) const;
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     ResidencyState residency(uint64_t lease_id) const;
 
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool activate(uint64_t lease_id);    // Ready -> Active (current compute step)
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool deactivate(uint64_t lease_id);  // Active -> Ready
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
     // Speculative (draft verify / COW) generation management.
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     uint64_t commit_speculative(uint64_t lease_id);                     // keep lease, clear dirty, new generation
+    [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     bool rollback_speculative(uint64_t lease_id, uint64_t fence_event); // drop dirty data, retire after fence
 
     // --- Introspection -----------------------------------------------------

@@ -2,6 +2,8 @@
 
 Qwen4-35B-A3B（`qwen4exp`：30 GDN 线性层 + 10 QSA 块稀疏全注意力层 + L40 MTP + 41 层 MoE）自研引擎的 Clevis 插件。插件**静态内嵌** `engine/` 自研 C++17 引擎（不链接 ggml/llama.cpp），通过 Clevis 进程内 bincode RPC 对外提供初始化、单步前向、greedy 生成、状态/统计、重置与 HIP 信息。
 
+> **进程架构约束（engine-owned single memory service）**：一个进程只有一个 engine 插件（本插件），唯一 memory 服务/实例由 engine 或宿主持有并只创建/加载一次（唯一 `libshallow_infra_memory.so.0`，当前 legacy VramManager 兼容边界动态链接该 `.so.0`）。model 子插件、backend/算子子插件（如 `shallow-infra-backend-hip-gfx906`）只是执行方，**禁止**静态/动态嵌入 memory 库实现、编译 `memory/src/*`、实例化 `MemoryInstance`/`VramManager` 或调用 `si_memory_instance_create/destroy`；只能使用 engine 注入的句柄/函数表或直连共享库 C ABI 消费者符号（`si_memory_instance_get` 取同一 token 等）。
+
 - 服务路径：`/shallow-infra/qwen4-core`
 - 插件 ABI：Clevis plugin ABI **v6**；HostApi 协商区间 **`api_min=api_max=11`**（仅 v11 host；旧 `1..=9/10/32` 兼容区间已删除）
 - 接口 hash：`0xc9e42ece4010bdd0`（由 `plugin.clevis` 经 `clevis sdk generate --lang cpp` 生成，见 `generated/cpp/`）

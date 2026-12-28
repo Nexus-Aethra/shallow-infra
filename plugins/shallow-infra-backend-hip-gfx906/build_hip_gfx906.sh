@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build the gfx906 HIP kernel helper library.
+# Build the gfx906 HIP kernel helper library (hardware/operator executor; only
+# pure interface headers such as backend.hpp may be included -- NEVER link or
+# embed shallow-infra-memory implementation/src, never create MemoryInstance).
 # Compiles every cpp/gfx906_*.cpp source (one file per kernel family: hip probe,
 # quant gemm/gemv, gdn, vec, qsa indexer, qsa attention, executor, ...).
 # Do not pile new kernels into an existing file: add a new gfx906_<topic>.cpp.

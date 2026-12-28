@@ -50,20 +50,26 @@ KERNEL_INC="$REPO/plugins/shallow-infra-backend-hip-gfx906/cpp"
 MEMORY_LIB="$REPO/memory"
 CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$MEMORY_LIB/include" -I"$KERNEL_INC" -I"$ROCM_PATH/include")
 
-# --- shallow-infra-memory (model-agnostic, backend-agnostic VramManager) ----
-# Every model plugin / standalone engine links the SAME memory library; here it
-# is compiled statically into the .so (PIC, hidden visibility).  EngineRuntime
-# (cpp/clevis_plugin_entry.cpp) owns the VramManager instance; physical HBM
-# allocation comes from the backend helper's IMemoryBackend implementation.
+# --- shallow-infra-memory (P0-1 cross-DSO singleton) ------------------------
+# Architecture: this is the ONE engine plugin that embeds the engine
+# composition root; the engine/host is the only memory-service owner.  Model
+# sub-plugins and backend/operator plugins are executors and MUST NEVER embed a
+# memory library, instantiate MemoryInstance/VramManager or call create/destroy.
+# NEVER embed libshallow_infra_memory.a / MemoryInstance / C ABI registry here:
+# build and dynamic-link the unique shared library
+# build/memory/libshallow_infra_memory.so.0; its si_* C ABI / injected handles
+# are the cross-DSO surface.  Legacy EngineRuntime still uses the deprecated
+# C++ VramManager compatibility boundary, so only memory/src/vram_manager.cpp
+# is compiled as a hidden compat object (no instance.cpp / c_api_*.cpp /
+# adapters); full conversion to si_* C ABI is stage 4.
 MEM_OBJS=()
-echo "[1/3] compiling memory/src/*.cpp (shallow-infra-memory)"
-for src in "$MEMORY_LIB"/src/*.cpp; do
-  base="$(basename "$src" .cpp)"
-  "$CXX" -std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -Wall -Wextra \
-    -I"$MEMORY_LIB/include" \
-    -c "$src" -o "$OBJ_DIR/mem_${base}.o"
-  MEM_OBJS+=("$OBJ_DIR/mem_${base}.o")
-done
+echo "[1/3] building unique shared memory lib + legacy VramManager compat object"
+bash "$REPO/memory/build_memory.sh" "$REPO/build/memory"
+MEM_SO_DIR="$REPO/build/memory"
+"$CXX" -std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -Wall -Wextra \
+  -I"$MEMORY_LIB/include" \
+  -c "$MEMORY_LIB/src/vram_manager.cpp" -o "$OBJ_DIR/mem_legacy_vram_manager.o"
+MEM_OBJS+=("$OBJ_DIR/mem_legacy_vram_manager.o")
 
 # --- Engine objects (PIC, hidden visibility so they are not exported) -------
 # Compile the same engine translation units as the standalone binary except
@@ -94,8 +100,10 @@ echo "[3/3] compiling entry and linking plugin .so"
 "$CXX" -shared -fPIC -fvisibility=hidden \
   "$OBJ_DIR/entry.o" "${ENGINE_OBJS[@]}" "${MEM_OBJS[@]}" \
   -fopenmp -ldl \
+  -Wl,--no-as-needed -L"$MEM_SO_DIR" -lshallow_infra_memory \
   -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
   -L"$ROCM_PATH/lib" -lamdhip64 \
+  -Wl,-rpath,"$MEM_SO_DIR" \
   -Wl,-rpath,"$HIP_RT" \
   -Wl,-rpath,"$ROCM_PATH/lib" \
   -Wl,-rpath,"$ROCM_PATH/lib64" \

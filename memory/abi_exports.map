@@ -1,0 +1,14 @@
+/* Linker version script: libshallow_infra_memory.so exports ONLY the frozen
+ * si_* C ABI (P0-6/P1-1).  Every C++ / STL / weak inline symbol is local. */
+{
+  global:
+    si_memory_*;
+    si_page_pool_*;
+    si_page_table_*;
+    si_segment_pool_*;
+    si_segment_table_*;
+    si_device_*;
+    si_make_*;
+  local:
+    *;
+};

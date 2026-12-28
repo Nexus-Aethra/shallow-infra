@@ -3,9 +3,11 @@
 #
 # Compiles every engine/*.cpp (one module per file: model_spec, gpu_hip,
 # gpu_gemm_ops, gpu_qsa_*, gpu_gdn_*, gpu_vec_*, session_*, expert_*, ...) and
-# links the standalone shallow-infra-memory library (memory/,
-# libshallow_infra_memory.a: model-agnostic, backend-agnostic VramManager that
-# depends only on IMemoryBackend).  Physical HBM allocation lives in the backend
+# links the unique shared library build/memory/libshallow_infra_memory.so.0
+# (P0-1 cross-DSO singleton; new consumers use its si_* C ABI).  Legacy engine
+# code still uses the deprecated VramManager C++ compatibility boundary; only
+# memory/src/vram_manager.cpp is compiled as a compat object (never the old
+# libshallow_infra_memory.a / MemoryInstance registry).  Physical HBM allocation lives in the backend
 # helper (gfx906_memory.cpp) behind gfx906_memory_abi.h; gpu_hip.cpp is only a
 # thin wrapper over that ABI.
 #
@@ -46,9 +48,12 @@ echo "using gfx906 helper: $HELPER"
 
 KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/cpp"
 MEM_INC="$WT_ROOT/memory/include"
-# Build the standalone shallow-infra-memory library (static archive).
+# Build the unique shared shallow-infra-memory library (P0-1; no .a).
 bash "$WT_ROOT/memory/build_memory.sh" "$WT_ROOT/build/memory"
-MEM_LIB="$WT_ROOT/build/memory/libshallow_infra_memory.a"
+MEM_LIB_DIR="$WT_ROOT/build/memory"
+# Legacy C++ VramManager compatibility object (deprecated; no MemoryInstance/C ABI).
+g++ -O3 -fPIC -std=c++17 -I"$WT_ROOT/memory/include" \
+  -c "$WT_ROOT/memory/src/vram_manager.cpp" -o "$OBJ/mem_legacy_vram_manager.o"
 OBJS=()
 shopt -s nullglob
 for src in *.cpp; do
@@ -63,9 +68,11 @@ for src in *.cpp; do
   fi
   OBJS+=("$obj")
 done
-g++ -O3 -fopenmp "${OBJS[@]}" "$MEM_LIB" \
+g++ -O3 -fopenmp "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" \
+    -Wl,--no-as-needed -L"$MEM_LIB_DIR" -lshallow_infra_memory \
     -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
     -L"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" -lamdhip64 \
+    -Wl,-rpath,"$MEM_LIB_DIR" \
     -Wl,-rpath,"$HIP_RT" \
     -Wl,-rpath,"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" \
     -Wl,-rpath,"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib64" \
