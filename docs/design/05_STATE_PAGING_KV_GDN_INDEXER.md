@@ -207,6 +207,13 @@ inline uint32_t deviceLookup(const Pte* table, uint32_t num_logical_pages,
 
 ---
 
+### 3.5 NexusDB vram-engine 统一放置与单一权威（2026-12-28 更新）
+
+- 逻辑页/统一虚拟页表、HBM↔Host RAM↔NexusDB page store 三级 tier、UlaCache 式跨层关联/lease/generation/COW/savepoint/驱逐策略均归 **NexusDB vram-engine**（`ITierStore`，`tier_store.hpp`）；`shallow-infra-memory` 收敛为 HBM/device adapter（`IMemoryBackend` + `VramPagePool` + `DevicePageTable`/`SegmentTable` + C ABI v0），不再持有第二套逻辑页权威（旧 `VramManager` 仅兼容保留）。
+- 本文的 `DevicePageTable` 定位为 **HBM active PTE 快照**（`phys_page + page_generation`，双缓冲 generation/fence 发布），逻辑页身份/生命周期/持久化元数据以 vram-engine 的 catalog 为准；`ResidencyCatalog/ObjectDesc` 中 KV/GDN/indexer/MTP 统一归 `ObjectClass::RuntimeState / MappingKind::PageTable`（per-session/layer，HBM↔RAM↔NVMe 分级；默认 policy `page_lru + UlaCacheLinked`）。
+- 第一阶段只打通 HBM↔host RAM 显存-内存路径（大 RAM backing 用 pageable/page cache，禁止整块 `mlock`；小 pinned staging ring 预算默认 4 MiB < `ulimit -l`≈8 MiB，GTT 待验证），不做 NVMe 热路径/per-token 调度；第二阶段经 `IPageBackingStore` 接 NexusDB storage engine 冷页/小数据按需存档。
+- 热路径禁止 per-token SQL/JSON/Vec/WAL fsync/ITierStore 调用；层内只读 device 指针（`activeTable()+activeGeneration()`、`deviceBase()`/generation table）。详见 01 §3.6/§3.7。
+
 ## 4. 三类状态的分层生命周期与置换策略
 
 > 通用纪律（三类共用）：① 所有拷贝走 copy stream + event，D2H 前 `computeMarker`+`eventWaitCopy`、H2D 完成后 `eventWaitCompute`（现状范式 `page_manager.cpp:269-274,560-603,642-648`）；② 驱逐/回收只在 token/verify 边界批量 poll，不在层内 host 阻塞（消除 `qwen4_qsa.cpp:60` 的逐层 `waitCopies`）；③ CPU 只写 inactive 表与 FREE/LOADING 页，active 表在 token 计算期间冻结。

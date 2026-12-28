@@ -67,3 +67,24 @@ No GPU, no `flock`, no llama-server; existing `memory/tests/run_tests.sh`
   device pointers, page lease ops) bypass `HostApi invoke` / bincode, while
   low-frequency control plane (stats/configuration queries) may use RPC.
   This POC stays on the C++ API surface only — the C ABI shim is a later step.
+
+## Phase-1 vram-engine boundary prototype (2026-12-28 update)
+
+Layering: the NexusDB vram-engine (ITierStore / IResidencyCatalog, see
+`docs/design/01_MEMORY_TIERS_AND_VIRTUAL_PAGING.md` §3.6/§3.7) is the single
+authority for logical pages, HBM↔Host RAM↔NexusDB page store tiering,
+lease/generation/COW/savepoint/eviction policy and ResidencyCatalog/ObjectDesc.
+The POC `VramPagePool` / `DevicePageTable` in this directory are the HBM
+physical layer / active device PTE prototype used by the device adapter
+(`shallow-infra-memory`), not the logical-page authority.
+
+- `tests/test_tier_catalog.cpp` (70 checks, run by `run_tests.sh` after the
+  191-check state-paging test): validates `ObjectDesc` defaults/coherence for
+  the four object classes (non-expert params ExtentMap, experts SegmentTable,
+  runtime state PageTable, PLE-style LookupTable HostMmap), the pinned staging
+  ring budget under `ulimit -l`≈8 MiB (default 4 MiB pageable RAM + small
+  pinned staging ring), and an HBM↔Host RAM two-tier round trip
+  (RAM → staging ring → H2D → PTE publish → dirty → spill → fence → recycle →
+  stale PTE fail-closed → republish).
+- Phase 1 scope: HBM↔host RAM path + descriptors/catalog only; no NVMe hot
+  path, no per-token SQL/JSON/Vec/WAL fsync, no per-token ITierStore calls.

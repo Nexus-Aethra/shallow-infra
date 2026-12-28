@@ -1,0 +1,19 @@
+=== memory build_memory.sh (2026-12-28T19:06:56+08:00) ===
+built: /tmp/si-mem-build/libshallow_infra_memory.a
+built: /tmp/si-mem-build/libshallow_infra_memory.so.0.0.0 (soname libshallow_infra_memory.so.0)
+=== shared export check ===
+non-si exported symbols: 0
+si_* exported symbols: 48
+soname:  0x000000000000000e (SONAME)             Library soname: [libshallow_infra_memory.so.0]
+=== memory/tests/run_tests.sh ===
+test_vram_manager: OK (59 checks)
+test_vram_residency: OK (55 checks)
+test_page_pool: OK (192 checks)
+test_page_table: OK (118 checks)
+test_segment_table: OK (259 checks)
+test_backing_store: OK (93 checks)
+test_instance_c_api: OK (111 checks)
+test_c_header_c11: OK (C11 header compile)
+=== pocs/state_paging/run_tests.sh ===
+test_state_paging: OK (191 checks)
+test_tier_catalog: OK (70 checks)

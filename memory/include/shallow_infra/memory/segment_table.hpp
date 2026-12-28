@@ -1,0 +1,312 @@
+// shallow-infra-memory — generic expert segment abstraction.
+//
+// Two model/backend-agnostic pieces:
+//
+//   * SegmentSlotPool: a contiguous device arena of fixed-size expert segment
+//     slots plus a device-side uint32 generation array (one word per slot)
+//     used by kernels to reject stale table entries (ABA guard).  The pool is
+//     the physical-slot authority: FREE/RESERVED/LOADING/READY/IN_USE/PINNED/
+//     EVICTING state machine, LRU victim selection, async H2D loads on the
+//     copy stream and fence-deferred retirement.
+//
+//   * SegmentTable: one double-buffered generation table per layer.  Each
+//     entry is a 16-byte POD {slot, generation, flags, expert_id}; the
+//     publish/commit/fence state machine is the shared
+//     internal::DoubleBufferTable<SegmentEntry>.  Kernels only read
+//     activeTable() + activeGeneration(); the active device buffer is frozen
+//     for the whole token and flipped only at a token boundary after the
+//     upload event and the caller's compute fence (previous active generation)
+//     are ready.
+//
+// Semantics notes:
+//   * Expert segments are a host-canonical cache: eviction drops the device
+//     copy and the segment is reloaded from the host tier.  There is NO
+//     Spilling / dirty writeback state (unlike runtime state pages).
+//   * The slot pool stores no expert key; it only tracks slot generations.
+//     The segment table owns the expert_id -> (slot, generation) mapping.
+//   * This is intentionally independent from the runtime page pool / page
+//     table: expert segments and KV/GDN/indexer pages have different
+//     granularity, lifetimes and eviction rules; they must not share page
+//     semantics or types.
+//
+// Depends only on IMemoryBackend; no HIP headers and no model constants.
+// Geometry (slot count / slot bytes / expert count / layer) arrives at runtime.
+#pragma once
+
+#include "backend.hpp"
+#include "internal/double_buffer_table.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace si::memory {
+
+// Invalid physical slot marker (also the default SegmentEntry.slot / hole).
+constexpr uint32_t kInvalidSlot = 0xFFFFFFFFu;
+
+// SegmentEntry.flags bits.
+constexpr uint32_t kSegValid      = 1u << 0;  // entry maps an expert to a slot
+constexpr uint32_t kSegLoading   = 1u << 1;  // referenced slot H2D still in flight
+constexpr uint32_t kSegInUse      = 1u << 2;  // referenced slot is held by compute
+constexpr uint32_t kSegProtected = 1u << 3;  // referenced slot is pin-protected
+
+// 16-byte device-side mapping record consumed by kernels.  Field order is
+// fixed so the device struct is exactly one 16-byte vector load.
+struct alignas(16) SegmentEntry {
+    uint32_t slot = kInvalidSlot;
+    uint32_t generation = 0;
+    uint32_t flags = 0;
+    uint32_t expert_id = 0;
+};
+static_assert(sizeof(SegmentEntry) == 16, "SegmentEntry must be a 16-byte POD");
+
+inline SegmentEntry makeSegmentEntry(uint32_t slot, uint32_t generation,
+                                     uint32_t expert_id, uint32_t flags) {
+    SegmentEntry e;
+    e.slot = slot;
+    e.generation = generation;
+    e.flags = flags;
+    e.expert_id = expert_id;
+    return e;
+}
+
+// Device-side fail-closed lookup.  Returns the physical slot for expert_id or
+// kInvalidSlot (a hole) whenever the mapping cannot be proven valid:
+//   * null table / expert_id out of range;
+//   * entry slot out of [0, num_slots);
+//   * missing kSegValid or kSegLoading set (segment not ready);
+//   * entry.expert_id does not match the queried expert (corruption guard);
+//   * slot_generation != null and the slot's current generation differs from
+//     the entry generation (stale mapping after slot reuse / ABA).
+// kSegInUse / kSegProtected do NOT invalidate a mapping: they are advisory
+// state bits, and the generation + fence rules protect the contents.
+//
+// The function performs no host calls and never dereferences an out-of-range
+// slot_generation index.
+inline uint32_t deviceSegmentLookup(const SegmentEntry * table,
+                                    uint32_t num_experts,
+                                    uint32_t expert_id,
+                                    const uint32_t * slot_generation,
+                                    uint32_t num_slots) {
+    if (table == nullptr) return kInvalidSlot;
+    if (expert_id >= num_experts) return kInvalidSlot;
+
+    const SegmentEntry & e = table[expert_id];
+    if (e.slot >= num_slots) return kInvalidSlot;
+    if ((e.flags & kSegValid) == 0) return kInvalidSlot;
+    if ((e.flags & kSegLoading) != 0) return kInvalidSlot;
+    if (e.expert_id != expert_id) return kInvalidSlot;
+    if (slot_generation != nullptr &&
+        slot_generation[e.slot] != e.generation) {
+        return kInvalidSlot;
+    }
+    return e.slot;
+}
+
+// ---------------------------------------------------------------------------
+// SegmentSlotPool — physical fixed-size slot arena + generation array.
+// ---------------------------------------------------------------------------
+
+enum class SegmentSlotState : uint8_t {
+    Free = 0,      // not owned; eligible for allocation
+    Reserved,      // allocated, physical range reserved, no load yet
+    Loading,       // async H2D in flight; completed by poll()
+    Ready,         // resident and valid; refcount 0 and unpinned => evictable
+    InUse,         // held by compute (refcount > 0)
+    Pinned,        // Ready slot protected from eviction (pin/unpin)
+    Evicting,      // retired behind a caller-owned fence; reaped by poll()
+    Count
+};
+
+const char * segmentSlotStateName(SegmentSlotState state);
+
+struct SegmentPoolConfig {
+    uint32_t num_slots = 0;
+    size_t slot_bytes = 0;
+    uint32_t alignment = 256;  // slot_bytes must be a multiple of alignment
+};
+
+struct SegmentSlotInfo {
+    uint32_t slot = kInvalidSlot;
+    SegmentSlotState state = SegmentSlotState::Free;
+    uint32_t generation = 0;   // bumped on every alloc/reuse
+    uint32_t refcount = 0;     // acquire/release leases
+    bool pinned = false;
+    uint64_t lru_step = 0;     // last-use clock (LRU victim tie-break)
+};
+
+struct SegmentPoolStats {
+    uint32_t free_slots = 0;
+    uint32_t reserved_slots = 0;
+    uint32_t loading_slots = 0;
+    uint32_t ready_slots = 0;
+    uint32_t in_use_slots = 0;
+    uint32_t pinned_slots = 0;
+    uint32_t evicting_slots = 0;
+
+    uint64_t alloc_calls = 0;
+    uint64_t evict_calls = 0;
+    uint64_t generation_bumps = 0;
+    uint64_t load_calls = 0;
+    uint64_t retire_calls = 0;
+
+    size_t live_bytes = 0;     // arena + device generation array
+    uint32_t owned_events = 0; // pool-created in-flight copy events
+};
+
+// Identity of a slot evicted by allocSlot() (for caller bookkeeping / logs).
+struct EvictedSlot {
+    uint32_t slot = kInvalidSlot;
+    uint32_t generation = 0;
+};
+
+class SegmentSlotPool {
+public:
+    SegmentSlotPool() = default;
+    ~SegmentSlotPool();
+    SegmentSlotPool(const SegmentSlotPool &) = delete;
+    SegmentSlotPool & operator=(const SegmentSlotPool &) = delete;
+
+    // Allocate the contiguous arena and the device generation array through
+    // IMemoryBackend.  Returns false + *err on validation/allocation failure.
+    bool init(const SegmentPoolConfig & cfg, IMemoryBackend * backend,
+              void * copy_stream, std::string * err);
+    // Release owned copy events and both device allocations.  Caller-owned
+    // fences are NOT destroyed here.
+    void shutdown();
+
+    bool initialized() const { return backend_ != nullptr && num_slots_ > 0; }
+    uint32_t numSlots() const { return num_slots_; }
+    size_t slotBytes() const { return slot_bytes_; }
+    void * deviceBase() const { return arena_; }
+    void * slotPtr(uint32_t slot) const;
+    // Device pointer to uint32_t[num_slots]: current generation of each slot.
+    const uint32_t * deviceGenerationTable() const { return gen_dev_; }
+
+    // Allocate a slot: prefer a FREE slot; otherwise evict the LRU legal
+    // victim (Ready && refcount == 0 && !pinned && no event/fence).  Returns
+    // kInvalidSlot when no slot can be taken; never steals InUse / Loading /
+    // Pinned / Evicting / Reserved slots.  On eviction *out_evicted receives
+    // the victim identity when non-null.  Every successful allocation bumps
+    // the slot generation and publishes the new word to the device table.
+    uint32_t allocSlot(EvictedSlot * out_evicted = nullptr);
+
+    // Reserved/Ready -> Loading; async H2D host_src -> slot on copy_stream,
+    // tracked by an owned event.  bytes must be in (0, slot_bytes].
+    bool beginLoad(uint32_t slot, const void * host_src, size_t bytes);
+
+    // Leases / protection.
+    bool acquire(uint32_t slot);  // Ready -> InUse (refcount 1); InUse ++
+    bool release(uint32_t slot);   // InUse refcount--; at 0 -> Ready/Pinned
+    // refcount--; at 0 retire behind caller-owned fence (Evicting).  A
+    // pinned slot is held as Pinned instead.  The pool never destroys fence.
+    bool releaseAfter(uint32_t slot, void * fence_event);
+    // Retire an unprotected Ready slot behind a caller-owned fence.
+    bool retire(uint32_t slot, void * fence_event);
+    bool pin(uint32_t slot);
+    bool unpin(uint32_t slot);
+
+    // Complete LOADING -> Ready and Evicting -> Free for slots whose owned
+    // copy event / caller fence is ready.  Returns the number of transitions.
+    size_t poll();
+    // Slots with an owned copy event still in flight (or in Loading state).
+    uint32_t inFlightCopies() const;
+
+    bool slotInfo(uint32_t slot, SegmentSlotInfo * out) const;
+    SegmentSlotState slotState(uint32_t slot) const;
+    SegmentPoolStats stats() const;
+    // Current LRU victim under the eviction predicate (also used by tests).
+    bool chooseVictim(uint32_t * out_slot) const;
+
+private:
+    struct Slot {
+        SegmentSlotState state = SegmentSlotState::Free;
+        uint32_t generation = 0;
+        uint32_t refcount = 0;
+        bool pinned = false;
+        uint64_t lru_step = 0;
+        void * event = nullptr;    // owned copy event (Loading)
+        bool event_owned = false;
+        void * fence = nullptr;     // caller-owned fence (Evicting)
+    };
+
+    void setGeneration(uint32_t slot, uint32_t generation);
+    void resetSlotForAlloc(uint32_t slot);
+    void releaseOwnedEvent(Slot & s);
+    bool eventReady(void * ev) const;
+
+    IMemoryBackend * backend_ = nullptr;
+    void * copy_stream_ = nullptr;
+    void * arena_ = nullptr;
+    uint32_t * gen_dev_ = nullptr;
+    std::vector<uint32_t> gen_host_;
+    std::vector<Slot> slots_;
+    uint32_t num_slots_ = 0;
+    size_t slot_bytes_ = 0;
+    size_t arena_bytes_ = 0;
+    uint64_t clock_ = 1;
+    SegmentPoolStats stats_;
+};
+
+// ---------------------------------------------------------------------------
+// SegmentTable — per-layer double-buffered expert_id -> (slot, generation).
+// ---------------------------------------------------------------------------
+
+struct SegmentTableConfig {
+    uint32_t layer = 0;         // runtime geometry; informational isolation key
+    uint32_t num_experts = 0;   // entries per generation table
+};
+
+using SegmentTableStats = internal::TableBufferStats;
+
+class SegmentTable {
+public:
+    SegmentTable() = default;
+    ~SegmentTable() = default;
+    SegmentTable(const SegmentTable &) = delete;
+    SegmentTable & operator=(const SegmentTable &) = delete;
+
+    bool init(const SegmentTableConfig & cfg, IMemoryBackend * backend,
+              void * copy_stream, std::string * err);
+    void shutdown();
+    bool initialized() const { return core_.initialized(); }
+
+    const SegmentTableConfig & config() const { return cfg_; }
+    uint32_t layer() const { return cfg_.layer; }
+    uint32_t numExperts() const { return cfg_.num_experts; }
+
+    // ---- device-side view (what a kernel receives) ------------------------
+    const SegmentEntry * activeTable() const { return core_.activeTable(); }
+    uint32_t activeGeneration() const { return core_.activeGeneration(); }
+    uint32_t activeBufferIndex() const { return core_.activeBufferIndex(); }
+    const SegmentEntry * deviceBuffer(uint32_t idx) const {
+        return core_.deviceBuffer(idx);
+    }
+
+    // ---- host-side update of the inactive buffer --------------------------
+    bool beginUpdate(std::string * err = nullptr);
+    bool setEntry(uint32_t expert_id, const SegmentEntry & entry);
+    bool clearEntry(uint32_t expert_id);
+    bool publishAsync(void ** out_event = nullptr, std::string * err = nullptr);
+    bool commitGeneration(void * compute_fence_event, std::string * err = nullptr);
+    bool poll() { return core_.poll(); }
+
+    // ---- state / introspection --------------------------------------------
+    bool uploadInFlight() const { return core_.uploadInFlight(); }
+    void * uploadEvent() const { return core_.uploadEvent(); }
+    bool pendingCommit() const { return core_.pendingCommit(); }
+    uint32_t publishGeneration() const { return core_.publishGeneration(); }
+    uint32_t committedPublishCount() const { return core_.committedPublishCount(); }
+    bool hostEntry(uint32_t buffer, uint32_t expert_id, SegmentEntry * out) const {
+        return core_.hostEntry(buffer, expert_id, out);
+    }
+    const SegmentTableStats & stats() const { return core_.stats(); }
+
+private:
+    SegmentTableConfig cfg_;
+    internal::DoubleBufferTable<SegmentEntry> core_;
+};
+
+}  // namespace si::memory
