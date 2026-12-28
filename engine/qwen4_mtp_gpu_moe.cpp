@@ -38,6 +38,14 @@ std::vector<float> MtpGpuState::moe_gpu(const Qwen4Engine::Impl::W3Route & route
         throw std::runtime_error("mtp W4 assignment upload wait failed");
 
     // Same merge3 hard fence as the trunk W4 path before the grouped kernel.
+    // W8-06 (recorded follow-up, P3): one draft step runs the full W4 merge3
+    // fence sequence here plus the QSA path (~60 host sync points per draft
+    // step across map/assignment events, waitForCompute, H2D/compute/D2H).
+    // Collapsing them into an async event-chain helper shared with the trunk
+    // qwen4_moe.cpp is intentionally deferred: it touches the correctness-critical
+    // W4 ordering and must be validated against the W5/W8 COW+event baselines;
+    // the draft layer is already ~14x faster than CPU, so this is not the
+    // end-to-end bottleneck (the trunk target forwards are; see W8-01).
     ec->waitForCompute(mtp_il);
 
     const size_t h_bytes = static_cast<size_t>(hidden) * sizeof(float);

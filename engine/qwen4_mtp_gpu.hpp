@@ -62,7 +62,14 @@ public:
     void compare_cpu(const std::vector<float> & cpu_logits);
 
     uint64_t steps() const;
+    uint64_t shadowSteps() const;
+    uint64_t committedSteps() const;
     int mtp_layer() const;
+
+    // W8-04 telemetry fragment (private EC/PM stats, counters, session signature).
+    std::string statsJson() const;
+    // W8-02 lifecycle validity of the cached session/pool binding.
+    bool sessionValid() const;
 
     // Move out the (token, h_in) inputs of committed non-shadow steps, in
     // position order.  Used by the auto-mode CPU fallback to rebuild the host

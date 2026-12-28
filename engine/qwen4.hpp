@@ -17,15 +17,16 @@ class EngineRuntime;
 
 using ExpertPredictionMap = std::map<int, std::vector<uint16_t>>;
 
-// Telemetry for the greedy MTP speculative-decoding path (blk.40 + nextn.*).
-// The target trunk remains authoritative; MTP only proposes drafts.
+// Telemetry for the greedy MTP speculative-decoding path (blk.<n_layer> +
+// nextn.*; the draft block index is cfg.n_layer, e.g. 40 on the 40-layer
+// model).  The target trunk remains authoritative; MTP only proposes drafts.
 struct MtpStats {
     int enabled = 0;
     int draft_d = 0;
     int rounds = 0;
     uint64_t drafts_proposed = 0;
     uint64_t drafts_accepted = 0;
-    uint64_t mtp_forwards = 0;     // blk.40 draft forwards (incl. boundary call)
+    uint64_t mtp_forwards = 0;     // draft forwards (incl. boundary call)
     uint64_t target_forwards = 0;  // trunk forwards during verification + commit
     uint64_t seed_forwards = 0;    // one-time / alignment MTP prefix replays
     double acceptance_rate = 0.0;  // accepted drafts / proposed drafts
@@ -34,7 +35,9 @@ struct MtpStats {
     double target_ms = 0.0;
     int final_pos = 0;
     int gpu_enabled = 0;       // 1 when the MTP GPU adapter stayed active
-    uint64_t gpu_forwards = 0; // successful GPU draft steps (incl. shadow/AB)
+    uint64_t gpu_forwards = 0; // total adapter run() calls (seed/boundary/draft + AB shadow)
+    uint64_t gpu_shadow_forwards = 0;   // A/B shadow evaluations (not committed)
+    uint64_t gpu_committed_forwards = 0; // committed GPU draft steps (strict/auto)
 };
 
 struct Qwen4Config {
@@ -86,10 +89,11 @@ public:
     const std::vector<float> & forward(int token_id);
     int seq_len() const;
 
-    // Greedy speculative decoding with the blk.40 MTP head. The trunk target
-    // is authoritative: drafts are verified and the target state is snapshotted
-    // / restored to the accepted prefix. Returns the generated token ids
-    // (prompt excluded), identical to the non-MTP greedy path.
+    // Greedy speculative decoding with the blk.<n_layer> MTP head (blk.40 on
+    // the 40-layer Qwen4 model; the index is read from the model config). The
+    // trunk target is authoritative: drafts are verified and the target state
+    // is snapshotted / restored to the accepted prefix. Returns the generated
+    // token ids (prompt excluded), identical to the non-MTP greedy path.
     std::vector<int> generate_greedy_mtp(const std::vector<int> & prompt_ids,
                                         int max_tokens, int draft_d,
                                         MtpStats * stats = nullptr);
@@ -98,6 +102,8 @@ public:
     std::string expert_stats_json() const;
     std::string qsa_stats_json() const;
     std::string gpu_chain_stats_json() const;
+    // W8-04 private MTP-GPU EC/PM telemetry + session signature (JSON fragment).
+    std::string mtp_gpu_stats_json() const;
     // Inject the one-token-ahead expert prediction from the CPU sidecar / RPC.
     // Keys are trunk layer ids; values are predicted expert ids. When unset, the
     // built-in recency predictor drives admission and LRU is the fallback.

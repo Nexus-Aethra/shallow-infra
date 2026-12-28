@@ -90,6 +90,31 @@ struct MtpGpuState {
     int sid = -1;
     int mtp_il = 0;
 
+    // W8-02 session lifecycle validation.  The adapter caches the primary
+    // session id and may borrow the SessionManager-owned MTP indexer pools.
+    // SessionManager::resetSession() keeps those pointers alive (it only zeroes
+    // them and rebuilds trunk page tables), but destroySession()/runtime
+    // shutdown+re-init free/replace them.  We re-resolve the signature on every
+    // step and never dereference a pointer cached across an invalidation.
+    SessionManager * sessions_ptr = nullptr;  // identity of the SessionManager
+    int pool_capacity = 0;                    // layout.mtp.indexer_pool_capacity
+    bool session_valid = true;
+    uint64_t session_rebinds = 0;
+    uint64_t session_invalidations = 0;
+    std::string session_dead_reason;
+
+    // W8-04 step counters (shadow = A/B evaluation, not committed to host).
+    uint64_t shadow_steps = 0;
+    uint64_t committed_steps = 0;
+
+    // Test-only fault injection (SI_MTP_GPU_FAULT=init|session|step), used by
+    // engine/tests/run_mtp_gpu_tests.sh to exercise the auto-mode CPU replay
+    // fallback without a real GPU failure.  fault_after counts committed steps
+    // before a "step" fault is raised (SI_MTP_GPU_FAULT_AFTER, default 3).
+    int fault_mode = 0;  // 0 none, 1 init, 2 session, 3 step
+    uint64_t fault_after = 3;
+    uint64_t fault_seen = 0;
+
     // Runtime-resolved geometry / capacity.
     int max_pos = 0;
     int page_tokens = 16;
@@ -136,6 +161,17 @@ struct MtpGpuState {
 
     bool init(std::string * err);
     void release();
+
+    // W8-02 re-resolve the current SessionManager/sid/borrowed-pool signature.
+    // Returns true when all cached pointers are still valid.  On invalidation it
+    // latches session_valid=false (the caller throws into the dispatcher's CPU
+    // replay fallback); a same-session pool reallocation is re-bound to the new
+    // pointer or to private scratch when capacity allows.
+    bool ensure_session();
+
+    // W8-04 private EC/PM telemetry + counters as a JSON object (no trailing
+    // comma), embedded under "mtp_gpu" by main.cpp.
+    std::string statsJson() const;
 
     const std::vector<float> & run(int token_id, const std::vector<float> & h_in,
                                     bool shadow);

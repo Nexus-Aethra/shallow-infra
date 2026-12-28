@@ -6,14 +6,25 @@
 
 namespace si {
 
-// SI_MTP_GPU selection:
-//   unset / "auto" : use the GPU adapter under --gpu, fall back to CPU on error
-//   "1" / "gpu"    : strict GPU (throw on init/step failure)
-//   "0" / "cpu"    : CPU reference only (baseline behavior)
-//   "ab"           : shadow GPU per step, compare against CPU logits, CPU wins
+// SI_MTP_GPU selection (W8-01/W8-05: GPU draft is an explicit opt-in and is
+// OFF by default; the default CPU path is the correctness reference):
+//   unset / "0" / "cpu" : CPU reference only (baseline behavior)
+//   "auto"              : use the GPU adapter under --gpu, fall back to CPU on
+//                         init/step failure (one-shot replay of the recorded
+//                         inputs); recommended for embedded/multi-session use
+//   "1" / "gpu"         : strict GPU (throw on init/step failure, no fallback)
+//   "ab"                : DIAGNOSTIC A/B mode only.  The CPU step runs first and
+//                         its logits are authoritative; the GPU step is a shadow
+//                         evaluation compared for cosine/argmax.  The GPU shadow
+//                         is invoked OUTSIDE the try/catch (see mtp_run), so a
+//                         GPU failure in "ab" propagates and aborts the run on
+//                         purpose instead of silently changing the comparison.
+//                         gpu_forwards in "ab" counts shadow evaluations, not
+//                         committed forwards; use gpu_shadow_forwards /
+//                         gpu_committed_forwards to disambiguate.
 static std::string mtp_gpu_mode() {
     const char * s = std::getenv("SI_MTP_GPU");
-    std::string m = s ? s : "auto";
+    std::string m = s ? s : "cpu";
     for (char & c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return m;
 }
@@ -372,7 +383,12 @@ static std::string mtp_gpu_mode() {
             st->total_ms = total_ms;
             st->final_pos = pos;
             st->gpu_enabled = mtp_gpu ? 1 : 0;
+            // gpu_forwards is the total adapter run() count (seed/boundary/draft
+            // + every A/B shadow evaluation).  Use the split counters to tell
+            // committed GPU drafts apart from A/B-only shadow steps.
             st->gpu_forwards = mtp_gpu ? mtp_gpu->steps() : 0;
+            st->gpu_shadow_forwards = mtp_gpu ? mtp_gpu->shadowSteps() : 0;
+            st->gpu_committed_forwards = mtp_gpu ? mtp_gpu->committedSteps() : 0;
         }
         return out;
     }

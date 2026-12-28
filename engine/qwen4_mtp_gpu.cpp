@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <sstream>
 
 namespace si {
 
@@ -47,7 +48,13 @@ void MtpGpuAdapter::compare_cpu(const std::vector<float> & cpu_logits) {
     st_->compare_cpu(cpu_logits);
 }
 uint64_t MtpGpuAdapter::steps() const { return st_ ? st_->steps : 0; }
+uint64_t MtpGpuAdapter::shadowSteps() const { return st_ ? st_->shadow_steps : 0; }
+uint64_t MtpGpuAdapter::committedSteps() const { return st_ ? st_->committed_steps : 0; }
 int MtpGpuAdapter::mtp_layer() const { return st_ ? st_->mtp_il : -1; }
+std::string MtpGpuAdapter::statsJson() const {
+    return st_ ? st_->statsJson() : std::string("null");
+}
+bool MtpGpuAdapter::sessionValid() const { return st_ && st_->session_valid; }
 
 std::vector<std::pair<int, std::vector<float>>> MtpGpuAdapter::take_replay_inputs() {
     return st_ ? st_->take_inputs()
@@ -65,21 +72,38 @@ bool MtpGpuState::init(std::string * err) {
         return false;
     };
 
+    // Test-only fault injection (see internal.hpp).  Parsed before any failure
+    // path so SI_MTP_GPU_FAULT=init exercises the init-failure CPU fallback.
+    if (const char * f = std::getenv("SI_MTP_GPU_FAULT")) {
+        const std::string fs = f;
+        if (fs == "init") fault_mode = 1;
+        else if (fs == "session") fault_mode = 2;
+        else if (fs == "step") fault_mode = 3;
+    }
+    if (const char * a = std::getenv("SI_MTP_GPU_FAULT_AFTER")) {
+        const int v = std::atoi(a);
+        if (v >= 1) fault_after = static_cast<uint64_t>(v);
+    }
+
     if (!e.use_gpu || !e.gpu || !e.runtime_ || !e.chain)
         return fail("GPU runtime/chain is unavailable");
     if (!e.runtime_->sessions() || e.runtime_->sessionId() < 0)
         return fail("SessionManager/session id is unavailable");
     if (!e.mtp.ok || !e.mtp.layer.qsa.wq || !e.mtp.layer.moe.gate_exps)
         return fail("MTP weights are not bound");
+    if (fault_mode == 1)
+        return fail("injected SI_MTP_GPU_FAULT=init (test fallback)");
 
     g = e.gpu;
     chain = e.chain.get();
     rt = e.runtime_;
     sid = rt->sessionId();
+    sessions_ptr = rt->sessions();
     mtp_il = e.cfg.n_layer;  // dynamic: blk.<n_layer> from GGUF/ModelConfig
 
     const auto & layout = rt->planResult().layout;
     const auto & ma = layout.mtp.attn;
+    pool_capacity = layout.mtp.indexer_pool_capacity;
     hidden = e.cfg.hidden;
     hd = e.cfg.head_dim;
     nq = e.cfg.n_heads;
@@ -88,7 +112,19 @@ bool MtpGpuState::init(std::string * err) {
     q_dim = nq * hd;
     idim = e.cfg.indexer_head_dim;
     inh = e.cfg.indexer_heads;
-    kp = e.mtp.layer.qsa.kpool > 0 ? e.mtp.layer.qsa.kpool : e.cfg.compress_ratio;
+    // kpool precedence: explicit MTP weight -> a per-layer compress_ratios
+    // entry that happens to cover the draft index (some configs size the vector
+    // to n_layer+1) -> model-level scalar compress_ratio.  The trunk vector is
+    // normally sized n_layer (indices 0..n_layer-1), so the draft index is out
+    // of range and the scalar fallback applies; the Qwen4 weights set kpool.
+    if (e.mtp.layer.qsa.kpool > 0) {
+        kp = e.mtp.layer.qsa.kpool;
+    } else if (mtp_il < static_cast<int>(e.cfg.compress_ratios.size()) &&
+               e.cfg.compress_ratios[(size_t)mtp_il] > 0) {
+        kp = e.cfg.compress_ratios[(size_t)mtp_il];
+    } else {
+        kp = e.cfg.compress_ratio;
+    }
     topk = e.cfg.n_experts_used;
     if (hidden <= 0 || hd <= 0 || kv_dim <= 0 || topk <= 0 || kp <= 0)
         return fail("invalid MTP geometry from ModelConfig");
@@ -136,10 +172,29 @@ bool MtpGpuState::init(std::string * err) {
     ec_cfg.expert_ff = e.cfg.expert_ff;
     ec_cfg.w_type = static_cast<int>(gex.type);
     ec_cfg.down_w_type = static_cast<int>(dex.type);
-    int slots = std::max(topk * 2, 16);
+    // W8-05: size the private MTP expert tier from a bounded byte budget and
+    // the real per-slot footprint (gate+up+down expert slices) instead of a
+    // hard floor of 16.  top_k is the hard correctness minimum (one token's
+    // routed experts must be resident); n_experts is the upper cap.  The MTP
+    // layer is demand-only (no one-token-ahead predictor), so this is a
+    // residency/reuse tier, not a prefetch pool.
+    const size_t slot_bytes = e.expert_slice_bytes(gex) + e.expert_slice_bytes(uex) +
+                             e.expert_slice_bytes(dex);
+    size_t budget_bytes = 128ULL * 1024ULL * 1024ULL;  // 128 MiB default MTP tier
+    if (const char * mb = std::getenv("SI_MTP_EXPERT_BUDGET_MB")) {
+        const long long v = std::atoll(mb);
+        if (v > 0) budget_bytes = static_cast<size_t>(v) * 1024ULL * 1024ULL;
+    }
+    int slots = topk;
+    if (slot_bytes > 0) {
+        const int budget_slots = static_cast<int>(budget_bytes / slot_bytes);
+        slots = std::min(e.cfg.n_experts, std::max(topk, budget_slots));
+    } else {
+        slots = std::min(e.cfg.n_experts, std::max(topk, topk * 2));
+    }
     if (const char * env = std::getenv("SI_MTP_EXPERT_SLOTS")) {
         const int v = std::atoi(env);
-        if (v >= topk) slots = v;
+        if (v >= topk) slots = std::min(e.cfg.n_experts, v);
     }
     ec_cfg.slots_per_layer = slots;
     ec_cfg.assignment_capacity_tokens = std::max(64, max_pos);
@@ -204,15 +259,38 @@ bool MtpGpuState::init(std::string * err) {
 
     std::fprintf(stderr,
                  "[mtp-gpu] ready layer=%d pos_cap=%d pages=%d cap_cells=%d cap_pools=%d "
-                 "kv=%dx%d idim=%d inh=%d experts=%d topk=%d slots=%d pools=%s\n",
+                 "kv=%dx%d idim=%d inh=%d experts=%d topk=%d slots=%d slot_bytes=%zu "
+                 "pools=%s\n",
                  mtp_il, max_pos, page_tokens, cap_cells, cap_pools, nkv, hd, idim, inh,
-                 e.cfg.n_experts, topk, slots,
+                 e.cfg.n_experts, topk, slots, slot_bytes,
                  pools_from_session ? "session" : (pools_dev ? "scratch" : "none"));
     return true;
 }
 
 void MtpGpuState::release() {
+    // W8-03: drain the compute and copy streams before freeing any device
+    // buffer.  A normal step ends with a blocking D2H / compute sync, but an
+    // exception mid-step (grouped-kernel launch failure, kernel err, copy
+    // failure) can leave work in flight; gpu_free() is an immediate lease
+    // release without a fence, so teardown synchronizes explicitly.  This is a
+    // blocking teardown path and is never on the per-token hot path.
+    if (g) {
+        gpu_compute_sync(g);
+        gpu_copy_sync(g);
+    }
+    if (be) {
+        be->computeSync();
+        be->copySync();
+    }
+    auto live_events = [this]() -> uint64_t {
+        if (!g) return 0;
+        GpuBackendStats gs{};
+        return gpu_stats(g, &gs) ? gs.events_live : 0;
+    };
+    const uint64_t events_before = live_events();
+
     // W4 modules free their large slot/pool buffers through the direct backend.
+    // Their destructors run while `be` is still alive (copySync + eventRelease).
     ec.reset();
     pm.reset();
     if (g && qd.ready) {
@@ -231,6 +309,17 @@ void MtpGpuState::release() {
     moe_x = moe_out = pools_scratch = pools_dev = nullptr;
     pools_from_session = false;
     be.reset();
+
+    if (g) {
+        std::fprintf(stderr,
+                     "[mtp-gpu] release global_events_live=%llu before=%llu "
+                     "steps=%llu shadow=%llu committed=%llu session_invalidations=%llu\n",
+                     (unsigned long long)live_events(),
+                     (unsigned long long)events_before,
+                     (unsigned long long)steps, (unsigned long long)shadow_steps,
+                     (unsigned long long)committed_steps,
+                     (unsigned long long)session_invalidations);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +329,26 @@ const std::vector<float> & MtpGpuState::run(int token_id, const std::vector<floa
                                             bool shadow) {
     const int H = hidden;
     const int HC = e.hc_dim;
+
+    // W8-02: never touch cached session/pool pointers across a reset/switch.
+    if (fault_mode == 2 && fault_seen == 0) {
+        ++fault_seen;
+        session_valid = false;
+        ++session_invalidations;
+        session_dead_reason = "injected SI_MTP_GPU_FAULT=session";
+    }
+    if (!ensure_session())
+        throw std::runtime_error("mtp-gpu session invalidated: " + session_dead_reason);
+
+    // W8-07 test hook: fail after fault_after completed run() calls so the
+    // auto-mode primary_inputs CPU replay path is exercised end to end.
+    if (fault_mode == 3) {
+        ++fault_seen;
+        if (fault_seen > fault_after)
+            throw std::runtime_error(
+                "injected SI_MTP_GPU_FAULT=step after " +
+                std::to_string(fault_after) + " step(s)");
+    }
 
     // h_in may alias Impl::mtp_h (draft chain), which is overwritten on commit
     // below; snapshot the exact input for the CPU-fallback replay log.
@@ -296,6 +405,9 @@ const std::vector<float> & MtpGpuState::run(int token_id, const std::vector<floa
         e.mtp_h = h_next;
         e.mtp_pos = dev_pos;
         primary_inputs.emplace_back(token_id, std::move(input_copy));
+        ++committed_steps;
+    } else {
+        ++shadow_steps;
     }
     ++steps;
     return shadow ? logits : e.mtp_logits;
@@ -306,7 +418,9 @@ const std::vector<float> & MtpGpuState::run(int token_id, const std::vector<floa
 // ---------------------------------------------------------------------------
 void MtpGpuState::truncate_to(int target_len) {
     if (target_len < 0) target_len = 0;
-    if (pm && sid >= 0) {
+    // If the session binding was invalidated the adapter is about to be torn
+    // down by the dispatcher's CPU-replay fallback; never touch a stale PM.
+    if (pm && sid >= 0 && session_valid) {
         pm->truncate(sid, target_len);
         pm->waitCopies();
     }
@@ -318,7 +432,137 @@ void MtpGpuState::truncate_to(int target_len) {
 }
 
 void MtpGpuState::reconcile(int host_pos) {
+    // Called outside the dispatcher try/catch from mtp_seed_to: validate here
+    // and leave the (safe) state untouched on invalidation; the next mtp_run()
+    // throws into the CPU-replay fallback.
+    if (!ensure_session()) return;
     if (dev_pos != host_pos) truncate_to(host_pos);
+}
+
+// W8-02: re-resolve the session identity and the borrowed MTP pool pointer on
+// every step.  resetSession() keeps the pointer (zeroed), destroySession() /
+// runtime re-init frees/replaces it; the signature catches the latter.
+bool MtpGpuState::ensure_session() {
+    if (!session_valid) return false;  // latched; dispatcher discards adapter
+    SessionManager * sm = rt ? rt->sessions() : nullptr;
+    const int cur_sid = rt ? rt->sessionId() : -1;
+    if (!sm || cur_sid < 0) {
+        session_valid = false;
+        ++session_invalidations;
+        session_dead_reason = "SessionManager/session gone (runtime shutdown/re-init)";
+        return false;
+    }
+    if (sm != sessions_ptr || cur_sid != sid) {
+        session_valid = false;
+        ++session_invalidations;
+        session_dead_reason =
+            "session identity changed sm " +
+            std::to_string(reinterpret_cast<uintptr_t>(sessions_ptr)) + "->" +
+            std::to_string(reinterpret_cast<uintptr_t>(sm)) + " sid " +
+            std::to_string(sid) + "->" + std::to_string(cur_sid);
+        return false;
+    }
+    if (pools_from_session) {
+        void * p = sm->mtpIndexerPoolsDev(cur_sid, 0);
+        if (!p) {
+            session_valid = false;
+            ++session_invalidations;
+            session_dead_reason = "borrowed MTP indexer pools vanished (session destroyed)";
+            return false;
+        }
+        if (p != pools_dev) {
+            // Same manager/sid but the pool was reallocated (destroy+create).
+            // Re-bind only when the layout capacity still covers this adapter.
+            if (pool_capacity >= cap_pools) {
+                pools_dev = p;
+                ++session_rebinds;
+                std::fprintf(stderr, "[mtp-gpu] rebound session indexer pools to %p\n", p);
+            } else {
+                session_valid = false;
+                ++session_invalidations;
+                session_dead_reason = "reallocated MTP pools capacity smaller than geometry";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// W8-04: private EC/PM telemetry + counters, emitted under "mtp_gpu" in the
+// --mtp-stats-out JSON.  The runtime "expert_cache"/"page_cache" sections only
+// aggregate the trunk caches, so without this block MTP private activity was
+// visible only via global gpu_chain counters.
+std::string MtpGpuState::statsJson() const {
+    std::ostringstream o;
+    o << "{\"enabled\":true";
+    o << ",\"steps\":" << steps;
+    o << ",\"shadow_forwards\":" << shadow_steps;
+    o << ",\"committed_forwards\":" << committed_steps;
+    o << ",\"mtp_layer\":" << mtp_il;
+    o << ",\"sid\":" << sid;
+    o << ",\"session_valid\":" << (session_valid ? "true" : "false");
+    o << ",\"session_rebinds\":" << session_rebinds;
+    o << ",\"session_invalidations\":" << session_invalidations;
+    o << ",\"pools_source\":\""
+      << (pools_from_session ? "session" : (pools_dev ? "scratch" : "none")) << "\"";
+    o << ",\"pools_capacity\":" << pool_capacity;
+    o << ",\"pools_dev\":\"0x" << std::hex
+      << reinterpret_cast<uintptr_t>(pools_dev) << std::dec << "\"";
+    if (!session_dead_reason.empty())
+        o << ",\"session_dead_reason\":\"" << session_dead_reason << "\"";
+
+    GpuBackendStats gs{};
+    if (g && gpu_stats(g, &gs)) o << ",\"gpu_events_live\":" << gs.events_live;
+
+    if (ec) {
+        const ExpertCache::GlobalStats es = ec->globalStats();
+        o << ",\"ec\":{\"slots\":" << ec->config().slots_per_layer
+          << ",\"slot_bytes\":" << ec->slotBytesTotal()
+          << ",\"demand_hits\":" << es.demand_hits
+          << ",\"demand_loads\":" << es.demand_loads
+          << ",\"prefetch_hits\":" << es.prefetch_hits
+          << ",\"prefetch_loads\":" << es.prefetch_loads
+          << ",\"prediction_hits\":" << es.prediction_hits
+          << ",\"evictions\":" << es.evictions
+          << ",\"evicted_next\":" << es.evicted_next
+          << ",\"skipped\":" << es.skipped
+          << ",\"prefetch_dropped\":" << es.prefetch_dropped
+          << ",\"h2d_bytes\":" << es.h2d_bytes
+          << ",\"slot_map_uploads\":" << es.slot_map_uploads
+          << ",\"assignment_uploads\":" << es.assignment_uploads
+          << ",\"device_bytes\":" << es.device_bytes;
+        if (ec->hasLayer(mtp_il)) {
+            const ExpertLayerStats ls = ec->layerStats(mtp_il);
+            o << ",\"layer\":{\"demand_hits\":" << ls.demand_hits
+              << ",\"demand_loads\":" << ls.demand_loads
+              << ",\"h2d_bytes\":" << ls.h2d_bytes
+              << ",\"slot_map_uploads\":" << ls.slot_map_uploads
+              << ",\"assignment_uploads\":" << ls.assignment_uploads
+              << ",\"resident\":" << ls.resident
+              << ",\"slots_free\":" << ls.slots_free
+              << ",\"slots_ready\":" << ls.slots_ready
+              << ",\"slots_in_use\":" << ls.slots_in_use << "}";
+        }
+        o << "}";
+    } else {
+        o << ",\"ec\":null";
+    }
+
+    if (pm) {
+        const PageManager::Stats ps = pm->stats();
+        o << ",\"pm\":{\"cow_pages\":" << ps.cow_pages
+          << ",\"tentative_begins\":" << ps.tentative_begins
+          << ",\"tentative_rollbacks\":" << ps.tentative_rollbacks
+          << ",\"h2d_bytes\":" << ps.h2d_bytes
+          << ",\"d2h_bytes\":" << ps.d2h_bytes
+          << ",\"truncations\":" << ps.truncations
+          << ",\"block_table_uploads\":" << ps.block_table_uploads
+          << ",\"active_pages\":" << ps.active_pages << "}";
+    } else {
+        o << ",\"pm\":null";
+    }
+    o << "}";
+    return o.str();
 }
 
 // ---------------------------------------------------------------------------

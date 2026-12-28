@@ -93,9 +93,11 @@ struct Qwen4Engine::Impl {
         MoeW moe;
     };
 
-    // blk.40 MTP block + nextn.* projection/head weights. The MTP block is a
-    // single non-recurrent QSA layer (recurrent_layers[40]=false, kpool=4) with
-    // its own private KV/indexer state; it is never part of the trunk loop.
+    // blk.<n_layer> MTP block + nextn.* projection/head weights (blk.40 on the
+    // 40-trunk-layer Qwen4 model; the index is cfg.n_layer, never hard-coded).
+    // The MTP block is a single non-recurrent QSA layer (recurrent_layers[40]
+    // =false for this model, kpool=4) with its own private KV/indexer state; it
+    // is never part of the trunk loop.
     struct MtpW {
         bool ok = false;
         LayerW layer;
@@ -137,10 +139,10 @@ struct Qwen4Engine::Impl {
 
     std::vector<QsaState> qsa_states;
 
-    // ---- MTP (blk.40) draft state ----
+    // ---- MTP (blk.<n_layer>) draft state ----
     MtpW mtp;
 
-    QsaState mtp_qsa;                 // private QSA KV + indexer cache for blk.40
+    QsaState mtp_qsa;                 // private QSA KV + indexer cache for the MTP block
 
     int mtp_pos = 0;                  // number of MTP KV cells / next position
 
@@ -466,7 +468,8 @@ void parse_config () ;
 
 void bind_weights () ;
 
-// Bind the single MTP block (blk.40) and its nextn.* projection/head.
+// Bind the single MTP block (blk.<n_layer>, blk.40 on this model) and its
+// nextn.* projection/head.
     // Structural mirror of the trunk non-recurrent (QSA) layer binding.
 void bind_mtp () ;
 
