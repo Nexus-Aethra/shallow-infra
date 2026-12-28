@@ -1,4 +1,5 @@
 #include "qwen4_impl.hpp"
+#include "qwen4_mtp_gpu.hpp"
 
 namespace si {
 
@@ -26,6 +27,9 @@ int Qwen4Engine::seq_len() const { return impl_->pos; }
 std::string Qwen4Engine::expert_stats_json() const { return impl_->expert_stats_json(); }
 std::string Qwen4Engine::qsa_stats_json() const { return impl_->qsa_stats_json(); }
 std::string Qwen4Engine::gpu_chain_stats_json() const { return impl_->gpu_chain_stats_json(); }
+std::string Qwen4Engine::mtp_gpu_stats_json() const {
+    return impl_->mtp_gpu ? impl_->mtp_gpu->statsJson() : std::string("null");
+}
 
 void Qwen4Engine::set_expert_prediction(const ExpertPredictionMap & prediction) {
     impl_->set_external_prediction(prediction);
