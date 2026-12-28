@@ -74,8 +74,7 @@ namespace si {
 
     float * Qwen4Engine::Impl::run_w4_routed_experts(
             const LayerW & L, int il, const std::vector<int> & experts,
-            const std::vector<float> & weights, const std::vector<float> & probs,
-            const float * x_dev) {
+            const std::vector<float> & probs, const float * x_dev) {
         (void)L; // geometry is resolved from il and the per-layer ExpertCache config.
         if (!runtime_ || !chain || !runtime_->experts())
             throw std::runtime_error("W4 ExpertCache is unavailable");
@@ -86,8 +85,6 @@ namespace si {
         const int topk = cfg.n_experts_used;
         std::vector<uint16_t> current;
         current.reserve(topk);
-        std::vector<int32_t> ids(topk);
-        std::vector<float> ws(topk);
         for (int k = 0; k < topk; ++k) {
             const int e = experts[(size_t)k];
             if (e < 0 || e >= cfg.n_experts) {
@@ -95,9 +92,17 @@ namespace si {
                                          std::to_string(e) + " at layer " + std::to_string(il));
             }
             current.push_back(static_cast<uint16_t>(e));
-            ids[(size_t)k] = e;
-            ws[(size_t)k] = weights[(size_t)k];
         }
+        // W7-01 transition path (B increment ① pending): the router ids/weights
+        // stay in the resident device slots and are published to the slot pool
+        // with a D2D assignment, avoiding a per-layer assignment H2D.  The
+        // preceding moe_route_w3() downloadSync already host-drained the router
+        // marker, so these device buffers are final before the copy-stream D2D.
+        int32_t * ids_dev = reinterpret_cast<int32_t *>(
+            chain->resident(kSlotMoeIds, (size_t)topk));
+        float * weights_dev = chain->resident(kSlotMoeWeights, (size_t)topk);
+        if (!ids_dev || !weights_dev)
+            throw std::runtime_error("W4 device assignment slots unavailable");
 
         const std::vector<uint16_t> * predicted = nullptr;
         std::vector<uint16_t> forecast;
@@ -126,23 +131,34 @@ namespace si {
         // by demand hits, evictions or shutdown, so events_live grows with
         // resident slots.  poll() is a non-blocking event query per loading
         // slot and releases finished events in completeSlot().
-        cache->poll(il);
-        const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
-        ++chain->counters().w4_expert_plans;
-        if (!cache->setAssignmentsHost(il, 1, ids.data(), ws.data()))
-            throw std::runtime_error("W4 setAssignmentsHost failed");
-        const uint64_t map_event = cache->flushSlotMapAsync(il);
-        if (map_event && !gpu_event_sync(gpu, map_event))
-            throw std::runtime_error("W4 slot_map upload wait failed");
-        const uint64_t assign_event = cache->assignmentEvent(il);
-        if (assign_event && !gpu_event_sync(gpu, assign_event))
-            throw std::runtime_error("W4 assignment upload wait failed");
+        // W7-01: B-line planning / demand-miss loads may block on their own
+        // copy events; classify those host syncs as DEMAND_MISS.  The slot-map
+        // and D2D-assignment fences become non-blocking compute-stream waits
+        // (no per-layer host sync); waitComputePreferred honors SI_W7_SYNC=0 as
+        // the legacy blocking-sync rollback.
+        {
+            SyncReasonScope demand_scope(GPU_SYNC_DEMAND_MISS);
+            cache->poll(il);
+            const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
+            (void)plan;
+            ++chain->counters().w4_expert_plans;
 
-        // Merge3 hard fence: every W4 ExpertCache-driven MoE kernel launch is
-        // preceded by this idempotent compute-stream wait.  Eviction/reload is
-        // only performed through planLayer/evictSlot; this path never releases a
-        // slot directly with releaseSlot(..., 0).
-        cache->waitForCompute(il);
+            if (!cache->setAssignmentsDevice(il, 1, ids_dev, weights_dev))
+                throw std::runtime_error("W4 setAssignmentsDevice failed");
+
+            const uint64_t map_event = cache->flushSlotMapAsync(il);
+            if (!chain->pipe().waitComputePreferred(map_event, "w4 slot_map upload"))
+                throw std::runtime_error("W4 slot_map upload wait failed");
+            const uint64_t assign_event = cache->assignmentEvent(il);
+            if (!chain->pipe().waitComputePreferred(assign_event, "w4 assignment upload"))
+                throw std::runtime_error("W4 assignment upload wait failed");
+
+            // Merge3 hard fence: every W4 ExpertCache-driven MoE kernel launch is
+            // preceded by this idempotent compute-stream wait.  Eviction/reload is
+            // only performed through planLayer/evictSlot; this path never releases a
+            // slot directly with releaseSlot(..., 0).
+            cache->waitForCompute(il);
+        }
 
         if (!x_dev)
             throw std::runtime_error("W4 MoE activation is unavailable");
@@ -158,7 +174,6 @@ namespace si {
         // endStep() is deferred until after that boundary (moe_forward) so the
         // expert slot leases are not deactivated while the kernel may still read.
         float * out_dev = static_cast<float *>(moe_out_dev);
-        (void)plan;
         return out_dev;
     }
 
@@ -192,7 +207,7 @@ namespace si {
                     std::chrono::steady_clock::now() - tp).count();
             tp = std::chrono::steady_clock::now();
             float * routed_dev = run_w4_routed_experts(
-                L, il, route.experts, route.weights, route.probs, x_dev);
+                L, il, route.experts, route.probs, x_dev);
             perf_moe_routed_ms +=
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tp).count();

@@ -586,8 +586,7 @@ std::vector<float> run_w3_shared_expert (const LayerW & L,
 // it on the compute stream; the single host boundary happens afterwards).
 float * run_w4_routed_experts (
             const LayerW & L, int il, const std::vector<int> & experts,
-            const std::vector<float> & weights, const std::vector<float> & probs,
-            const float * x_dev) ;
+            const std::vector<float> & probs, const float * x_dev) ;
 
 
 std::vector<float> moe_forward (const LayerW & L, int il) ;

@@ -27,10 +27,22 @@ namespace si {
         if (!chain)
             return "{\"path\":\"legacy-reference\",\"modular_chain\":false}";
         const auto & c = chain->counters();
+        const auto & pc = chain->pipe().counters();
         const uint64_t compute_ops = c.w1_matvec + c.w2_indexer_chunks +
             c.w2_qk_preprocess + c.w2_kv_append + c.w2_attention +
             c.w3_gdn_steps + c.w3_vec_ops + c.w4_expert_launches;
-        char buf[1024];
+
+        uint64_t reasons[GPU_SYNC_REASON_COUNT] = {};
+        if (gpu) gpu_sync_reason_snapshot(gpu, reasons, GPU_SYNC_REASON_COUNT);
+        char reason_buf[256];
+        int rlen = 0;
+        for (int i = 0; i < GPU_SYNC_REASON_COUNT; ++i) {
+            rlen += std::snprintf(reason_buf + rlen, sizeof(reason_buf) - rlen,
+                                  "%s%llu", i == 0 ? "" : ",",
+                                  (unsigned long long)reasons[i]);
+        }
+
+        char buf[4096];
         std::snprintf(buf, sizeof(buf),
             "{\"path\":\"w5-modular-gpu-chain\",\"modular_chain\":true,"
             "\"compute_ops\":%llu,\"w1_matvec\":%llu,"
@@ -40,7 +52,13 @@ namespace si {
             "\"w4_expert_plans\":%llu,\"w4_expert_launches\":%llu,"
             "\"predictor_submits\":%llu,\"host_staging_bytes\":%llu,\"host_boundaries\":%llu,"
             "\"cpu_matvec_calls\":%llu,\"gpu_matvec_calls\":%llu,"
-            "\"gpu_matvec_counter\":\"w1_chain_matvec\"}",
+            "\"gpu_matvec_counter\":\"w1_chain_matvec\","
+            "\"sync_pipeline\":{"
+            "\"enabled\":%s,\"tokens\":%llu,\"generation\":%llu,"
+            "\"compute_waits\":%llu,\"copy_waits\":%llu,\"wait_fallbacks\":%llu,"
+            "\"boundary_syncs\":%llu,"
+            "\"event_pool_created\":%llu,\"event_pool_reused\":%llu,\"event_pool_free\":%llu,"
+            "\"host_sync_reasons\":[%s]}}",
             (unsigned long long)compute_ops,
             (unsigned long long)c.w1_matvec,
             (unsigned long long)c.w2_indexer_chunks,
@@ -55,7 +73,18 @@ namespace si {
             (unsigned long long)c.host_staging_bytes,
             (unsigned long long)c.host_boundaries,
             (unsigned long long)cpu_calls_total,
-            (unsigned long long)c.w1_matvec);
+            (unsigned long long)c.w1_matvec,
+            pc.enabled ? "true" : "false",
+            (unsigned long long)pc.tokens,
+            (unsigned long long)pc.generation,
+            (unsigned long long)pc.compute_waits,
+            (unsigned long long)pc.copy_waits,
+            (unsigned long long)pc.wait_fallbacks,
+            (unsigned long long)pc.boundary_syncs,
+            (unsigned long long)(gpu ? gpu_event_pool_created(gpu) : 0),
+            (unsigned long long)(gpu ? gpu_event_pool_reused(gpu) : 0),
+            (unsigned long long)(gpu ? gpu_event_pool_free(gpu) : 0),
+            reason_buf);
         return std::string(buf);
     }
 

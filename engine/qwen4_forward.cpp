@@ -43,6 +43,10 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         // QSA now supports long context via block indexer sparse selection;
         // SI_QSA_DENSE=1 forces the full dense cell list (debug/reference).
         begin_token_experts();
+        // W7-01: open the token generation in the unified sync pipeline.  All
+        // per-layer fences are stream dependencies; the only host-visible sync
+        // is the logits boundary at the end of this forward.
+        if (chain) chain->pipe().beginToken(0);
         std::vector<float> emb((size_t)cfg.hidden);
         dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
                        (size_t)cfg.hidden, emb.data());
@@ -104,8 +108,12 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         if (runtime_ && chain) {
             if (!chain->matvec(device_tensor(*output_weight), output_weight->type,
                                 output_weight->rows(), output_weight->ne0(),
-                                mixed_.data(), logits.data()))
+                                mixed_.data(), logits.data(),
+                                GPU_SYNC_TOKEN_BOUNDARY))
                 throw std::runtime_error("W1 lm_head matvec failed");
+            // The lm_head downloadSync just performed the token-boundary host
+            // sync; release any pipeline-held transient staging for this token.
+            chain->pipe().endToken();
         } else {
             matvec(*output_weight, mixed_.data(), logits.data());
         }

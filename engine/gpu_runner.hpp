@@ -7,11 +7,13 @@
 #pragma once
 
 #include "gpu.hpp"
+#include "gpu_sync_pipeline.hpp"
 #include "quant.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -93,6 +95,9 @@ public:
     EngineRuntime * runtime() const { return runtime_; }
     GpuChainCounters & counters() { return counters_; }
     const GpuChainCounters & counters() const { return counters_; }
+    // W7-01 unified async sync pipeline (event pool, reason accounting, holds).
+    GpuSyncPipeline & pipe() { return *pipe_; }
+    const GpuSyncPipeline & pipe() const { return *pipe_; }
 
     // Upload an immutable host constant once.  Quantized weight tensors are
     // normally already uploaded by the engine and passed through gpu_weights;
@@ -116,18 +121,22 @@ public:
                    const float * x_dev, float * y_dev);
     // Boundary: record a compute marker, order the copy stream after it,
     // enqueue all host downloads, then perform ONE host synchronization.
-    bool downloadSync(const GpuDownload * reqs, int n_reqs);
+    // `reason` classifies the blocking sync for W7-01 stats.
+    bool downloadSync(const GpuDownload * reqs, int n_reqs,
+                      int reason = GPU_SYNC_CHAIN_BOUNDARY);
 
     // Batched host-vector GEMV: uploads `x_host` once, runs every task on the
     // compute stream (each into its own y_dev / staging partition) and then
     // performs one host boundary sync for all host-bound outputs.
-    bool matvecBatch(const float * x_host, int cols, const GpuMatvecTask * tasks, int n_tasks);
+    bool matvecBatch(const float * x_host, int cols, const GpuMatvecTask * tasks,
+                     int n_tasks, int reason = GPU_SYNC_CHAIN_BOUNDARY);
 
     // Convenience single-matvec entry point (host in, host out).  Kept for
     // callers that genuinely need a host activation boundary (e.g. the lm_head
     // logits); it shares the resident buffers and one-sync boundary above.
     bool matvec(const void * weight_dev, GgufType weight_type, int rows, int cols,
-                const float * x_host, float * y_host);
+                const float * x_host, float * y_host,
+                int reason = GPU_SYNC_CHAIN_BOUNDARY);
 
     bool uploadF32(const std::vector<float> & host, float ** dev);
     bool downloadF32(const float * dev, std::vector<float> & host);
@@ -151,6 +160,7 @@ private:
     EngineRuntime * runtime_ = nullptr;
     GpuHandle * h_ = nullptr;
     GpuChainCounters counters_;
+    std::unique_ptr<GpuSyncPipeline> pipe_;
 
     struct ConstantKey {
         const void * host;

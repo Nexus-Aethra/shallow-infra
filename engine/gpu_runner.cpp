@@ -16,6 +16,7 @@ GpuChainRunner::GpuChainRunner(EngineRuntime * runtime) : runtime_(runtime) {
     if (!runtime_ || !runtime_->gpu())
         throw std::runtime_error("GpuChainRunner requires an initialized EngineRuntime");
     h_ = runtime_->gpu();
+    pipe_ = std::make_unique<GpuSyncPipeline>(h_);
 }
 
 GpuChainRunner::~GpuChainRunner() {
@@ -103,8 +104,10 @@ bool GpuChainRunner::matvecDev(const void * weight_dev, GgufType weight_type, in
     return true;
 }
 
-bool GpuChainRunner::downloadSync(const GpuDownload * reqs, int n_reqs) {
+bool GpuChainRunner::downloadSync(const GpuDownload * reqs, int n_reqs, int reason) {
     if (!h_ || n_reqs < 0 || (n_reqs > 0 && !reqs)) return false;
+    // Classify every host sync in this boundary (success and fail-closed drain).
+    SyncReasonScope reason_scope(reason);
     std::vector<uint64_t> evs;
     if (n_reqs > 0) {
         const uint64_t marker = gpu_compute_marker(h_);
@@ -145,12 +148,14 @@ bool GpuChainRunner::downloadSync(const GpuDownload * reqs, int n_reqs) {
     }
     releasePendingEvents();
     ++counters_.host_boundaries;
+    if (reason == GPU_SYNC_TOKEN_BOUNDARY) pipe_->noteBoundarySynced();
     return true;
 }
 
 bool GpuChainRunner::matvecBatch(const float * x_host, int cols, const GpuMatvecTask * tasks,
-                                 int n_tasks) {
+                                 int n_tasks, int reason) {
     if (!h_ || !x_host || !tasks || n_tasks <= 0 || cols <= 0) return false;
+    SyncReasonScope reason_scope(reason);
     // Validate the task list and reserve one staging partition per host-bound
     // output (256-byte aligned, all partitions live at the same time).
     size_t staging_floats = 0;
@@ -217,7 +222,7 @@ bool GpuChainRunner::matvecBatch(const float * x_host, int cols, const GpuMatvec
             reqs.push_back(GpuDownload{t.y_host, dst[i], static_cast<size_t>(t.rows) * sizeof(float)});
     }
     if (!reqs.empty())
-        return downloadSync(reqs.data(), static_cast<int>(reqs.size()));
+        return downloadSync(reqs.data(), static_cast<int>(reqs.size()), reason);
 
     // No host output: still close the boundary so the resident input/staging
     // slots are safe to reuse and the caller's host input may be released.
@@ -227,11 +232,12 @@ bool GpuChainRunner::matvecBatch(const float * x_host, int cols, const GpuMatvec
     }
     releasePendingEvents();
     ++counters_.host_boundaries;
+    if (reason == GPU_SYNC_TOKEN_BOUNDARY) pipe_->noteBoundarySynced();
     return true;
 }
 
 bool GpuChainRunner::matvec(const void * weight_dev, GgufType weight_type, int rows, int cols,
-                            const float * x_host, float * y_host) {
+                            const float * x_host, float * y_host, int reason) {
     if (!weight_dev || !x_host || !y_host || rows <= 0 || cols <= 0) return false;
     GpuMatvecTask task;
     task.weight_dev = weight_dev;
@@ -239,7 +245,7 @@ bool GpuChainRunner::matvec(const void * weight_dev, GgufType weight_type, int r
     task.rows = rows;
     task.cols = cols;
     task.y_host = y_host;
-    return matvecBatch(x_host, cols, &task, 1);
+    return matvecBatch(x_host, cols, &task, 1, reason);
 }
 
 bool GpuChainRunner::uploadF32(const std::vector<float> & host, float ** dev) {
