@@ -23,6 +23,14 @@ makes the current ~2.5 TPS decode a fake-async artifact:
                 pool/cache subsystem (waitForCompute fallback, slot-map
                 upload drain, assignment growth, poll API) that need
                 decode-hot-path reconciliation.
+  ASYNC-008 P1  MTP GPU adapter (qwen4_mtp_gpu*.cpp) host-blocking boundaries
+                on the per-draft-step hot path (qsa_gpu/moe_gpu/run):
+                gpu_event/compute/h2d/d2h sync, waitForCompute, waitCopies.
+                Stage-3 true-async TODO; opt-in SI_MTP_GPU=1 only.
+  ASYNC-009 P2  MTP GPU adapter teardown/init/rollback drains (release(),
+                allocZero(), truncate_to()) — not per-step hot path;
+                inventoried separately so they are not mistaken for a
+                decode blocker.
 
 The checker is intentionally conservative and heuristic: findings are audit
 evidence (file:line + snippet), not a compiler proof.  Reviewers may suppress
@@ -82,7 +90,51 @@ RULE_META = {
     "ASYNC-005": {"severity": "P2", "title": "逐层 poll 宿主边界（应改为 token 边界批量 drain）"},
     "ASYNC-006": {"severity": "P2", "title": "绕过 gpu_* 封装的直接设备/流/event 同步"},
     "ASYNC-007": {"severity": "P2", "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）"},
+    "ASYNC-008": {"severity": "P1", "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）"},
+    "ASYNC-009": {"severity": "P2", "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）"},
 }
+
+# MTP GPU adapter files (C line, gpu/mtp-gpu); matched by file name prefix so
+# the rule stays dormant on trees without the adapter (e.g. frozen a7c2).
+MTP_ADAPTER_NAME_RE = re.compile(r"^qwen4_mtp_gpu.*\.(cpp|hpp|h|cu|cuh|cc)$")
+MTP_HOST_SYNC_RE = re.compile(
+    r"\b(gpu_event_sync|gpu_compute_sync|gpu_copy_sync|gpu_h2d_sync|gpu_d2h_sync|"
+    r"gpu_d2d_sync|waitForCompute|waitCopies|computeSync|copySync)\s*\("
+)
+MTP_TEARDOWN_METHODS = {"release", "allocZero", "truncate_to"}
+# Control-flow / wrapper names that must never be reported as enclosing method.
+_NON_METHOD_NAMES = {
+    "if", "for", "while", "switch", "catch", "return", "sizeof",
+    "gpu_event_sync", "gpu_compute_sync", "gpu_copy_sync", "gpu_h2d_sync",
+    "gpu_d2h_sync", "gpu_d2d_sync", "waitForCompute", "waitCopies",
+    "computeSync", "copySync", "eventSync", "poll",
+}
+
+
+def enclosing_method(clean_lines, idx, max_back=200):
+    """Best-effort enclosing Class::method name for a call at 1-based idx."""
+    for j in range(idx - 1, max(0, idx - max_back), -1):
+        s = clean_lines[j - 1].strip()
+        # Skip call/statement lines; only definition headers can name the
+        # enclosing method (throw std::runtime_error(...) has "::" but is
+        # not a definition).
+        if "throw " in s or s.endswith(";"):
+            continue
+        m = re.search(r"([A-Za-z_]\w*(?:::[A-Za-z_~]\w*)?)\s*\(", s)
+        if not m:
+            continue
+        qualified = m.group(1)
+        name = qualified.split("::")[-1]
+        if name in _NON_METHOD_NAMES:
+            continue
+        definition_like = (
+            "::" in qualified or "~" in qualified
+            or s.endswith("{")
+            or (j < len(clean_lines) and clean_lines[j].strip().startswith("{"))
+        )
+        if definition_like:
+            return name
+    return ""
 
 
 def strip_comments(text: str) -> str:
@@ -398,6 +450,41 @@ def scan_repo(repo: Path, allowlist):
             inventory["by_file"][rel_name] = inventory["by_file"].get(rel_name, 0) + 1
             inventory["by_boundary"][bnd] = inventory["by_boundary"].get(bnd, 0) + 1
             add("ASYNC-003", p, i, symbol=m.group(1), boundary=bnd)
+
+    # ---- ASYNC-008/009: MTP GPU adapter host boundaries --------------------
+    # The adapter is opt-in (SI_MTP_GPU=cpu default) and lives in separate
+    # qwen4_mtp_gpu*.cpp translation units, so ASYNC-003's LAYER_MODULES list
+    # does not cover it.  Hot per-draft-step sites are P1 (ASYNC-008);
+    # release/allocZero/truncate drains are P2 inventory (ASYNC-009).
+    mtp_hot = mtp_teardown = 0
+    for p in source_files:
+        if not MTP_ADAPTER_NAME_RE.match(p.name):
+            continue
+        raw = p.read_text(errors="replace")
+        clean_lines = strip_comments(raw).splitlines()
+        for i, cl in enumerate(clean_lines, start=1):
+            m = MTP_HOST_SYNC_RE.search(cl)
+            if not m:
+                continue
+            # Virtual override forwarders (e.g. MtpGpuCopyBackend::copySync
+            # { return inner_->copySync(); }) are pass-through declarations,
+            # not adapter call sites; the inner backend is audited elsewhere.
+            if "override" in cl:
+                continue
+            sym = enclosing_method(clean_lines, i) or m.group(1)
+            teardown = sym in MTP_TEARDOWN_METHODS or sym.startswith("~")
+            if teardown:
+                mtp_teardown += 1
+                add("ASYNC-009", p, i, symbol=sym,
+                    boundary="mtp_adapter_teardown_init_rollback",
+                    evidence_lines=[i])
+            else:
+                mtp_hot += 1
+                add("ASYNC-008", p, i, symbol=sym,
+                    boundary="mtp_adapter_draft_step_host_sync",
+                    evidence_lines=[i])
+    inventory["mtp_adapter_host_sync_hot"] = mtp_hot
+    inventory["mtp_adapter_host_sync_teardown"] = mtp_teardown
 
     # ---- ASYNC-004: host probs predictor -----------------------------------
     # predictor_bridge.{cpp,hpp} only define/declare the API; the audit target

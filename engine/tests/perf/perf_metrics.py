@@ -1547,7 +1547,7 @@ def run_async_check(agg, static=None, ref=None, expected_ids=None,
 
     # ---- 1. static blocking-pattern scan ----------------------------------
     if not static:
-        add("静态宿主阻塞扫描 (ASYNC-001..007)", "未提供 --async-static-json",
+        add("静态宿主阻塞扫描 (ASYNC-001..009)", "未提供 --async-static-json",
             "候选树必须经 check_async_blocking.py 扫描", "WARN",
             detail="无静态证据时不能判定阻塞链已清除；运行 run_perf --async-gate 会自动扫描")
         static_summary = None
@@ -1596,11 +1596,21 @@ def run_async_check(agg, static=None, ref=None, expected_ids=None,
         else:
             add("P1 逐层同步/host-probs 边界清单", "0 active", "逐层 boundary 清零或 allowlist", "PASS")
         if p2:
-            add("P2 expert 子系统其余 eventSync/poll 清单",
+            add("P2 其余宿主同步清单（expert 子系统 / MTP adapter teardown 等）",
                 f"{len(p2)} 处 active（" +
-                "; ".join(f"{f['file']}:{f['line']}" for f in p2[:6]) + "）",
-                "逐一确认是否在 decode 热路径；prefill/容量增长路径可 allowlist",
+                "; ".join(f"{f['id']} {f['file']}:{f['line']}" for f in p2[:6]) + "）",
+                "逐一确认是否在 decode 热路径；prefill/容量增长/teardown 路径可 allowlist",
                 "WARN")
+        mtp8 = [f for f in active if f.get("id") == "ASYNC-008"]
+        mtp9 = [f for f in active if f.get("id") == "ASYNC-009"]
+        if mtp8 or mtp9:
+            add("MTP GPU adapter 宿主同步（ASYNC-008 热路径 / 009 teardown）",
+                f"008 hot={len(mtp8)}（" +
+                "; ".join(f"{f['file']}:{f['line']} {f.get('symbol','')}" for f in mtp8[:8]) +
+                f"）；009 teardown/init/rollback={len(mtp9)}",
+                "阶段 3 待办：MTP draft step 改设备侧事件链/异步 copy；release 排空允许保留",
+                "WARN" if mtp8 else "PASS",
+                detail="opt-in SI_MTP_GPU=1；静态清点，运行时口径需 mtp_gpu 分段计数器对账")
         if allowed:
             add("allowlist 命中（保留证据，不静默消失）",
                 f"{len(allowed)} 条", "理由/owner/expires 齐全", "WARN",
