@@ -21,6 +21,7 @@
 // Compiled as C++17 with plain g++ (no HIP headers needed here); links the
 // gfx906 kernel helper library and libshallow_infra_memory.a.
 #include "gpu.hpp"
+#include "gpu_sync_pipeline.hpp"
 
 #include "quant.hpp"
 #include "gpu_vram_inject.hpp"
@@ -29,13 +30,35 @@
 #include "gfx906_memory_abi.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace si {
 
 namespace sm = ::si::memory;
+
+// W7-01: per-thread stack classifying the host sync currently executing on the
+// calling thread.  B-line code (expert_slot_pool / expert_cache) reaches
+// gpu_event_sync on this same thread through its ICopyBackend, so an RAII
+// scope installed by the A-line caller attributes those syncs too.
+static thread_local std::vector<int> g_sync_reason_stack;
+
+void gpu_sync_reason_push(int reason) {
+    if (reason < 0 || reason >= GPU_SYNC_REASON_COUNT) reason = GPU_SYNC_OTHER;
+    g_sync_reason_stack.push_back(reason);
+}
+
+void gpu_sync_reason_pop() {
+    if (!g_sync_reason_stack.empty()) g_sync_reason_stack.pop_back();
+}
+
+int gpu_sync_reason_current() {
+    return g_sync_reason_stack.empty() ? GPU_SYNC_OTHER : g_sync_reason_stack.back();
+}
 
 // Pointer -> VramManager lease.  The manager owns physical memory; this map
 // only lets gpu_free / gpu_destroy find the lease id and authoritative size.
@@ -60,6 +83,23 @@ struct GpuHandle {
     // stream-ordered on compute_stream.
     void * moe_scratch = nullptr;
     size_t moe_scratch_cap = 0;
+
+    // W7-01: recycled completed hipEvent handles (bounded pool).  The events
+    // map keeps live-lease accounting (events_live); pooled handles are parked
+    // here between leases and are NOT counted live.
+    std::vector<void *> event_pool;
+    // Hip handles that were used as a stream-wait dependency in EITHER
+    // direction (compute stream waited on a copy event, or copy stream waited
+    // on a compute marker).  Such an event is never recycled: a pending stream
+    // wait may still reference the handle and re-recording it could race the
+    // wait.  It is destroyed on release (runtime defers destruction until the
+    // stream is done).  Events that were only recorded and host-synced/queried
+    // (the batched D2H download events) are safe to pool once complete.
+    std::unordered_set<void *> stream_waited;
+    uint64_t events_created_total = 0;
+    uint64_t events_reused_total = 0;
+    // W7-01: host_syncs split by GpuSyncReason (index matches enum).
+    uint64_t reason_syncs[GPU_SYNC_REASON_COUNT] = {};
 };
 
 struct GpuWorkspace {
@@ -86,7 +126,10 @@ inline void account_alloc(GpuHandle * h, void * ptr, uint64_t lease_id, size_t b
 }
 
 inline void note_host_sync(GpuHandle * h) {
-    if (h) ++h->stats.host_syncs;
+    if (!h) return;
+    ++h->stats.host_syncs;
+    const int r = gpu_sync_reason_current();
+    if (r >= 0 && r < GPU_SYNC_REASON_COUNT) ++h->reason_syncs[r];
 }
 
 bool ensure_vram_manager(char * err, size_t err_cap) {
@@ -142,6 +185,23 @@ GpuHandle * gpu_create_hip(char * err, size_t err_cap) {
     // expert slots, KV page fills); never serializes with compute.
     if (si_hip_gfx906_stream_create(&h->copy_stream, 1) != 0)
         h->copy_stream = nullptr;
+
+    // W7-01: pre-create a bounded event pool so steady-state assignment /
+    // slot-map / download fences reuse handles instead of create+destroy per
+    // boundary.  SI_EVENT_POOL_SIZE overrides (0 disables preallocation; the
+    // pool still grows on demand and recycles completed handles).
+    int pool_size = 64;
+    if (const char * env = std::getenv("SI_EVENT_POOL_SIZE")) {
+        const int v = std::atoi(env);
+        if (v >= 0 && v <= 4096) pool_size = v;
+    }
+    for (int i = 0; i < pool_size; ++i) {
+        void * ev = nullptr;
+        if (si_hip_gfx906_event_create(&ev, 0) == 0) {
+            h->event_pool.push_back(ev);
+            ++h->events_created_total;
+        }
+    }
     return h;
 }
 
@@ -174,6 +234,11 @@ void gpu_destroy(GpuHandle * h) {
 
     for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
     h->events.clear();
+    h->stream_waited.clear();
+    // Streams are drained above, so every parked (completed) pool event is
+    // safe to destroy.
+    for (void * ev : h->event_pool) (void)si_hip_gfx906_event_destroy(ev);
+    h->event_pool.clear();
 
     if (h->copy_stream) (void)si_hip_gfx906_stream_destroy(h->copy_stream);
     if (h->compute_stream) (void)si_hip_gfx906_stream_destroy(h->compute_stream);
@@ -322,7 +387,15 @@ bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nb
 static uint64_t record_event_on(GpuHandle * h, void * stream) {
     if (!h || !stream) return 0;
     void * ev = nullptr;
-    if (si_hip_gfx906_event_create(&ev, 0) != 0) return 0;
+    // W7-01: reuse a parked completed handle when available; otherwise create.
+    if (!h->event_pool.empty()) {
+        ev = h->event_pool.back();
+        h->event_pool.pop_back();
+        ++h->events_reused_total;
+    } else {
+        if (si_hip_gfx906_event_create(&ev, 0) != 0) return 0;
+        ++h->events_created_total;
+    }
     if (si_hip_gfx906_event_record(ev, stream) != 0) {
         (void)si_hip_gfx906_event_destroy(ev);
         return 0;
@@ -384,14 +457,23 @@ bool gpu_event_wait_compute(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    return si_hip_gfx906_stream_wait_event(h->compute_stream, it->second) == 0;
+    if (si_hip_gfx906_stream_wait_event(h->compute_stream, it->second) != 0)
+        return false;
+    h->stream_waited.insert(it->second);
+    return true;
 }
 
 bool gpu_event_wait_copy(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0 || !h->copy_stream) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    return si_hip_gfx906_stream_wait_event(h->copy_stream, it->second) == 0;
+    if (si_hip_gfx906_stream_wait_event(h->copy_stream, it->second) != 0)
+        return false;
+    // A copy-stream wait (e.g. downloadSync ordering the D2H after a compute
+    // marker, or the Stage-3 fenced slot_map flush) also references the handle;
+    // never recycle it while that dependency may be pending.
+    h->stream_waited.insert(it->second);
+    return true;
 }
 
 bool gpu_event_ready(GpuHandle * h, uint64_t ev) {
@@ -413,9 +495,41 @@ void gpu_event_release(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return;
-    (void)si_hip_gfx906_event_destroy(it->second);
+    void * hip_ev = it->second;
     h->events.erase(it);
     h->stats.events_live = h->events.size();
+    const bool was_stream_waited = h->stream_waited.erase(hip_ev) > 0;
+    // W7-01: recycle only a completed handle that no stream wait references.
+    // An in-flight event is destroyed (hipEventDestroy is deferred by the
+    // runtime); an event used as a compute- or copy-stream wait dependency is
+    // never pooled, to avoid re-recording it while a pending wait may still
+    // reference the handle.  The batched D2H download events are only recorded
+    // and host-observed (stream FIFO completion via the final event), so they
+    // remain pool candidates once query()==1.
+    if (!was_stream_waited && si_hip_gfx906_event_query(hip_ev) == 1) {
+        h->event_pool.push_back(hip_ev);
+    } else {
+        (void)si_hip_gfx906_event_destroy(hip_ev);
+    }
+}
+
+// W7-01: reason + pool telemetry (definitions require the complete GpuHandle).
+void gpu_sync_reason_snapshot(const GpuHandle * h, uint64_t * out, int n) {
+    if (!out || n <= 0) return;
+    for (int i = 0; i < n; ++i)
+        out[i] = (h && i < GPU_SYNC_REASON_COUNT) ? h->reason_syncs[i] : 0;
+}
+
+uint64_t gpu_event_pool_created(const GpuHandle * h) {
+    return h ? h->events_created_total : 0;
+}
+
+uint64_t gpu_event_pool_reused(const GpuHandle * h) {
+    return h ? h->events_reused_total : 0;
+}
+
+uint64_t gpu_event_pool_free(const GpuHandle * h) {
+    return h ? static_cast<uint64_t>(h->event_pool.size()) : 0;
 }
 
 GpuWorkspace * gpu_workspace_create(GpuHandle * h, size_t bytes) {

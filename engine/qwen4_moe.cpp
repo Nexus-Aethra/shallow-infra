@@ -3,97 +3,78 @@
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
 
-    Qwen4Engine::Impl::W3Route Qwen4Engine::Impl::moe_route_w3(const LayerW & L) {
+    Qwen4Engine::Impl::W3Route Qwen4Engine::Impl::moe_route_w3(const LayerW & L, const float * x_dev) {
         const int n_exp = cfg.n_experts;
         const int topk = cfg.n_experts_used;
-        const size_t x_bytes = static_cast<size_t>(cfg.hidden) * sizeof(float);
         const size_t p_bytes = static_cast<size_t>(n_exp) * sizeof(float);
         const size_t k_bytes = static_cast<size_t>(topk) * sizeof(float);
-        void * x = gpu_alloc(gpu, x_bytes);
-        void * logits = gpu_alloc(gpu, p_bytes);
-        void * probs = gpu_alloc(gpu, p_bytes);
-        void * ids = gpu_alloc(gpu, static_cast<size_t>(topk) * sizeof(int32_t));
-        void * weights = gpu_alloc(gpu, k_bytes);
-        if (!x || !logits || !probs || !ids || !weights)
+        float * logits = chain->resident(kSlotMoeLogits, (size_t)n_exp);
+        float * probs = chain->resident(kSlotMoeProbs, (size_t)n_exp);
+        int32_t * ids = reinterpret_cast<int32_t *>(chain->resident(kSlotMoeIds, (size_t)topk));
+        float * weights = chain->resident(kSlotMoeWeights, (size_t)topk);
+        if (!x_dev || !logits || !probs || !ids || !weights)
             throw std::runtime_error("W3 MoE router scratch allocation failed");
         const Tensor & rw = *L.moe.router;
-        bool ok = gpu_h2d_sync(gpu, x, cur_.data(), x_bytes);
-        if (ok) {
-            ok = gpu_moe_router_f32(
-                gpu, static_cast<const float *>(x), device_tensor(rw),
-                static_cast<int>(rw.type),
-                1, cfg.hidden, n_exp,
-                static_cast<float *>(logits), static_cast<float *>(probs),
-                static_cast<int32_t *>(ids), static_cast<float *>(weights),
-                topk, 6.103515625e-5f, true);
-        }
-        if (ok) ok = gpu_compute_sync(gpu);
-        W3Route route;
-        route.probs.resize(n_exp);
-        route.experts.resize(topk);
-        route.weights.resize(topk);
-        if (ok) ok = gpu_d2h_sync(gpu, route.probs.data(), probs, p_bytes);
-        if (ok) ok = gpu_d2h_sync(gpu, route.experts.data(), ids,
-                                   static_cast<size_t>(topk) * sizeof(int32_t));
-        if (ok) ok = gpu_d2h_sync(gpu, route.weights.data(), weights, k_bytes);
-        gpu_free(gpu, x, x_bytes);
-        gpu_free(gpu, logits, p_bytes);
-        gpu_free(gpu, probs, p_bytes);
-        gpu_free(gpu, ids, static_cast<size_t>(topk) * sizeof(int32_t));
-        gpu_free(gpu, weights, k_bytes);
+        const bool ok = gpu_moe_router_f32(
+            gpu, x_dev, device_tensor(rw), static_cast<int>(rw.type),
+            1, cfg.hidden, n_exp, logits, probs, ids, weights,
+            topk, 6.103515625e-5f, true);
         if (!ok) throw std::runtime_error("W3 MoE router/top-k failed");
+        W3Route route;
+        route.probs.resize((size_t)n_exp);
+        route.experts.resize((size_t)topk);
+        route.weights.resize((size_t)topk);
+        const GpuDownload reqs[3] = {
+            {route.probs.data(), probs, p_bytes},
+            {route.experts.data(), ids, static_cast<size_t>(topk) * sizeof(int32_t)},
+            {route.weights.data(), weights, k_bytes},
+        };
+        if (!chain->downloadSync(reqs, 3))
+            throw std::runtime_error("W3 MoE router boundary failed");
         ++chain->counters().w3_vec_ops;
         return route;
     }
 
     std::vector<float> Qwen4Engine::Impl::run_w3_shared_expert(const LayerW & L,
-                                            const std::vector<float> & routed) {
+                                            float * routed_out_dev,
+                                            const float * x_dev) {
         const int hidden = cfg.hidden;
         const int ff = cfg.expert_ff;
         const size_t h_bytes = static_cast<size_t>(hidden) * sizeof(float);
-        const size_t f_bytes = static_cast<size_t>(ff) * sizeof(float);
-        void * x = gpu_alloc(gpu, h_bytes);
-        void * out = gpu_alloc(gpu, h_bytes);
-        void * gate = gpu_alloc(gpu, f_bytes);
-        void * up = gpu_alloc(gpu, f_bytes);
-        void * ff_h = gpu_alloc(gpu, f_bytes);
-        void * down = gpu_alloc(gpu, h_bytes);
-        void * sg = gpu_alloc(gpu, sizeof(float));
-        if (!x || !out || !gate || !up || !ff_h || !down || !sg)
+        // The grouped-MoE output stays device-resident: the shared expert
+        // accumulates into the same buffer and this is the single boundary.
+        float * out = routed_out_dev;
+        float * gate = chain->resident(kSlotMoeGate, (size_t)ff);
+        float * up = chain->resident(kSlotMoeUp, (size_t)ff);
+        float * ff_h = chain->resident(kSlotMoeFfH, (size_t)ff);
+        float * down = chain->resident(kSlotMoeDown, (size_t)hidden);
+        float * sg = chain->resident(kSlotMoeSharedGate, 1);
+        if (!x_dev || !out || !gate || !up || !ff_h || !down || !sg)
             throw std::runtime_error("W3 shared expert scratch allocation failed");
-        bool ok = gpu_h2d_sync(gpu, x, cur_.data(), h_bytes);
-        if (ok) ok = gpu_h2d_sync(gpu, out, routed.data(), h_bytes);
         const float * gate_inp = static_cast<const float *>(
             chain->constant(L.moe.shexp_gate_inp, h_bytes));
         const Tensor & gw = *L.moe.gate_shexp;
         const Tensor & uw = *L.moe.up_shexp;
         const Tensor & dw = *L.moe.down_shexp;
-        if (ok) ok = gate_inp && gpu_moe_shared_expert_f32(
-            gpu, static_cast<const float *>(x),
+        bool ok = gate_inp != nullptr;
+        if (ok) ok = gpu_moe_shared_expert_f32(
+            gpu, x_dev,
             device_tensor(gw), static_cast<int>(gw.type),
             device_tensor(uw), static_cast<int>(uw.type),
             device_tensor(dw), static_cast<int>(dw.type), gate_inp, 1, hidden, ff,
-            static_cast<float *>(gate), static_cast<float *>(up),
-            static_cast<float *>(ff_h), static_cast<float *>(down),
-            static_cast<float *>(sg), static_cast<float *>(out));
-        if (ok) ok = gpu_compute_sync(gpu);
-        std::vector<float> result(hidden);
-        if (ok) ok = gpu_d2h_sync(gpu, result.data(), out, h_bytes);
-        gpu_free(gpu, x, h_bytes);
-        gpu_free(gpu, out, h_bytes);
-        gpu_free(gpu, gate, f_bytes);
-        gpu_free(gpu, up, f_bytes);
-        gpu_free(gpu, ff_h, f_bytes);
-        gpu_free(gpu, down, h_bytes);
-        gpu_free(gpu, sg, sizeof(float));
+            gate, up, ff_h, down, sg, out);
         if (!ok) throw std::runtime_error("W3 shared expert failed");
+        std::vector<float> result((size_t)hidden);
+        const GpuDownload req = {result.data(), out, h_bytes};
+        if (!chain->downloadSync(&req, 1))
+            throw std::runtime_error("W3 shared expert boundary failed");
         ++chain->counters().w3_vec_ops;
         return result;
     }
 
-    std::vector<float> Qwen4Engine::Impl::run_w4_routed_experts(
+    float * Qwen4Engine::Impl::run_w4_routed_experts(
             const LayerW & L, int il, const std::vector<int> & experts,
-            const std::vector<float> & weights, const std::vector<float> & probs) {
+            const std::vector<float> & probs, const float * x_dev) {
         (void)L; // geometry is resolved from il and the per-layer ExpertCache config.
         if (!runtime_ || !chain || !runtime_->experts())
             throw std::runtime_error("W4 ExpertCache is unavailable");
@@ -104,8 +85,6 @@ namespace si {
         const int topk = cfg.n_experts_used;
         std::vector<uint16_t> current;
         current.reserve(topk);
-        std::vector<int32_t> ids(topk);
-        std::vector<float> ws(topk);
         for (int k = 0; k < topk; ++k) {
             const int e = experts[(size_t)k];
             if (e < 0 || e >= cfg.n_experts) {
@@ -113,9 +92,17 @@ namespace si {
                                          std::to_string(e) + " at layer " + std::to_string(il));
             }
             current.push_back(static_cast<uint16_t>(e));
-            ids[(size_t)k] = e;
-            ws[(size_t)k] = weights[(size_t)k];
         }
+        // W7-01 transition path (B increment ① pending): the router ids/weights
+        // stay in the resident device slots and are published to the slot pool
+        // with a D2D assignment, avoiding a per-layer assignment H2D.  The
+        // preceding moe_route_w3() downloadSync already host-drained the router
+        // marker, so these device buffers are final before the copy-stream D2D.
+        int32_t * ids_dev = reinterpret_cast<int32_t *>(
+            chain->resident(kSlotMoeIds, (size_t)topk));
+        float * weights_dev = chain->resident(kSlotMoeWeights, (size_t)topk);
+        if (!ids_dev || !weights_dev)
+            throw std::runtime_error("W4 device assignment slots unavailable");
 
         const std::vector<uint16_t> * predicted = nullptr;
         std::vector<uint16_t> forecast;
@@ -144,44 +131,50 @@ namespace si {
         // by demand hits, evictions or shutdown, so events_live grows with
         // resident slots.  poll() is a non-blocking event query per loading
         // slot and releases finished events in completeSlot().
-        cache->poll(il);
-        const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
-        ++chain->counters().w4_expert_plans;
-        if (!cache->setAssignmentsHost(il, 1, ids.data(), ws.data()))
-            throw std::runtime_error("W4 setAssignmentsHost failed");
-        const uint64_t map_event = cache->flushSlotMapAsync(il);
-        if (map_event && !gpu_event_sync(gpu, map_event))
-            throw std::runtime_error("W4 slot_map upload wait failed");
-        const uint64_t assign_event = cache->assignmentEvent(il);
-        if (assign_event && !gpu_event_sync(gpu, assign_event))
-            throw std::runtime_error("W4 assignment upload wait failed");
+        // W7-01: B-line planning / demand-miss loads may block on their own
+        // copy events; classify those host syncs as DEMAND_MISS.  The slot-map
+        // and D2D-assignment fences become non-blocking compute-stream waits
+        // (no per-layer host sync); waitComputePreferred honors SI_W7_SYNC=0 as
+        // the legacy blocking-sync rollback.
+        {
+            SyncReasonScope demand_scope(GPU_SYNC_DEMAND_MISS);
+            cache->poll(il);
+            const LayerExpertPlan plan = cache->planLayer(il, current, predicted);
+            (void)plan;
+            ++chain->counters().w4_expert_plans;
 
-        // Merge3 hard fence: every W4 ExpertCache-driven MoE kernel launch is
-        // preceded by this idempotent compute-stream wait.  Eviction/reload is
-        // only performed through planLayer/evictSlot; this path never releases a
-        // slot directly with releaseSlot(..., 0).
-        cache->waitForCompute(il);
+            if (!cache->setAssignmentsDevice(il, 1, ids_dev, weights_dev))
+                throw std::runtime_error("W4 setAssignmentsDevice failed");
 
-        if (!gpu_h2d_sync(gpu, moe_x_dev, cur_.data(),
-                          static_cast<size_t>(cfg.hidden) * sizeof(float)))
-            throw std::runtime_error("W4 MoE activation H2D failed");
+            const uint64_t map_event = cache->flushSlotMapAsync(il);
+            if (!chain->pipe().waitComputePreferred(map_event, "w4 slot_map upload"))
+                throw std::runtime_error("W4 slot_map upload wait failed");
+            const uint64_t assign_event = cache->assignmentEvent(il);
+            if (!chain->pipe().waitComputePreferred(assign_event, "w4 assignment upload"))
+                throw std::runtime_error("W4 assignment upload wait failed");
 
+            // Merge3 hard fence: every W4 ExpertCache-driven MoE kernel launch is
+            // preceded by this idempotent compute-stream wait.  Eviction/reload is
+            // only performed through planLayer/evictSlot; this path never releases a
+            // slot directly with releaseSlot(..., 0).
+            cache->waitForCompute(il);
+        }
+
+        if (!x_dev)
+            throw std::runtime_error("W4 MoE activation is unavailable");
         GpuMoeGroupedArgs args;
-        cache->buildMoeArgs(il, 1, static_cast<const float *>(moe_x_dev),
+        cache->buildMoeArgs(il, 1, x_dev,
                             static_cast<float *>(moe_out_dev), args);
         if (!gpu_moe_grouped(gpu, args))
             throw std::runtime_error("W1 gpu_moe_grouped launch failed");
         ++chain->counters().w4_expert_launches;
-        if (!gpu_compute_sync(gpu))
-            throw std::runtime_error("W4 grouped MoE compute sync failed");
 
-        std::vector<float> out((size_t)cfg.hidden, 0.0f);
-        if (!gpu_d2h_sync(gpu, out.data(), moe_out_dev,
-                          static_cast<size_t>(cfg.hidden) * sizeof(float)))
-            throw std::runtime_error("W4 MoE output D2H failed");
-        cache->endStep();
-        (void)plan;
-        return out;
+        // The grouped-MoE output stays on device; run_w3_shared_expert consumes it
+        // on the same stream and performs the layer's single MoE boundary sync.
+        // endStep() is deferred until after that boundary (moe_forward) so the
+        // expert slot leases are not deactivated while the kernel may still read.
+        float * out_dev = static_cast<float *>(moe_out_dev);
+        return out_dev;
     }
 
     std::vector<float> Qwen4Engine::Impl::moe_forward(const LayerW & L, int il) {
@@ -193,13 +186,39 @@ namespace si {
         const bool use_w4 = runtime_ && chain && runtime_->experts() &&
                             il >= 0 && il < cfg.n_layer;
         if (use_w4) {
-            // Production W3/W4 path: GPU router and GPU routed/shared experts
-            // only.  The retained CPU router below is fallback/reference code and
-            // must not run alongside the GPU router on the hot path.
-            const W3Route route = moe_route_w3(L);
-            std::vector<float> out = run_w4_routed_experts(
-                L, il, route.experts, route.weights, route.probs);
-            out = run_w3_shared_expert(L, out);
+            // W7-05 early-return GPU branch: production W3/W4 path runs the GPU
+            // router and GPU routed/shared experts only.  The retained CPU router
+            // below is fallback/reference code and must not run alongside the GPU
+            // router on the hot path.
+            //
+            // perf-act device-resident chain: the layer activation is uploaded
+            // ONCE and router / routed experts / shared expert all read the same
+            // resident device input; the routed+shared outputs stay on device and
+            // share one host boundary inside run_w3_shared_expert.
+            if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
+                throw std::runtime_error("W3 MoE activation upload failed");
+            const float * x_dev = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                                  (size_t)cfg.hidden);
+            if (!x_dev) throw std::runtime_error("W3 MoE activation slot unavailable");
+            auto tp = std::chrono::steady_clock::now();
+            const W3Route route = moe_route_w3(L, x_dev);
+            perf_moe_route_ms +=
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tp).count();
+            tp = std::chrono::steady_clock::now();
+            float * routed_dev = run_w4_routed_experts(
+                L, il, route.experts, route.probs, x_dev);
+            perf_moe_routed_ms +=
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tp).count();
+            tp = std::chrono::steady_clock::now();
+            std::vector<float> out = run_w3_shared_expert(L, routed_dev, x_dev);
+            perf_moe_shared_ms +=
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tp).count();
+            // The shared-expert boundary above drained the MoE compute stream, so
+            // the expert slot leases can be deactivated/released safely now.
+            runtime_->experts()->endStep();
             dump("ffn_moe_out", il, out.data(), out.size());
             dump("ffn_out", il, out.data(), out.size());
             return out;
