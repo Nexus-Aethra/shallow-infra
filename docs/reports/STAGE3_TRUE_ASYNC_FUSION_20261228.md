@@ -7,7 +7,7 @@
   - B 线权威契约 `/home/wpp/si-wt/w4-expert/docs/reports/W4_EXPERT_DEVICEPLAN_CONTRACT.md`（下称 **B 契约**，262 行，已定稿）
   - 本线 P1 设计 `docs/reports/W7_01_SYNC_PIPELINE_IMPL_DESIGN.md`（提交 `ca14216`）
 - 红线：**不 push、不 merge main、不改主仓 `/home/wpp/shallow-infra`、不改其他 worktree**；B 独占 `expert_cache.* / expert_slot_pool.cpp / predictor_bridge.* / qwen4_expert_cache.cpp / vram_plan_builder.cpp / engine_runtime.cpp`；D 线审核、Main 合并。
-- 一句话结论：**2.5 TPS 是宿主阻塞链的产物，不是 gfx906 硬件极限。** P1 已把每层 2 个 map/assignment host sync 改为 compute 流依赖（实测 `host_syncs 12229→10629`，ids/text 逐字一致）；但 20-fwd 口径仍有 **531.45 次 host sync/fwd**，其中激活链边界 282/fwd、B 线 demand/poll/wait 223/fwd、其余 KV/会话 25/fwd。达到“普通 decode ≤1 次 host-visible sync（仅 logits/采样）”需要 P2 激活常驻（A）+ B A2 异步 demand/eviction/设备规划（B）+ 融合减 launch，三者按本文 §5–§7 接线。
+- 一句话结论（2026-12-28 12:32 更新）：**2.5 TPS 是宿主阻塞链的产物，不是 gfx906 硬件极限；但“删 host sync 数”本身在当前短生成窗口不提速，真正的墙钟阻塞是 DEMAND_MISS 专家 H2D 等待（223/fwd）与 GPU 内核时间。** P1 把每层 2 个 map/assignment host sync 改为 compute 流依赖（`12229→10629`）；P2 设备常驻 HC 链（`SI_W7_DEVICE_ACT=1`，默认关）再删 1600 次激活边界（`10629→9029`，CHAIN 桶 `5640→4040` 精确 −1600），H2D/D2H 各降约 99.6/49.4 MiB，ids/text/专家调度计数逐字一致，**但同机 A/B 三 run TPS 持平（~2.24–2.30，噪声 ±2–3%）**。原因与剩余预算见 **§11**。达到“普通 decode ≤1 次 host-visible sync（仅 logits/采样）”仍需 B A2 异步 demand/eviction/设备 planLayer（消 DEMAND 4467 + router 40/fwd）、S3 GDN/QSA/PLE 常驻（W8/MTP 耦合）、S1 shared-expert 设备直连（与 B endStep 重构同批）与 OTHER 会话/分页流等待化，按 §5–§7、§11.5 接线。
 
 ---
 
@@ -337,6 +337,109 @@ cache->pollGlobal();                              // 预取完成扫描（可选
 
 - `ca14216` docs(w7-01): 统一异步同步管线实现设计评审（103 行）。
 - `0a41422` perf(w5): device-resident GPU chain (#563) rebase（W1–W5 曾全绿、ids/text 一致，P1 改动前）。
-- P1 实现提交：**待提交**（工作树：`gpu_sync_pipeline.{hpp,cpp}` 新增、`gpu_hip.cpp`/`gpu_runner.{hpp,cpp}`/`qwen4_moe.cpp`/`qwen4_forward.cpp`/`qwen4_stats.cpp`/`qwen4_impl.hpp`/`tests/check_w5_stats.py` 修改、`tests/test_w7_sync_pipeline.cpp`+`run_w7_sync_pipeline.sh` 新增）。
-- 测试：W5 `W5_RC=0`（2026-12-28 11:52，`build/w5-logs/`）；W7 单测 677 checks PASS；W1 `W1_RC=0 ALL GREEN`（11:58）；W2/W3/W4 串行结果见 `/tmp/w701_build/w1234_summary.log` 与 `build/w{2,3,4}-logs/`（提交前回填）。
-- 性能 3-run 中位（同口径 audit）：P1 提交后在锁内补测并回填本节（W9 基线 decode 399.3 ms / 2.504 TPS）。
+- `d9b7a77` feat(w7-01): 统一异步同步管线 P1（`gpu_sync_pipeline.{hpp,cpp}` 新增；`gpu_hip.cpp`/`gpu_runner.{hpp,cpp}`/`qwen4_moe.cpp`/`qwen4_forward.cpp`/`qwen4_stats.cpp`/`qwen4_impl.hpp`/`tests/check_w5_stats.py` 修改；`tests/test_w7_sync_pipeline.cpp`+`run_w7_sync_pipeline.sh` 新增，12 文件 +700/−42）。
+- `e8864c6` docs(w7-01): Stage-3 真异步融合设计 + P2 审计（本报告初版 + `SYNC_PIPELINE_DESIGN_20261228.md` §8）。
+- `d952e14` fix(w7-01): 事件池 stream_waited 双向回收加固（copy 流 wait 引用的 event 不得被回收；T2b 用例，W7 683 checks）。
+- **P2 提交（本提交，HEAD，基于 `d952e14`）**：`SI_W7_DEVICE_ACT=1` 设备常驻 HC 激活链（默认关=旧路径零变化）+ 自动对拍门 `check_w7_device_act.py`/`run_w7_device_act.sh` + 本报告 §11。
+- 全量回归（2026-12-28 12:36–12:53，同一 GPU 锁内串联，日志 `/tmp/w701_build/p2_regression2.log`）：device_act `DEVICE_ACT_RUNNER_OK`（12:36:51）→ W7 **683 checks PASS**（12:36:58）→ W5 **ALL PASSED** 含 `PASS: Qwen4 generated ids match baseline` + `W7_SYNC_OK`（12:42:35）→ W1 ALL GREEN（12:47:35）→ W2 GREEN（12:49:09）→ W3 GREEN（12:50:58）→ W4 **ALL PASSED**（`test_w7_expert_sync` 721 / `test_vram_w4_integration` 456 / `test_session_state` 115 / `test_page_manager` 207 / `test_expert_cache` 112 / `test_predictor_bridge` 78 等，12:53:54）→ 末尾 `ALL_P2_REGRESSION_GREEN`。
+- canonical 16-token（`--ids 760,6511,314,9338,369 --max-tokens 16 --temp 0 --gpu`，20 fwd=5 prefill+15 decode）：默认 `host_syncs=10629`、reasons `[502,5640,20,0,4467,0,0,0]`（sum=10629 守恒）、`compute_waits=1600`、`wait_fallbacks=0`、`boundary_syncs=20`、`events_live=323`、`event_pool_free=1`；P2 dev `host_syncs=9029`、reasons `[502,4040,20,0,4467,0,0,0]`、`events_live=323`，ids/text 逐字一致（见 §11.2）。
+- 性能口径：同机 A/B decode 中位仍在 2.24–2.30 TPS 噪声带（P2 删 1600 sync/run 但墙钟主因是 DEMAND_MISS，见 §11.3）；W9 基线 399.3 ms/2.504 TPS 来自不同 campaign，不可直接对比。
+- 卫生：device_act 门与 W5/W4 尾部检查均记录进程退出后 VRAM 回到空闲底噪 **90,603,520 B**（容差 +256 MiB）、`No KFD PIDs`、`:8080 not listening`；不启 llama-server。（注：12:54 后 D 线在 `.review-a` 独立跑 canonical review，其 VRAM 占用属 D 进程，非本线残留。）
+
+---
+
+## 11. P2 设备常驻 HC 链落地实测（2026-12-28 午，flag `SI_W7_DEVICE_ACT=1`，默认关）
+
+### 11.1 实现内容（4 个 engine 文件 + 1 个回归脚本/检查器，均在 `gpu/sync-pipeline`）
+
+目标：先落地 §4.3 中**不依赖 B/W8、风险可控**的 HC 残差/inject/head 常驻切片（S0+S2 的 HC 部分），把宽残差 `res` 与 `inject` 留在 HBM，HC combine 不再逐层 host `downloadSync`；token 边界一次 TOKEN sync 同时收口 logits 与最终 `res`（供 MTP `trunk_res_hist`）。
+
+- `engine/qwen4_impl.hpp`：slot 枚举**末尾追加** `kSlotHeadLogits`（不重排既有 slot）；`hc_mix_w3/hc_mix` 增加带默认值的 `bool res_device=false, keep_inject_device=false`；新增 `hc_mix_launch(...)`、`hc_combine_device(...)`、`hc_res_upload(...)` 声明。
+- `engine/qwen4_hc.cpp`（重写，旧 CPU/host 路径完整保留）：
+  - `hc_mix_launch`：`res_device=true` 时从 `kSlotHcRes` 读残差（否则异步上传到 slot0），跑 norm→down→prepare→up→mix，返回设备 `mixed_dev`，**不做任何下载**；
+  - `hc_mix_w3` 始终下载 `mixed_`（GDN/QSA/MoE 主机编排仍需 `cur_`），仅当 `!keep_inject_device` 才下载 `inject`；
+  - `hc_combine_device(block_host, block_dev)`：`res/inject` 取常驻 slot，block 二选一（host 向量异步上传 `kSlotHcBlock`，或直接用设备指针如 MoE `moe_out_dev`），调 `gpu_hc_combine_f32` 后**不 sync**；
+  - `hc_res_upload`：异步上传 `res` 到 `kSlotHcRes`。
+- `engine/qwen4_forward.cpp`：`dev_act = runtime_ && chain && getenv("SI_W7_DEVICE_ACT")[0]!='0' && !dump_enabled`（**dump 强制 legacy**）；初始化后 `hc_res_upload`；PLE 层（动态 `cfg.ple_layer`，本模型实测为 **1**）dev 模式下 `il>0` 先 `downloadSync` 刷新 host `res`→`apply_ple`→异步重传（`il==0` 时 host res 即初始 embedding，直接 apply+重传）；attn/ffn 的 `hc_mix` 传 `(true,true)`，两处 combine 改 `hc_combine_device`；`trunk_res_hist.push_back(res)` 延迟到 token 边界 D2H 之后；head 走 `hc_mix_launch(res,head,true)`→`matvecDev` 写 `kSlotHeadLogits`→`downloadSync({logits,res}, TOKEN)`→`endToken()`→push hist，并补一次 `++w3_vec_ops` 保持遥测口径。legacy 分支逐行保留。
+- `engine/qwen4_stats.cpp`：`sync_pipeline` JSON 新增 `device_activation`（取值与实际路径一致，`dump` 时为 false）。
+- 新增 `engine/tests/check_w7_device_act.py` + `engine/tests/run_w7_device_act.sh`：同一二进制锁内各跑一次默认/`DEVICE_ACT=1`，断言 ids/text 逐字一致、专家调度计数逐项相等、`host_syncs/host_boundaries/CHAIN` 严格下降、TOKEN 边界=tokens、`wait_fallbacks=0`、reason 分桶和=host_syncs、事件池/`events_live` 健康、H2D/D2H/copy_ops 不增、VRAM 轮询回基线（+256 MiB 容差）、无 KFD PID/:8080 空闲/无残留进程。
+
+> 动态配置：未写死层数/`ple_layer`/维度；`ple_layer`、`n_layer`、`hc*`、vocab 均取自 `cfg`。
+
+### 11.2 同机 A/B（同一本地 helper `SHALLOW_HIP_RUNTIME=.../sync-pipeline/.../hip-gfx906`、同一 GPU 锁、背靠背；排除共享 runtime helper 漂移）
+
+| 版本 | dec 后 15 fwd 中位 ms（3 run） | TPS | host_syncs | CHAIN 桶 | host_boundaries |
+|---|---|---:|---:|---:|---:|
+| parent `0a41422`（P1 前，detached worktree `ab-parent`） | 441.2 / 438.0 / 446.6 | 2.267 / 2.283 / 2.239 | **12229** | — | — |
+| P1 `d9b7a77` 默认（`bench/r1..3`） | 435.8 / 435.4 / 437.9 | 2.295 / 2.297 / 2.284 | **10629** | 5640 | 5660 |
+| 当前工作树默认（hardening `d952e14` + P2 代码，flag=0，单次） | 443.1 | 2.257 | **10629** | 5640 | 5660 |
+| **P2 `SI_W7_DEVICE_ACT=1`（单次，runner 复跑一致）** | 447.0 | 2.237 | **9029** | **4040** | **4060** |
+
+- 三次 parent 与当前默认/devact 的 **16 ids 与文本逐字一致**（含 parent A/B 共 5 次运行）：ids `11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338`；text ` Paris. The capital of France is not London. Therefore, the capital of France`。
+- 默认 vs devact 专家调度块**逐项相同**：`demand_hits=4911 / demand_loads=1489 / prefetch_hits=472 / prefetch_loads=2016 / prediction_hits=6675 / evictions=11 / slot_map_uploads=800 / assignment_uploads=800 / expert h2d_bytes=7,308,361,728`。
+- 分桶（8 桶，sum 精确等于 host_syncs）：默认 `[502,5640,20,0,4467,0,0,0]`；devact `[502,4040,20,0,4467,0,0,0]`。**CHAIN 精确 −1600（=2 combine/层×40 层×20 fwd）**；TOKEN=20 不变；DEMAND=4467、OTHER=502 不变。
+- 字节/算子（20 fwd，`runtime.gpu`）：
+
+| 指标 | 默认 | DEVICE_ACT | Δ |
+|---|---:|---:|---:|
+| `host_syncs` / fwd | 10629 / 531.45 | 9029 / 451.45 | −1600 / −80.0 |
+| `host_boundaries` | 5660 | 4060 | −1600 |
+| `h2d_bytes` | 10,011,425,608 | 9,907,033,928 | **−104,391,680（−99.56 MiB，5.22 MiB/fwd）** |
+| `d2h_bytes` | 1,464,034,080 | 1,412,234,720 | **−51,799,360（−49.40 MiB，2.47 MiB/fwd）** |
+| `copy_ops` | 33060 | 25060 | −8000 |
+| `compute_ops`（raw gpu 计数） | 15971 | 14371 | −1600（边界 marker 计数，非数学 kernel 减少；`gpu_chain.compute_ops` 仅 −20，来自 head 计数口径，已补 `w3_vec_ops` 自增回到 5440） |
+| `events_live` | 323 | 323 | 0（无泄漏斜率） |
+| `wait_fallbacks` / `boundary_syncs` / `tokens` | 0 / 20 / 20 | 0 / 20 / 20 | 不变 |
+
+- 内存（**净减少，非泄漏**）：`runtime.memory.alloc_calls/release_calls` 各 −1（11900→11899 / 823→822），`memory.peak_bytes`、`expert.cumulative.device_bytes`、`runtime.expert_cache.device_bytes`、`runtime.gpu.device_bytes_live/peak` 均 **−16,400 B**；池快照中差异全部落在 `w5_compat_scratch`（`used_bytes 164,999,916→164,983,516`，两次 `live_leases` 均为 728，其余命名池容量/用量/租约逐字节相同）。即 dev 路径少走一次兼容分配租约（`gpu_alloc`→`w5_compat_scratch`，见 `gpu_hip.cpp:305`），量级 16.4 KB / 9.8 GB（约 1.7 ppm）。池 `used_bytes` 与 `live_leases` 的快照时点/高水位语义未逐行核对，故不武断指认具体站点；可确定的是 dev 为**净减少**、`events_live` 持平 323、进程退出后 VRAM 回到空闲底噪 **90,603,520 B** 且 `No KFD PIDs`，不构成泄漏或显存增长。
+
+### 11.3 关键诚实结论：为什么删了 3200 次 sync，TPS 仍持平
+
+P1（−1600）+ P2（−1600）累计把 `host_syncs` 从 12229 压到 9029（**−26.2%**），但同机 A/B 的 decode 中位 TPS 始终在 **2.24–2.30** 噪声带内，没有可测提速。这不是实现无效，而是两类 host sync 的墙钟性质不同：
+
+1. **激活链边界 sync（CHAIN，本次主要删除对象）在当前串行单流依赖里大多是“已完成事件的收尾等待”**：host 把一段 GPU 工作 enqueue 后到达 `downloadSync` 时，GPU 往往已跑完该段，`eventSync` 立即返回；它主要损失的是 **host 超前 enqueue / 跨层 overlap 能力**，而当前层间本就串行、没有可与之重叠的独立工作，所以不进入 GPU 关键路径。删除它降低了 host 开销与拷贝流量（字节数实降），但不缩短 GPU 流水时间。
+2. **真正的墙钟阻塞是 DEMAND_MISS=4467（223.35/fwd）**：专家 H2D 需求未命中时，host 在 `issueExpertLoad(demand=true)` 的三矩阵 `eventSync`+`broker.poll`、`evictSlot` drain 上**真实等待拷贝/驱逐完成**（毫秒级数据传输），且没有用 copy/compute 重叠掩盖；其次是 OTHER=502（25/fwd，KV 分页/会话状态同步）。这些 P1/P2 未触碰。
+3. 测量窗口只有 **5 prefill + 15 decode**，decode 前若干 token 含专家缓存预热（stderr `forward_ms` 可见约 460→380 ms 下行），“后 15 中位”仍混入预热；跨 campaign 的 W9 399.3 ms/2.504 TPS 来自不同提交/条件，**不能与本次同机 A/B 直接对比**。
+
+因此“2.5 TPS 是假异步/宿主阻塞链”在机制上成立（确实存在数千次可删边界与真实 demand 阻塞），但**本轮可安全删除的 HC 边界不是当前墙钟主因**；TPS 的可测提升必须等 B A2 把 demand 等待改成 compute/copy 流依赖 + token 边界批量 drain（消 DEMAND 桶）、设备侧 planLayer/双缓冲 slot_map（消 router 40/fwd 与 host ids D2H），并叠加 S3 激活常驻与融合减 launch，然后在锁内用同一 3-run 口径复测。**不得用“sync 数下降”代替 TPS 验收，也不得止步于当前 2.2–2.3 TPS。**
+
+### 11.4 P2 后剩余 CHAIN 202/fwd 的精确构成（对应 §4.1 站点）
+
+| 来源 | 次/fwd | 处置归属 |
+|---|---:|---|
+| #1 `hc_mix_w3` attn+ffn 仍下载 `mixed_`（GDN/QSA/MoE 主机编排消费 `cur_`；inject 已可在 dev 跳过，仅减字节不减 sync，留待 S3） | 80 | S3 设备激活链（GDN/QSA/MoE 吃设备 mixed、吐设备 block） |
+| #2 GDN state/out 下载（30 线性层） | 30 | S3/S4，**W8/MTP 状态镜像强耦合** |
+| #3 QSA 下载（10 全注意力层） | 10 | S3，QSA 状态镜像同 W8 |
+| #5 `moe_route_w3` probs/ids/weights 批量 D2H（1/层） | 40 | B 设备 planLayer + predictor D2H ring（过渡保留 ids 1 次） |
+| #6 shared expert out 边界（1/层） | 40 | S1 + **B `endStep` 重构同批**（当前为保专家安全序保留 host out 往返与 endStep 时序） |
+| #7 PLE 内部 `downloadSync`（`ple_layer=1`） | 1 | S3 PLE 设备常驻 |
+| PLE 层 dev 模式新增的 host `res` 刷新（`il>0` 调 host `apply_ple` 前） | 1 | S3 后随 PLE 设备化删除（本轮为正确性的临时边界，抵消 head #8 的 −1） |
+| **合计 CHAIN** | **202** | 实测 `4040/20=202`，与逐站点加总一致 |
+
+加上 DEMAND 223.35 + OTHER 25.10 + TOKEN 1.00 = **451.45 host_syncs/fwd**（9029/20）。终态 ≤1/fwd 的缺口主要在 B（223+40）与 S3/S4/S1（80+40+30+10+1+1=162）及 OTHER 25。
+
+### 11.5 本轮明确未做（依赖/越权，不静默跳过）
+
+- **B A2 接线**：`drainDemandLoads / flushSlotMapAsyncFenced / slotMapActive / slotMapBufferEvent / SI_W5_EXPERT_ASYNC_DEMAND` 在本分支头文件尚不存在（B 仍在 `gpu/w4-expert` 构建，12:24 观察到 CPU 编译），**不 cherry-pick 未合入提交、不 merge main**；合入后按 §6.1 接线并补 `SI_W5_EXPERT_ASYNC_DEMAND=0/1` 两套 `host_syncs`/`demand_miss_wait_*`/H2D/TPS/ids 数据。
+- **S1 shared-expert 设备直连 + `endStep` 时序重排**：与 B 正在改的 `endStep`/驱逐 EVICTING 属同一高冲突区，等 B 契约落地同批做。
+- **S3/S4 GDN/QSA/PLE 激活与状态镜像常驻**：与 C/W8（`mtp-gpu`，`c664f45`）的 MTP 回滚/状态镜像强耦合，不单方面删 `sync_gdn_device_from_host`。
+- **OTHER 502（25/fwd）细分与流等待化**：`page_manager.cpp`/`session_state_*.cpp` 属会话/分页 ownership，改动前与 B/C 确认；本轮仅静态定位（§1.2/§8），未改其行为。
+- **插件内核融合（§5.3）**：`gfx906_*` 在插件目录且共享 helper 已漂移，非 A 本轮独占 ownership；grouped MoE 与 router 尾段融合已在审计中确认现状，新增融合需 hipcc + 微基准（`GFX906_P1_KERNEL_MICROBENCH_20261227.json` 基线）与 D 审核，不在本切片夹带。
+- 不 push、不 merge main、不改主仓与其他 worktree（`ab-parent` 仅只读 A/B，用完移除）；不启 llama-server；测后 VRAM 回 90,603,520 B 底噪、无残留/:8080 空闲。
+
+### 11.6 回归与提交
+
+- 自动化门：`bash engine/tests/run_w7_device_act.sh`（内部 `flock`，**勿外层再套锁**）；产物 `build/w7-device-act/logs/{def,dev}_stats.json,{def,dev}.{out,err},check.log`。
+- 2026-12-28 12:36–12:53 串联回归 `ALL_P2_REGRESSION_GREEN`：device_act / W7(683) / W5(含 ids 对拍+MTP smoke) / W1–W4 全绿，详见 §10。
+- P2 作为 `d952e14` 之后的独立提交推送（不 amend、不改写 D 正在复审的 `d9b7a77..d952e14` 区间）；提交 hash 以 PR HEAD 为准。
+
+### 11.7 D 初审（d952e14）4 个 P3 残余的处置
+
+D 线在隔离树复审 `d952e14`：W5 ALL PASSED、ids/text 一致、host_syncs=10629（reasons 守恒）、compute_waits=1600、wait_fallbacks=0、events_live=323、H2D 差异 51,200 B=800×64 B（assignment 改 D2D）、expert 计数逐项相同、测后 VRAM 90,603,520 B/KFD=0/:8080 空闲；P0×3 全在 B 范围（`expert_slot_pool.cpp:391`、`expert_cache.cpp:175/244`），A 未改。4 个 P3 处置：
+
+1. **DEMAND_MISS 桶误纳 `waitForCompute` 兜底 sync**：`qwen4_moe.cpp:140` 的 `SyncReasonScope(GPU_SYNC_DEMAND_MISS)` 目前覆盖到 `waitForCompute(il)`（:160）。正常路径 `wait_fallbacks=0` 不触发；但 fail-closed 兜底 `eventSync` 若发生会被误记为 demand miss。**处置（同 PR 追加提交）**：把 DEMAND_MISS 作用域收窄到真正发起 demand 加载的 `planLayer`/`poll` 段，`waitForCompute` 兜底归入计算依赖等待桶（MOE_ASSIGN/OTHER），保证只统计真实 host 阻塞；正常 run 计数不变（4467 仍来自 B `issueExpertLoad(demand)` 同步段，经 `planLayer` 调用栈计入）。
+2. **`beginToken` kind 硬编码 0（`qwen4_forward.cpp:51`）→ prefill 被标 decode，tokens=20 vs decode 15**：**处置分两半**：(a) 本分支可做——新增 A 侧 phase 来源（引擎记录 prompt 长度，经 `forward` 相位或最小 additive 的 `main.cpp` 一行 setter 钩子），让 `gpu_sync_pipeline` 分别统计 prefill/decode token 数，修正 D parser 启发式；(b) B 的 `ExpertCache::setPrefillMode(bool)` 在 `gpu/w4-expert` `006c3dc` 才出现，本分支头文件尚无该 API，**待 B A2 合入后在阶段 3 接线**（见 §6），届时 `cache->setPrefillMode(pos < prompt_len)` 与 pipeline kind 同源。在 B 合入前不调用不存在的符号、不 cherry-pick。
+3. **`sync_gdn_device_from_host` 死代码（`qwen4_gdn.cpp:134`，仅 :107 注释提及，无调用）**：为避免与 W8/MTP（`mtp-gpu`）状态镜像分支产生删除冲突，**保留并加 `// UNUSED` 注释**说明其为 S3 设备常驻/GDN 镜像预留、随 S3 落地删除；若 D 要求硬删除则在同 PR 删定义+声明并复跑 W3。
+4. **`gpu_hip.cpp` 667 行超 600 软目标（硬上限 900 未破）**：当前为单一设备后端封装（event pool + alloc + stream wait + marker），拆分需移动 `GpuHandle`/上下文布局且共享 helper 已漂移，临近 PR 不做高风险搬运；在文件头注明“软目标遗留，阶段 3 按 event-pool / allocator / stream 三块拆分”，硬上限内。
+
+> 阶段 2（P1 统一异步管线 + P2 设备常驻 HC 链，默认关 flag）范围 GO；阶段 3 异步总门对 A 仍 FAIL 属预期：逐层 `downloadSync` 边界（§11.4 剩 202/fwd CHAIN）+ 静态 P0×3（B 范围）+ 缺 breakdown/async 埋点，待 B A2/设备 planLayer、S1/S3 与融合内核完成后在同一 PR 后续提交或阶段 3 PR 收口。

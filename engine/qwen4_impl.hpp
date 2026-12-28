@@ -68,6 +68,9 @@ enum Qwen4ChainSlot : int {
     kSlotMoeFfH,
     kSlotMoeDown,
     kSlotMoeSharedGate,
+    // W7-01 Stage-3 P2: lm_head output staging when the head HC mix stays
+    // device-resident (single TOKEN-boundary D2H for logits + final res).
+    kSlotHeadLogits,
 };
 
 struct Qwen4Engine::Impl {
@@ -520,17 +523,39 @@ void matvec (const Tensor & t, const float * x, float * y) const ;
 const uint8_t * expert_ptr (const Tensor & t, int e) const ;
 
 
+// W7-01 Stage-3 P2: launch the device HC-mix kernels and return the resident
+// mixed buffer.  When res_device is true the wide residual is read from
+// kSlotHcRes (device-resident chain) instead of uploading host `res`.  No host
+// download is performed; callers choose the boundary.
+const float * hc_mix_launch (const std::vector<float> & res, const HcW & w,
+                             bool res_device) ;
+
+// keep_inject_device=true leaves the inject vector in kSlotHcInj (no D2H);
+// the device-resident combine consumes it directly.
 void hc_mix_w3 (const std::vector<float> & res, const HcW & w,
-                   std::vector<float> & inject) ;
+                   std::vector<float> & inject,
+                   bool res_device = false, bool keep_inject_device = false) ;
 
 // Hyper-connection mix. If down_inject is provided, its last hc rows yield inject[hc];
     // otherwise down is the plain [hc*hidden, hc_lr] matrix and inject is left at zero.
 void hc_mix (const std::vector<float> & res, const HcW & w, std::vector<float> & inject,
-                const char * tag, int il) ;
+                const char * tag, int il,
+                bool res_device = false, bool keep_inject_device = false) ;
 
 
 void hc_combine_w3 (std::vector<float> & res, const std::vector<float> & block,
                        const std::vector<float> & inject) ;
+
+// W7-01 Stage-3 P2: enqueue the HC combine with res/inject taken from their
+// resident device slots and NO host sync.  Exactly one of block_host /
+// block_dev is set: block_host is uploaded async (attention block from GDN/QSA),
+// block_dev is an already-resident MoE output.  The next hc_mix/head boundary
+// drains the copy stream before any host block buffer is reused.
+void hc_combine_device (const std::vector<float> * block_host,
+                        const float * block_dev) ;
+
+// Async upload the wide residual into kSlotHcRes (one-time init / PLE refresh).
+void hc_res_upload (const std::vector<float> & res) ;
 
 
 void hc_combine (std::vector<float> & res, const std::vector<float> & block,

@@ -1,5 +1,7 @@
 #include "qwen4_impl.hpp"
 
+#include <cstdlib>
+
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
 
@@ -28,6 +30,8 @@ namespace si {
             return "{\"path\":\"legacy-reference\",\"modular_chain\":false}";
         const auto & c = chain->counters();
         const auto & pc = chain->pipe().counters();
+        const char * da_env = std::getenv("SI_W7_DEVICE_ACT");
+        const bool dev_act = da_env && da_env[0] != '0' && !dump_enabled;
         const uint64_t compute_ops = c.w1_matvec + c.w2_indexer_chunks +
             c.w2_qk_preprocess + c.w2_kv_append + c.w2_attention +
             c.w3_gdn_steps + c.w3_vec_ops + c.w4_expert_launches;
@@ -54,7 +58,7 @@ namespace si {
             "\"cpu_matvec_calls\":%llu,\"gpu_matvec_calls\":%llu,"
             "\"gpu_matvec_counter\":\"w1_chain_matvec\","
             "\"sync_pipeline\":{"
-            "\"enabled\":%s,\"tokens\":%llu,\"generation\":%llu,"
+            "\"enabled\":%s,\"device_activation\":%s,\"tokens\":%llu,\"generation\":%llu,"
             "\"compute_waits\":%llu,\"copy_waits\":%llu,\"wait_fallbacks\":%llu,"
             "\"boundary_syncs\":%llu,"
             "\"event_pool_created\":%llu,\"event_pool_reused\":%llu,\"event_pool_free\":%llu,"
@@ -75,6 +79,7 @@ namespace si {
             (unsigned long long)cpu_calls_total,
             (unsigned long long)c.w1_matvec,
             pc.enabled ? "true" : "false",
+            dev_act ? "true" : "false",
             (unsigned long long)pc.tokens,
             (unsigned long long)pc.generation,
             (unsigned long long)pc.compute_waits,
