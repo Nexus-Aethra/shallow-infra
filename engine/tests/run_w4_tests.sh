@@ -53,6 +53,10 @@ W4_SRCS=(
   session_state_tentative.cpp
   expert_cache.cpp
   expert_slot_pool.cpp
+  expert_slot_pool_load.cpp
+  expert_slot_map.cpp
+  expert_assignment.cpp
+  expert_slot_stats.cpp
   predictor_bridge.cpp
   predictor_sources.cpp
   model_spec.cpp
