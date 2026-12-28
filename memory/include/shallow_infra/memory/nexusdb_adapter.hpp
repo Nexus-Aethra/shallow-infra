@@ -29,11 +29,13 @@
 #pragma once
 
 #include "backend.hpp"
+#include "backend_driver_api.h"
 #include "nexusdb_vram_engine.h"
 #include "status.hpp"
 #include "vram_manager.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,12 @@ public:
     // the engine calls allocate().
     MemoryStatus init(VramManager * mgr, IMemoryBackend * backend,
                       void * copy_stream, std::string * err);
+    // Driver-contract path: validates the pure-C backend driver table, wraps
+    // it with DriverMemoryBackend (no vendor headers) and then runs the same
+    // HBM/Host-RAM adapter state machine.  `card` stays caller-owned.
+    MemoryStatus init(VramManager * mgr, const si_backend_driver_api_t * driver,
+                      si_backend_card_t * card, void * copy_stream,
+                      std::string * err);
     // Drain copy stream, destroy owned events, release all slots.  Returns
     // false without freeing if the copy stream could not be quiesced.
     bool shutdown();
@@ -119,6 +127,7 @@ private:
 
     VramManager * mgr_ = nullptr;
     IMemoryBackend * backend_ = nullptr;
+    std::unique_ptr<IMemoryBackend> owned_backend_;
     void * copy_stream_ = nullptr;
     std::vector<Slot> slots_;
     std::vector<PendingCopy> pending_;

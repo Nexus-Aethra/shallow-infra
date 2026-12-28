@@ -54,3 +54,11 @@ g++ -O2 -std=c++17 -Wall -Wextra "$ROOT/tests/test_split_contract.cpp" -ldl -o "
 "$TMP_BIN" "$ENGINE_SO" "$MODEL_SO" "$BACKEND_SO"
 # Fresh process: numeric SI_MI50_CARD_INDEX=<n> must bind card on empty config.
 SI_MI50_CARD_INDEX=1 "$TMP_BIN" env-probe "$BACKEND_SO"
+
+# Backend driver contract export (kernel/driver boundary): backend plugin must
+# export the required pure-C driver table and validate/probe/open card.
+TMP_DRV="$(mktemp /tmp/si-driver-contract.XXXXXX)"
+trap 'rm -f "$TMP_BIN" "$TMP_DRV"' EXIT
+g++ -O2 -std=c++17 -Wall -Wextra -I"$REPO/memory/include" \
+  "$REPO/engine/tests/test_backend_driver_export.cpp" -ldl -o "$TMP_DRV"
+"$TMP_DRV" "$BACKEND_SO"

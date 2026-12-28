@@ -52,3 +52,10 @@ if nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
      grep -Eq 'MemoryInstance|VramManager|si_memory_instance_create|CBackend'; then
   echo "ERROR: backend-mi50 embeds engine memory symbols" >&2; exit 1
 fi
+
+# Driver contract gate: Linux kernel/driver model requires the mandatory
+# si_backend_driver_api() table export (in addition to the raw helper ABI).
+nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
+  grep -q ' T si_backend_driver_api$'
+nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
+  grep -q ' T si_backend_driver_contract_version$'

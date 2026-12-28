@@ -5,6 +5,9 @@
  * _Static_assert (compile-time gate). */
 #include "shallow_infra/memory/abi.h"
 #include "shallow_infra/memory/c_api.h"
+#include "shallow_infra/memory/backend_driver_api.h"
+_Static_assert(sizeof(si_backend_driver_api_t) == 232, "driver api ABI size");
+_Static_assert(SI_BACKEND_DRIVER_ABI_VERSION == 1u, "driver ABI version");
 #include "shallow_infra/memory/nexusdb_vram_engine.h"
 
 #include <stddef.h>

@@ -99,6 +99,12 @@ run_suite() {
     "$DIR/test_vram_adapter.cpp" -o "$out/test_vram_adapter"
   "$out/test_vram_adapter"
 
+  # backend driver contract + VramBackendAdapter driver path
+  "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+    "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
+    "$DIR/test_driver_contract.cpp" -o "$out/test_driver_contract"
+  "$out/test_driver_contract"
+
   # P0-2: throwing-allocator injection (no exception crosses C vtable, rollback)
   "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
     "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
@@ -113,6 +119,10 @@ run_suite() {
       "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
       "$DIR/test_nexusdb_lib_smoke.cpp" -ldl -o "$out/test_nexusdb_lib_smoke"
     NEXUSDB_LIB="$NEXUSDB_REAL_LIB" "$out/test_nexusdb_lib_smoke"
+    "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+      "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
+      "$DIR/test_driver_nexusdb_smoke.cpp" -ldl -o "$out/test_driver_nexusdb_smoke"
+    NEXUSDB_LIB="$NEXUSDB_REAL_LIB" "$out/test_driver_nexusdb_smoke"
   else
     echo "test_nexusdb_lib_smoke: SKIPPED (explicit SI_ALLOW_SKIP_NEXUSDB_SMOKE=1)" >&2
   fi

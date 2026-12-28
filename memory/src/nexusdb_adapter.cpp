@@ -1,5 +1,6 @@
 // VramBackendAdapter — see include/shallow_infra/memory/nexusdb_adapter.hpp.
 #include "shallow_infra/memory/nexusdb_adapter.hpp"
+#include "shallow_infra/memory/driver_memory_backend.hpp"
 
 #include <cstring>
 
@@ -47,6 +48,36 @@ MemoryStatus VramBackendAdapter::init(VramManager * mgr, IMemoryBackend * backen
     return MemoryStatus::Ok;
 }
 
+MemoryStatus VramBackendAdapter::init(VramManager * mgr,
+                                        const si_backend_driver_api_t * driver,
+                                        si_backend_card_t * card,
+                                        void * copy_stream, std::string * err) {
+    if (initialized()) {
+        if (err) *err = "VramBackendAdapter::init: already initialized";
+        return MemoryStatus::AlreadyExists;
+    }
+    const int vrc = si_backend_driver_validate(driver, 0);
+    if (vrc != 0) {
+        if (err) *err = "VramBackendAdapter::init: invalid backend driver contract (" +
+                        std::to_string(vrc) + ")";
+        return MemoryStatus::InvalidArgument;
+    }
+    if (!card) {
+        if (err) *err = "VramBackendAdapter::init: null backend card";
+        return MemoryStatus::InvalidArgument;
+    }
+    si_backend_mem_info_t info{};
+    if (driver->mem_info(card, &info) != 0) {
+        if (err) *err = "VramBackendAdapter::init: driver mem_info failed";
+        return MemoryStatus::Internal;
+    }
+    auto wrapped = std::make_unique<DriverMemoryBackend>(driver, card);
+    const MemoryStatus st = init(mgr, wrapped.get(), copy_stream, err);
+    if (st != MemoryStatus::Ok) return st;
+    owned_backend_ = std::move(wrapped);
+    return MemoryStatus::Ok;
+}
+
 bool VramBackendAdapter::quiesceStream() noexcept {
     if (!backend_) return true;
     if (!backend_->stream_sync(copy_stream_)) {
@@ -62,6 +93,7 @@ bool VramBackendAdapter::shutdown() {
         copy_stream_ = nullptr;
         live_bytes_ = 0;
         std::memset(&ops_, 0, sizeof(ops_));
+        owned_backend_.reset();
         return true;
     }
     // P1-2: drain every in-flight copy on the copy stream BEFORE destroying
@@ -89,6 +121,7 @@ bool VramBackendAdapter::shutdown() {
     copy_stream_ = nullptr;
     live_bytes_ = 0;
     std::memset(&ops_, 0, sizeof(ops_));
+    owned_backend_.reset();
     return true;
 }
 
