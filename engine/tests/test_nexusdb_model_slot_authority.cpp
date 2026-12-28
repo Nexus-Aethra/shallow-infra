@@ -131,17 +131,37 @@ int main() {
             check(auth.init(&mem, lib, NexusDbAuthorityConfig{}, &err), "authority init small pool");
             ModelMountPlan plan;
             plan.model_id = "too-big";
+            ModelParamObjectDesc small; small.name = "small"; small.bytes = 64; small.alignment = 256;
             ModelParamObjectDesc p; p.name = "huge"; p.bytes = 1ull << 20; p.alignment = 256;
-            plan.non_expert = {p};
+            plan.non_expert = {small, p};
             SlotReservationLedger ledger;
-            check(!auth.reserve(0, plan, &ledger, &err), "reserve fails when HBM pool exhausted");
+            check(!auth.reserve(0, plan, &ledger, &err),
+                  "reserve fails mid-way when second region exceeds HBM pool");
             si_vram_catalog_stats_t stats{};
             check(auth.catalogStats(&stats, &err) && stats.objects == 0,
-                  "failed reserve rolls back catalog objects");
+                  "failed reserve rolls back earlier catalog objects");
             check(auth.activeReservations() == 0, "failed reserve leaves no reservation");
             mem::Stats mst{};
             mem.vramManager()->stats(&mst);
-            check(mst.used_bytes == 0, "failed reserve releases leases");
+            check(mst.used_bytes == 0, "failed reserve releases earlier leases");
+
+            // Partial prefill failure: reserve succeeds, memset fails -> caller
+            // releases and leaves no catalog objects/leases.
+            ModelMountPlan good;
+            good.model_id = "prefill-fail";
+            ModelParamObjectDesc a; a.name = "a"; a.bytes = 64; a.alignment = 256;
+            good.non_expert = {a};
+            SlotReservationLedger good_ledger;
+            check(auth.reserve(0, good, &good_ledger, &err), "reserve for prefill failure test");
+            fake_driver::state()->fail_memset = true;
+            check(!auth.prefillNonExpert(good_ledger, good, &err),
+                  "prefill fails when device memset fails");
+            fake_driver::state()->fail_memset = false;
+            auth.release(good_ledger);
+            check(auth.catalogStats(&stats, &err) && stats.objects == 0,
+                  "release after failed prefill removes catalog objects");
+            mem.vramManager()->stats(&mst);
+            check(mst.used_bytes == 0, "release after failed prefill returns leases");
             auth.shutdown();
         }
         check(mem.shutdown(), "small-pool service shutdown");

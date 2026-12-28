@@ -91,7 +91,12 @@ bool NexusDbModelSlotAuthority::init(ModelMemoryService * memory,
     si_vram_engine_t * eng = nullptr;
     const int rc = api_.engine_create(&cfg, &eng);
     if (rc != SI_VRAM_OK || !eng) {
-        std::string detail = eng ? lastError() : std::string();
+        std::string detail;
+        if (eng) {
+            char buf[256] = {};
+            api_.engine_last_error(eng, buf, sizeof(buf));
+            detail = buf;
+        }
         if (eng) api_.engine_destroy(eng);
         api_.unload();
         return fail("si_vram_engine_create failed rc=" + std::to_string(rc) +

@@ -143,7 +143,13 @@ bool ModelMemoryService::shutdown() {
 
 bool ModelMemoryService::memsetDevice(void * device_ptr, int value, size_t bytes) {
     if (!initialized() || !backend_ || !device_ptr || bytes == 0) return false;
-    return backend_->memset_device(device_ptr, value, bytes, copy_stream_);
+    // Synchronous fail-closed: copy_stream_ is non-blocking, so callers that
+    // publish catalog HBM residency / mark data resident MUST wait for the
+    // memset to complete before proceeding.  Sync failure returns false and
+    // leaves the engine state fail-closed.
+    if (!backend_->memset_device(device_ptr, value, bytes, copy_stream_)) return false;
+    if (!backend_->stream_sync(copy_stream_)) return false;
+    return true;
 }
 
 } // namespace si

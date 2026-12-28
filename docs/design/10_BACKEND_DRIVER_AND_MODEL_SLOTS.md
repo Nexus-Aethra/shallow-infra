@@ -76,7 +76,11 @@ ops 的唯一桥；model/backend 插件看不到 NexusDB handle。
   `OBJECT_EXPERT_PARAM`（`SEGMENT_TABLE`）/`OBJECT_RUNTIME_STATE`（`PAGE_TABLE` 占位）；
   object_id 按 slot 命名空间分配；任何中途失败逆序释放 lease + 删除 catalog 对象；
 - `prefillNonExpert`：对预留 region 做 device memset 并 `si_vram_update_object` 发布 HBM
-  placement/generation（真实权重拷贝由 loader 后续接入）；
+  placement/generation（真实权重拷贝由 loader 后续接入）。`ModelMemoryService::memsetDevice`
+  是同步 fail-closed：在非阻塞 `copy_stream_` 上 enqueue 后必须 `stream_sync` 成功才返回，
+  保证 catalog HBM placement/`resident=1` 发布前写入已完成；generation table 的 256B 对齐
+  lease 属于内部辅助租约（不进 catalog stats，但计入 `ledger.hbm_bytes_reserved` 并在 release
+  归还）；
 - `commit`：校验所有 region resident；`release`：删除 catalog 对象 + `release_now` 归还
   `VramManager` leases，确保 catalog/lease 零残留。
 

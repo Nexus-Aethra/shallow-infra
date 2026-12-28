@@ -37,7 +37,8 @@ struct NexusDbVramApi {
         if (handle) unload();
         handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
-            if (err) *err = std::string("dlopen failed: ") + (dlerror() ? dlerror() : "unknown");
+            const char * e = dlerror();
+            if (err) *err = std::string("dlopen failed: ") + (e ? e : "unknown");
             return false;
         }
         const bool ok =

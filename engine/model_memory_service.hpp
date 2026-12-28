@@ -55,6 +55,8 @@ public:
     const char * driverName() const { return driver_ ? driver_->driver_name : nullptr; }
     // Raw device helpers for slot prefill/segment initialization (engine-owned
     // composition root only; never exposed to model/backend plugins).
+    // Synchronous fail-closed: enqueues memset on copy_stream_ and waits via
+    // stream_sync before returning true (required before catalog publication).
     bool memsetDevice(void * device_ptr, int value, size_t bytes);
 
 private:
