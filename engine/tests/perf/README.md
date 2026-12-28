@@ -60,11 +60,67 @@ flock 包裹，需导出 `PERF_LOCK_HELD=1` 避免重复加锁。
 | VRAM/lease | `runtime.memory`（规划/峰值）+ `cleanup.*`（销毁后残留） | 重点看 cleanup 的 `live_leases`、`events_live`、`device_bytes_live` 是否回落到基线 |
 | 正确性 | stderr `generated ids:` + stdout sha256 | 多轮必须完全一致；与参考基线不一致直接 FAIL |
 
-## 回归门阈值（`perf_metrics.py --check`，可在脚本 `DEFAULT_THRESHOLDS` 调整）
+## 旧 w6 性能门（`--check`，阈值冻结，禁止偷改）
 
+`perf_metrics.py --check <suite_or_baseline>` 使用 `DEFAULT_THRESHOLDS`：
 decode 中位时延 +15%、每 forward host_syncs/H2D/D2H +10%、每 forward
 demand_loads/evictions +15%、VRAM 峰值 +5%、cleanup 残留 event/lease +10%；
 生成 ids 不一致为硬失败。阈值用于发现回归，不替代人工剖析。
+
+注意：`baselines/04408ad_fresh_metrics.json` 是 102 槽容量扩张前的旧口径，
+对它跑 `--check` 时 memory_peak/live_leases_cleanup 两项预期 FAIL（容量口径
+错配，非泄漏，W9 报告已说明），其余性能项应 PASS。旧门与新容量门分别出
+结论，不得互相替代或修改旧阈值掩盖差异。
+
+## 容量感知门（`--capacity-check`，2026-12-28 新增，基线 a7c2f36）
+
+`perf_metrics.py --capacity-check <suite> \
+  --vram-probe-json <vram_summary.json> --expected-ids "..."` 输出
+`gate_capacity.{json,md}`，检查：
+
+1. **物理 VRAM 峰值**：`vram_peak_probe.sh` 1Hz 采样的
+   `vram_peak_bytes ≤ 14 GiB`（默认 `CAP_VRAM_LIMIT_GIB=14`，可
+   `--vram-limit-gib` 覆盖）；套件后 VRAM 回落到空闲基线 ±256 MiB
+   （`--vram-delta-bytes`）。
+2. **cleanup events 斜率≈0**：`cap_n1/8/20/32/36` 五个 N 点的
+   `cleanup.gpu.events_live` 必须恒定（区间极差 ≤2、线性斜率
+   ≤0.1/tok；高 N 段 ≤2/tok）。W7-03 后基线为 140（池化事件基线），
+   随 N 线性增长即 event/fence 泄漏回归。
+3. **cleanup lease 容量账**：逐池 `live_leases ≤ slots_per_layer(=102)`、
+   cleanup≤stats（归还口径）、`used_bytes ≤ capacity_bytes`、总 lease
+   ≤ 结构性硬顶（120 个 `w4_expert_*` 池×102 + 非专家池固定余量）；
+   末两个 N 点（n32→n36）斜率在**专家槽位双端点饱和**（≥98%/≥95%
+   硬顶）后仍 >2/tok 且外推 N=64 越顶判 FAIL；填充期（未饱和）正斜率
+   仅 WARN，不判泄漏。
+4. **canonical 性能不回归**（相对 `baselines/a7c2f36_fresh_metrics.json`，
+   容差宽于旧门：decode +10%、host_syncs/H2D/D2H +5%、demand loads +15%、
+   evictions +20%，仅 WARN 级，最终以人工复核为准）。
+5. **正确性**：canonical 三轮 ids/text sha256 一致且等于 `--expected-ids`
+   （默认固定 16 token 期望序列）。
+
+编排器 `run_perf.sh --capacity-gate` = 3 canonical + `cap_n1/8/20/32/36`
+（sweep 标签固定为 `cap_nN`，跳过与 max-tokens 相同的 n16）+ once +
+n36 物理 VRAM 探针；结束自动产出 `gate_old_w6.{json,md,exit}` 与
+`gate_capacity.{json,md,exit}`，任一门 FAIL 时套件退出码非 0（引擎失败
+另计 `suite.exit`）。
+
+## MTP 投机解码（`--mtp` / `--mtp-sweep`，2026-12-28 新增）
+
+- `run_perf.sh --mtp [D]`：单轮 MTP，透传引擎 `--mtp [D]`（裸 `--mtp`
+  等同 D=1）与 `--mtp-stats-out stats.json`；`--mtp-sweep 1,2,3,4`
+  依次跑 D=1..4（标签 `mtp_dN_t16`，自动关闭 once 模式；可与
+  `--capacity-gate` 同一次持锁串行执行）。
+- 解析器读取 stats.json 的 `mtp` 块（`rounds/drafts_proposed/
+  drafts_accepted/acceptance_rate/mtp_forwards/target_forwards/
+  mtp_ms/target_ms/total_ms/final_pos`）与 `mtp.ids`，并兼容 stderr
+  `[mtp] stats` / `[mtp] ids:` 兜底；COW 计数取 `page_cache`
+  （`cow_pages/tentative_begins/tentative_rollbacks`）。
+- 注意：MTP 分支不输出 `[engine] token=... forward_ms=` 行，因此 MTP
+  运行的 decode 时延以 `mtp_ms/target_ms/wall_ms` 与
+  `wall_ms_per_generated_token` 为准，不参与旧 decode 中位门。
+- 报告 §6 按 D 分组汇总（`mtp_groups`），并给出 target-only 与
+  MTP wall 对比；MTP 正确性以 ids 与非 MTP greedy 一致为准（引擎
+  MTP smoke 已验证 D=1 16-token 一致，D=2..4 待 C 线特性分支实测）。
 
 ## 卫生与安全
 

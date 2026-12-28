@@ -33,6 +33,25 @@ TOTAL_RE = re.compile(r"\[engine\] total ([0-9.]+) ms")
 GENIDS_RE = re.compile(r"\[engine\] generated ids:\s*(.*)")
 POOL_RE = re.compile(r"\[w5-runtime\]\s+pool\s+(\S+)\s+bytes=(\d+)")
 MTPS_RE = re.compile(r"\[mtp\] stats\s+(\{.*\})")
+MTPIDS_RE = re.compile(r"\[mtp\] ids:\s*(.*)")
+
+# Capacity-aware gate defaults (a7c2f36 / 857d691 102-slot config on MI50).
+CAPACITY_DEFAULTS = {
+    "vram_peak_limit_gib": 14.0,   # physical rocm-smi 1Hz peak ceiling
+    "events_slope_abs_per_token": 0.1,  # cleanup events_live slope vs generated N
+    "events_range_tol": 2,        # absolute spread across the N series
+    "high_n_slope_per_token": 2.0,     # WARN threshold for late occupancy growth
+    "project_n": 64,               # late-slope linear projection horizon
+    "nonexpert_lease_per_pool": 8, # structural allowance for non-expert pools
+    "nonexpert_lease_fixed": 512, # static_weights (413 leases) + scratch headroom
+    "decode_regress_tol": 0.10,
+    "host_syncs_regress_tol": 0.05,
+    "h2d_regress_tol": 0.05,
+    "d2h_regress_tol": 0.05,
+    "demand_loads_regress_tol": 0.15,
+    "evictions_regress_tol": 0.20,
+    "vram_delta_after_suite_mib": 256,
+}
 
 
 def _num(d, *keys, default=None):
@@ -91,6 +110,7 @@ def parse_stderr(text: str):
     generated_ids = None
     pools = {}
     mtp = []
+    mtp_ids = None
     for line in text.splitlines():
         m = FORWARD_RE.search(line)
         if m:
@@ -109,6 +129,10 @@ def parse_stderr(text: str):
         if m:
             ids = m.group(1).split()
             generated_ids = [int(x) for x in ids if x.lstrip("-").isdigit()]
+        m = MTPIDS_RE.search(line)
+        if m:
+            ids = m.group(1).split()
+            mtp_ids = [int(x) for x in ids if x.lstrip("-").isdigit()]
         m = POOL_RE.search(line)
         if m:
             pools[m.group(1)] = int(m.group(2))
@@ -122,6 +146,7 @@ def parse_stderr(text: str):
         "forwards": forwards,
         "total_wall_ms": total_ms,
         "generated_ids": generated_ids,
+        "mtp_ids": mtp_ids,
         "pools_logged": pools,
         "mtp_stats": mtp,
     }
@@ -142,6 +167,10 @@ def extract_stats(stats: dict | None):
     ec_clean = cleanup.get("expert_cache", {}) or {}
     chain = stats.get("gpu_chain", {}) or {}
     qsa = stats.get("qsa", {}) or {}
+    mtp = stats.get("mtp", {}) if isinstance(stats.get("mtp"), dict) else {}
+    page_cache = rt.get("page_cache", {}) if isinstance(rt.get("page_cache"), dict) else {}
+    pools_stats = mem.get("pools", []) or []
+    pools_cleanup = mem_clean.get("pools", []) or []
     # 857d691+ emits the authoritative rich expert block at top-level "expert"
     # (qwen4_stats.cpp): cumulative.prediction_hits / prediction_resident_rate
     # and expert.predictor.dropped live there; runtime.expert_cache is a flat
@@ -296,6 +325,33 @@ def extract_stats(stats: dict | None):
         "expert_top_predictor": expert_pred if isinstance(expert_pred, dict) else {},
         "prefetch_semantics": expert_top.get("prefetch_semantics"),
         "cleanup_present": bool(cleanup),
+        "mtp": pick(
+            ("enabled", mtp.get("enabled")),
+            ("D", mtp.get("D")),
+            ("rounds", mtp.get("rounds")),
+            ("drafts_proposed", mtp.get("drafts_proposed")),
+            ("drafts_accepted", mtp.get("drafts_accepted")),
+            ("acceptance_rate", mtp.get("acceptance_rate")),
+            ("mtp_forwards", mtp.get("mtp_forwards")),
+            ("target_forwards", mtp.get("target_forwards")),
+            ("seed_forwards", mtp.get("seed_forwards")),
+            ("mtp_ms", mtp.get("mtp_ms")),
+            ("target_ms", mtp.get("target_ms")),
+            ("total_ms", mtp.get("total_ms")),
+            ("wall_ms", mtp.get("wall_ms")),
+            ("final_pos", mtp.get("final_pos")),
+            ("ids", mtp.get("ids")),
+        ),
+        "page_cache": pick(
+            ("cow_pages", page_cache.get("cow_pages")),
+            ("tentative_begins", page_cache.get("tentative_begins")),
+            ("tentative_rollbacks", page_cache.get("tentative_rollbacks")),
+            ("h2d_bytes", page_cache.get("h2d_bytes")),
+            ("d2h_bytes", page_cache.get("d2h_bytes")),
+            ("truncations", page_cache.get("truncations")),
+        ),
+        "pools_stats": pools_stats,
+        "pools_cleanup": pools_cleanup,
     }
 
 
@@ -342,6 +398,25 @@ def build_run(run_dir: Path, legacy=False, prompt_n=None, max_tokens=None,
     gen_ids = parsed["generated_ids"]
     if gen_ids is None and man.get("generated_ids"):
         gen_ids = man["generated_ids"]
+
+    # MTP mode: authoritative block lives in stats.json ("mtp"), with a stderr
+    # [mtp] stats fallback (printed before cleanup is appended to the file).
+    mtp = dict(ex.get("mtp") or {})
+    if not mtp and parsed.get("mtp_stats"):
+        mtp = dict(parsed["mtp_stats"][-1].get("mtp", {}) or {})
+    if gen_ids is None:
+        if mtp.get("ids"):
+            gen_ids = list(mtp["ids"])
+        elif parsed.get("mtp_ids"):
+            gen_ids = parsed["mtp_ids"]
+    mtp_wall = mtp.get("wall_ms")
+    mtp_ids_n = len(mtp.get("ids") or gen_ids or [])
+    if mtp_wall and mtp_ids_n:
+        mtp["gen_tokens_per_s"] = mtp_ids_n * 1000.0 / mtp_wall
+        mtp["wall_ms_per_generated_token"] = mtp_wall / mtp_ids_n
+    else:
+        mtp["gen_tokens_per_s"] = None
+        mtp["wall_ms_per_generated_token"] = None
 
     gpu = ex.get("gpu", {})
     ec = ex.get("expert_cache", {})
@@ -443,6 +518,10 @@ def build_run(run_dir: Path, legacy=False, prompt_n=None, max_tokens=None,
         "gpu_chain": ex.get("gpu_chain", {}),
         "qsa": ex.get("qsa", {}),
         "cleanup_present": ex.get("cleanup_present", False),
+        "mtp": mtp,
+        "page_cache": ex.get("page_cache", {}),
+        "pools_stats": ex.get("pools_stats", []),
+        "pools_cleanup": ex.get("pools_cleanup", []),
         "per_forward": {
             "host_syncs": per_fwd(gpu.get("host_syncs")),
             "h2d_bytes": per_fwd(gpu.get("h2d_bytes")),
@@ -519,7 +598,22 @@ def aggregate(runs):
             "pool_total_bytes": ("memory", "pool_total_bytes"),
             "live_leases_stats": ("memory", "live_leases"),
             "live_leases_cleanup": ("memory_cleanup", "live_leases"),
+            "memory_used_stats": ("memory", "used_bytes"),
+            "memory_used_cleanup": ("memory_cleanup", "used_bytes"),
             "retired_leases_cleanup": ("memory_cleanup", "retired_leases"),
+            "mtp_D": ("mtp", "D"),
+            "mtp_rounds": ("mtp", "rounds"),
+            "mtp_proposed": ("mtp", "drafts_proposed"),
+            "mtp_accepted": ("mtp", "drafts_accepted"),
+            "mtp_acceptance_rate": ("mtp", "acceptance_rate"),
+            "mtp_mtp_ms": ("mtp", "mtp_ms"),
+            "mtp_target_ms": ("mtp", "target_ms"),
+            "mtp_wall_ms": ("mtp", "wall_ms"),
+            "mtp_gen_tokens": ("mtp", "gen_tokens_per_s"),
+            "mtp_wall_per_token_ms": ("mtp", "wall_ms_per_generated_token"),
+            "mtp_cow_pages": ("page_cache", "cow_pages"),
+            "mtp_tentative_begins": ("page_cache", "tentative_begins"),
+            "mtp_tentative_rollbacks": ("page_cache", "tentative_rollbacks"),
             "expert_demand_hits": ("expert_cache", "demand_hits"),
             "expert_demand_loads": ("expert_cache", "demand_loads"),
             "expert_prefetch_hits": ("expert_cache", "prefetch_hits"),
@@ -574,7 +668,43 @@ def aggregate(runs):
         }) <= 1
         med["stdout_hashes"] = sorted({r.get("stdout_sha256") for r in rs if r.get("stdout_sha256")})
         out_groups[label] = {"median": med, "runs": rs}
+
+    # Capacity sweep series: cap_n<N> single-rep groups ordered by token count.
+    cap_series = []
+    for label, g in out_groups.items():
+        mm = re.fullmatch(r"cap_n(\d+)", label)
+        if not mm:
+            continue
+        m = g["median"]
+        cap_series.append({
+            "n": int(mm.group(1)), "group": label,
+            "events_live_cleanup": m.get("events_live_cleanup"),
+            "events_live_stats": m.get("events_live_stats"),
+            "live_leases_cleanup": m.get("live_leases_cleanup"),
+            "live_leases_stats": m.get("live_leases_stats"),
+            "memory_used_cleanup": m.get("memory_used_cleanup"),
+            "memory_used_stats": m.get("memory_used_stats"),
+            "host_syncs": m.get("host_syncs"),
+            "h2d_bytes": m.get("h2d_bytes"),
+            "d2h_bytes": m.get("d2h_bytes"),
+            "expert_evictions": m.get("expert_evictions"),
+            "expert_demand_loads": m.get("expert_demand_loads"),
+            "cow_pages": m.get("mtp_cow_pages"),
+            "tentative_rollbacks": m.get("mtp_tentative_rollbacks"),
+        })
+    cap_series.sort(key=lambda x: x["n"])
+
+    # MTP D-sweep groups: mtp_d<D>_t16 singles and mtp_d<D>_canonical_t16 reps.
+    mtp_groups = {}
+    for label, g in out_groups.items():
+        mm = re.fullmatch(r"mtp_d(\d+)(?:_(?:canonical_)?t16)?", label)
+        if not mm:
+            continue
+        d = int(mm.group(1))
+        mtp_groups.setdefault(d, []).append(label)
+
     return {"schema": "shallow-infra-perf-aggregate/v1", "groups": out_groups,
+            "capacity_series": cap_series, "mtp_groups": mtp_groups,
             "generated_at": datetime.now(timezone.utc).astimezone().isoformat()}
 
 
@@ -598,7 +728,7 @@ def fmt_pct(x):
     return "n/a" if x is None else f"{100 * x:.1f}%"
 
 
-def render_markdown(agg, ref=None, check=None, meta=None):
+def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
     lines = []
     lines.append("# Shallow Infra W5/W6 GPU 性能剖析报告（perf_metrics.py 生成）")
     lines.append("")
@@ -706,12 +836,87 @@ def render_markdown(agg, ref=None, check=None, meta=None):
         lines.append(f"**总体结论: {check['verdict']}**")
         lines.append("")
 
-    lines.append("## 6. 复现")
+    # MTP D-sweep section
+    mtp_groups = agg.get("mtp_groups") or {}
+    if mtp_groups:
+        lines.append("## 6. MTP 投机解码 D sweep（--mtp D）")
+        lines.append("")
+        lines.append("| D | groups | rounds | proposed | accepted | rate | mtp_ms | target_ms | wall_ms | gen tok/s | COW pages/begins/rollbacks | events cleanup | ids 一致 |")
+        lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|:--:|")
+        for d in sorted(mtp_groups):
+            for label in mtp_groups[d]:
+                m = agg["groups"][label]["median"]
+                ids_sets = {json.dumps(r.get("mtp", {}).get("ids") or r.get("generated_ids"))
+                            for r in agg["groups"][label]["runs"]}
+                ids_ok = "yes" if len(ids_sets) <= 1 else "**DIFF**"
+                lines.append("| {d} | {lab} | {rnd} | {pr} | {ac} | {rate} | {mm} | {tm} | {w} | {tps} | {cow}/{beg}/{rb} | {ev} | {ids} |".format(
+                    d=d, lab=label, rnd=m.get("mtp_rounds"), pr=m.get("mtp_proposed"),
+                    ac=m.get("mtp_accepted"),
+                    rate=fmt_pct(m.get("mtp_acceptance_rate")),
+                    mm=fmt_ms(m.get("mtp_mtp_ms")), tm=fmt_ms(m.get("mtp_target_ms")),
+                    w=fmt_ms(m.get("mtp_wall_ms")),
+                    tps=f"{m['mtp_gen_tokens']:.2f}" if m.get("mtp_gen_tokens") else "n/a",
+                    cow=m.get("mtp_cow_pages"), beg=m.get("mtp_tentative_begins"),
+                    rb=m.get("mtp_tentative_rollbacks"),
+                    ev=m.get("events_live_cleanup"), ids=ids_ok))
+        lines.append("")
+        lines.append("> 注：MTP `wall_ms` 仅覆盖 `generate_greedy_mtp`（不含模型加载）；"
+                     "target_ms 为权威 trunk 校验/提交，mtp_ms 为 blk.40 draft 前向。"
+                     "投机解码目标权威，正常情况下各 D 的生成 ids 应与非 MTP greedy 完全一致。")
+        lines.append("")
+
+    # Capacity-aware gate section
+    if cap_check:
+        lines.append("## 7. 容量感知门（capacity gate，102 槽容量口径）")
+        lines.append("")
+        lines.append(f"**总体结论: {cap_check['verdict']}**")
+        lines.append("")
+        lines.append("| 检查 | 当前 | 阈值/参考 | 判定 | 备注 |")
+        lines.append("|---|---|---|:--:|---|")
+        for row in cap_check["rows"]:
+            lines.append("| {name} | {cur} | {threshold} | **{verdict}** | {detail} |".format(**row))
+        lines.append("")
+        if cap_check.get("warnings"):
+            lines.append("**WARN 项（不阻断，需人工确认）：**")
+            for w in cap_check["warnings"]:
+                lines.append(f"- {w}")
+            lines.append("")
+        series = cap_check.get("series") or []
+        if series:
+            lines.append("### 7.1 N sweep 斜率序列（cap_n1/n8/n20/n32/n36）")
+            lines.append("")
+            lines.append("| N | ev(c/s) | leases(c/s) | used cleanup | host_syncs | H2D B | evict | demand loads | COW/rollback |")
+            lines.append("|---:|---|---|---:|---:|---:|---:|---:|---|")
+            for p in series:
+                lines.append("| {n} | {ec}/{es} | {lc}/{ls} | {uc} | {hs} | {h2d} | {ev} | {dl} | {cow}/{rb} |".format(
+                    n=p["n"], ec=p.get("events_live_cleanup"), es=p.get("events_live_stats"),
+                    lc=p.get("live_leases_cleanup"), ls=p.get("live_leases_stats"),
+                    uc=fmt_bytes(p.get("memory_used_cleanup")),
+                    hs=p.get("host_syncs"), h2d=fmt_bytes(p.get("h2d_bytes")),
+                    ev=p.get("expert_evictions"), dl=p.get("expert_demand_loads"),
+                    cow=p.get("cow_pages"), rb=p.get("tentative_rollbacks")))
+            lines.append("")
+        ceil = cap_check.get("ceiling")
+        if ceil:
+            lines.append(f"容量账：expert 池 {ceil['expert_pools']} × {ceil['slots_per_layer']} 槽 "
+                         f"= {ceil['expert_pools']*ceil['slots_per_layer']} lease 硬顶；"
+                         f"非 expert 池 {ceil['nonexpert_pools']} 个；"
+                         f"结构总顶 {ceil['ceiling_leases']}；"
+                         f"实测峰值 {ceil['max_cleanup_leases']}@n{ceil['max_at_n']}。")
+            lines.append("")
+
+    lines.append("## 8. 复现")
     lines.append("")
     lines.append("```bash")
     lines.append("cd /home/wpp/si-wt/gpu-audit")
-    lines.append("bash engine/tests/perf/run_perf.sh --full   # 全量（3 轮 + sweep + once），flock 串行")
+    lines.append("bash engine/tests/perf/run_perf.sh --full   # 旧 w6 套件（3 轮 + sweep + once），flock 串行")
     lines.append("bash engine/tests/perf/run_perf.sh --quick   # 快速单轮冒烟")
+    lines.append("# 容量感知门套件：3 canonical + cap_n1/8/20/32/36 + once + n36 物理 VRAM 探针")
+    lines.append("bash engine/tests/perf/run_perf.sh --capacity-gate \\")
+    lines.append("  --check engine/tests/perf/baselines/04408ad_fresh_metrics.json \\")
+    lines.append("  --capacity-check engine/tests/perf/baselines/a7c2f36_fresh_metrics.json")
+    lines.append("# MTP D=1..4 sweep（可与容量门套件分两次持锁运行）")
+    lines.append("bash engine/tests/perf/run_perf.sh --mtp-sweep 1,2,3,4")
     lines.append("```")
     lines.append("")
     lines.append("> 所有 GPU 运行经 `flock /home/wpp/si-wt/.gpu_test.lock` 串行；脚本只运行本 worktree 构建的二进制，不触碰其他 worktree。")
@@ -788,6 +993,285 @@ def run_check(agg, ref):
     return {"verdict": "FAIL" if hard_fail else "PASS", "rows": rows}
 
 
+def _linfit_slope(xs, ys):
+    n = len(xs)
+    if n < 2:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+
+def _ref_canonical_median(ref):
+    if not ref:
+        return None
+    rg = ref.get("groups", {})
+    rc = rg.get("canonical_t16") or rg.get("canonical")
+    if rc:
+        return rc.get("median")
+    if ref.get("gpu"):
+        return ref
+    return None
+
+
+def run_capacity_check(agg, ref=None, vram_probe=None, expected_ids=None,
+                       vram_limit_gib=None, vram_delta_bytes=None):
+    """Capacity-aware gate (a7c2f36+).
+
+    Unlike the legacy w6 gate (which treats the 102-slot capacity expansion as
+    a regression), this gate checks the *invariants* of the bounded pool:
+      1. physical VRAM peak under a hard MiB ceiling (1Hz probe);
+      2. cleanup events_live flat across the N sweep (W7-03 leak slope);
+      3. every expert pool lease count <= slots_per_layer (slot cap);
+      4. cleanup leases <= stats leases per pool (teardown release accounting);
+      5. total cleanup leases under a structural ceiling and late-slope
+         projection at N=64 cannot breach it (no unbounded per-token growth);
+      6. canonical decode/sync/H2D/eviction non-regression vs same-capacity ref;
+      7. generated ids exact + cross-rep deterministic;
+      8. suite VRAM returns to baseline (delta after-before).
+    """
+    cfg = dict(CAPACITY_DEFAULTS)
+    if vram_limit_gib is not None:
+        cfg["vram_peak_limit_gib"] = vram_limit_gib
+    rows = []
+    warnings = []
+    hard_fail = False
+
+    def add(name, cur, thr, verdict, ref="", detail=""):
+        nonlocal hard_fail
+        if verdict == "FAIL":
+            hard_fail = True
+        if verdict == "WARN":
+            warnings.append(f"{name}: {cur}")
+        rows.append({"name": name, "ref": ref, "cur": cur, "threshold": thr,
+                     "verdict": verdict, "detail": detail})
+
+    series = agg.get("capacity_series") or []
+
+    # ---- 1. physical VRAM peak -------------------------------------------
+    if vram_probe and vram_probe.get("vram_peak_bytes") is not None:
+        peak = int(vram_probe["vram_peak_bytes"])
+        limit = int(cfg["vram_peak_limit_gib"] * 2 ** 30)
+        add("物理 VRAM 峰值 (1Hz rocm-smi)",
+            f"{peak / 2**30:.3f} GiB", f"≤ {cfg['vram_peak_limit_gib']:.0f} GiB",
+            "PASS" if peak <= limit else "FAIL",
+            detail=f"samples={vram_probe.get('samples')} peak_mib={vram_probe.get('vram_peak_mib')}")
+    else:
+        add("物理 VRAM 峰值 (1Hz rocm-smi)", "n/a",
+            f"≤ {cfg['vram_peak_limit_gib']:.0f} GiB", "WARN",
+            detail="未提供 vram_summary.json（run_perf --capacity-gate 会自动探针）")
+
+    # ---- 2. events_live flat slope --------------------------------------
+    ev_pts = [(p["n"], p["events_live_cleanup"]) for p in series
+              if p.get("events_live_cleanup") is not None]
+    if len(ev_pts) >= 2:
+        xs = [n for n, _ in ev_pts]
+        ys = [v for _, v in ev_pts]
+        slope = _linfit_slope(xs, ys)
+        spread = max(ys) - min(ys)
+        ok = spread <= cfg["events_range_tol"] and (
+            slope is not None and abs(slope) <= cfg["events_slope_abs_per_token"])
+        add("cleanup events_live 斜率≈0 (W7-03)",
+            f"range={spread}, slope={slope:+.4f}/tok, values={ys}",
+            f"range≤{cfg['events_range_tol']}, |slope|≤{cfg['events_slope_abs_per_token']}",
+            "PASS" if ok else "FAIL",
+            detail="恒定 140 = 池化/事件基线；随 N 线性增长即 event 泄漏回归")
+    else:
+        add("cleanup events_live 斜率≈0 (W7-03)", "n/a", "需 cap_n1/8/20/32/36", "WARN")
+
+    # ---- 3+4+5. per-pool caps, release accounting, total ceiling --------
+    cap_runs = []
+    for label, g in agg.get("groups", {}).items():
+        if re.fullmatch(r"cap_n\d+", label):
+            cap_runs.extend(g.get("runs", []))
+    cap_runs.sort(key=lambda r: int(re.fullmatch(r"cap_n(\d+)", r["label"]).group(1)))
+
+    ceiling_info = None
+    if cap_runs:
+        slot_cap = None
+        expert_pools = 0
+        nonexpert_pools = 0
+        violations = []
+        max_total = 0
+        max_total_n = None
+        lease_by_n = {}
+        for r in cap_runs:
+            # N must come from the cap_nN group/run label: the suite-level CLI
+            # parse passes one global --max-tokens (16) to every run, so
+            # r["max_tokens"] is not the actual sweep length.
+            nm = re.fullmatch(r"cap_n(\d+)", str(r.get("label") or r.get("run_id") or ""))
+            n = int(nm.group(1)) if nm else r.get("max_tokens")
+            slots = (r.get("expert_cache") or {}).get("slots_per_layer")
+            if slots is None:
+                slots = (r.get("expert_cumulative") or {}).get("slots_per_layer")
+            if slots:
+                slot_cap = int(slots)
+            cpools = r.get("pools_cleanup") or []
+            spools = {p.get("name"): p for p in (r.get("pools_stats") or [])}
+            exp_n = sum(1 for p in cpools if str(p.get("name", "")).startswith("w4_expert_"))
+            ne_n = len(cpools) - exp_n
+            expert_pools = max(expert_pools, exp_n)
+            nonexpert_pools = max(nonexpert_pools, ne_n)
+            total_ll = 0
+            expert_ll = 0
+            cmem = r.get("memory_cleanup") or {}
+            if cmem.get("used_bytes") is not None and cmem.get("pool_total_bytes") is not None \
+                    and cmem["used_bytes"] > cmem["pool_total_bytes"]:
+                violations.append(
+                    f"n={n} cleanup used {cmem['used_bytes']} > pool_total {cmem['pool_total_bytes']}")
+            for p in cpools:
+                name = p.get("name", "")
+                ll = int(p.get("live_leases", 0))
+                total_ll += ll
+                if name.startswith("w4_expert_"):
+                    expert_ll += ll
+                if name.startswith("w4_expert_") and slot_cap and ll > slot_cap:
+                    violations.append(f"n={n} {name} cleanup leases {ll} > slots {slot_cap}")
+                sp = spools.get(name)
+                if sp is not None and ll > int(sp.get("live_leases", 0)):
+                    violations.append(f"n={n} {name} cleanup {ll} > stats {sp.get('live_leases')} (teardown 未归还)")
+                if p.get("used_bytes") is not None and p.get("capacity_bytes") is not None \
+                        and p["used_bytes"] > p["capacity_bytes"]:
+                    violations.append(f"n={n} {name} used {p['used_bytes']} > cap {p['capacity_bytes']}")
+            lease_by_n[n] = {"total": total_ll, "expert": expert_ll,
+                             "slots": slot_cap, "expert_pools": exp_n}
+            if total_ll > max_total:
+                max_total, max_total_n = total_ll, n
+        if slot_cap and expert_pools:
+            expert_ceiling = expert_pools * slot_cap
+            ceiling = (expert_ceiling
+                       + nonexpert_pools * cfg["nonexpert_lease_per_pool"]
+                       + cfg["nonexpert_lease_fixed"])
+            ceiling_info = {"expert_pools": expert_pools, "slots_per_layer": slot_cap,
+                            "expert_ceiling_leases": expert_ceiling,
+                            "nonexpert_pools": nonexpert_pools, "ceiling_leases": ceiling,
+                            "max_cleanup_leases": max_total, "max_at_n": max_total_n,
+                            "by_n": lease_by_n}
+            add("专家池槽位硬顶 (每池 ≤ slots_per_layer)",
+                f"expert_pools={expert_pools}, slots={slot_cap}, max_total={max_total}@n{max_total_n}",
+                "每池 ≤ 102；cleanup≤stats 逐池归还",
+                "PASS" if not violations else "FAIL",
+                detail="; ".join(violations[:5]) + (f" (+{len(violations)-5} more)" if len(violations) > 5 else ""))
+            add("cleanup lease 结构性容量上限",
+                f"max={max_total}@n{max_total_n}", f"≤ {ceiling} (expert {expert_ceiling} + 非专家余量)",
+                "PASS" if max_total <= ceiling else "FAIL")
+            # Saturation-aware late-interval slope.  Use the LAST two N points
+            # (n32->n36 in the gate series).  The final fill of the expert
+            # slots is bounded and expected, so the leak slope is judged ONLY
+            # when expert pools are at the hard ceiling in BOTH endpoints
+            # (no expert slot left to absorb growth).  While the expert
+            # ceiling is not reached at the previous point, the interval is
+            # fill phase: positive slope is observation/WARN only; the hard
+            # per-pool cap and structural ceiling rows above always bind.
+            npts = sorted(lease_by_n)
+            if len(npts) >= 2:
+                n_prev, n_last = npts[-2], npts[-1]
+                prev, last = lease_by_n[n_prev], lease_by_n[n_last]
+                slope_last = ((last["total"] - prev["total"]) / (n_last - n_prev)
+                              if n_last > n_prev else 0.0)
+                sat_tol = max(2, int(0.001 * expert_ceiling))
+                expert_at_cap_last = last["expert"] >= expert_ceiling - sat_tol
+                expert_at_cap_prev = prev["expert"] >= expert_ceiling - sat_tol
+                expert_saturated = expert_at_cap_last and expert_at_cap_prev
+                proj = last["total"] + (cfg["project_n"] - n_last) * slope_last
+                if expert_saturated and slope_last > cfg["high_n_slope_per_token"] and proj > ceiling:
+                    add("饱和后 lease 斜率≈0 且外推不越顶",
+                        f"n{n_prev}->n{n_last} slope={slope_last:+.2f}/tok, proj@64={proj:.0f}, "
+                        f"expert={last['expert']}/{expert_ceiling}",
+                        f"两端点均在 expert 硬顶；slope≤{cfg['high_n_slope_per_token']}/tok 且 proj≤{ceiling}",
+                        "FAIL", detail="专家槽位两端点已满，但 cleanup lease 仍线性增长并外推越顶：疑似逐 token lease 泄漏")
+                elif expert_saturated:
+                    add("饱和后 lease 斜率≈0 且外推不越顶",
+                        f"n{n_prev}->n{n_last} slope={slope_last:+.2f}/tok, proj@64={proj:.0f}, "
+                        f"expert={last['expert']}/{expert_ceiling}",
+                        f"两端点均在 expert 硬顶；slope≤{cfg['high_n_slope_per_token']}/tok 且 proj≤{ceiling}",
+                        "PASS")
+                else:
+                    add("末段 lease 斜率观察（专家槽位填充期，不判 FAIL）",
+                        f"n{n_prev}->n{n_last} slope={slope_last:+.2f}/tok, proj@64={proj:.0f}, "
+                        f"expert={prev['expert']}->{last['expert']}/{expert_ceiling} "
+                        f"(prev_at_cap={expert_at_cap_prev}, last_at_cap={expert_at_cap_last})",
+                        "填充期允许增长；硬顶/逐池 cap/归还口径始终生效", "PASS",
+                        detail="末段仍在填充 expert 槽位或仅末端到顶，斜率不构成泄漏证据；"
+                               "若下一台阶两端点均满后仍增长再判 FAIL。硬顶与归还口径已单独校验。")
+        else:
+            add("专家池槽位硬顶", "slots/pool 元数据缺失", "slots_per_layer", "WARN")
+    else:
+        add("专家池槽位硬顶 / 归还口径", "无 cap_n* 组", "需 --capacity-gate", "WARN")
+
+    # ---- 6. perf non-regression vs same-capacity ref --------------------
+    rm = _ref_canonical_median(ref)
+    cur_canon = agg["groups"].get("canonical_t16") or agg["groups"].get("canonical")
+    if rm and cur_canon:
+        cm = cur_canon["median"]
+        perf_keys = [
+            ("decode_ms_median", "decode 时延中位", cfg["decode_regress_tol"], "up"),
+            ("host_syncs_per_forward", "每 forward host_syncs", cfg["host_syncs_regress_tol"], "up"),
+            ("h2d_bytes_per_forward", "每 forward H2D", cfg["h2d_regress_tol"], "up"),
+            ("d2h_bytes_per_forward", "每 forward D2H", cfg["d2h_regress_tol"], "up"),
+            ("expert_demand_loads_per_forward", "每 forward demand load", cfg["demand_loads_regress_tol"], "up"),
+            ("expert_evictions_per_forward", "每 forward eviction", cfg["evictions_regress_tol"], "up"),
+        ]
+        for key, label, tol, direction in perf_keys:
+            cv, rv = cm.get(key), rm.get(key)
+            if cv is None or rv is None or rv == 0:
+                continue
+            delta = (cv - rv) / rv
+            ok = delta <= tol if direction == "up" else delta >= -tol
+            add(label, f"{cv:.4g}", f"ref {rv:.4g} ({delta*100:+.1f}%, 阈 ≤+{tol*100:.0f}%)",
+                "PASS" if ok else "FAIL", ref=f"{rv:.4g}")
+    else:
+        add("canonical 性能不回归 (同容量基线)", "n/a", "需 --capacity-check REF.json", "WARN")
+
+    # ---- 7. ids exact ----------------------------------------------------
+    if cur_canon:
+        ids_list = [r.get("generated_ids") for r in cur_canon.get("runs", []) if r.get("generated_ids")]
+        consistent = len({json.dumps(x) for x in ids_list}) <= 1
+        expected = expected_ids
+        match = True
+        if expected and ids_list:
+            match = all(x == expected for x in ids_list)
+        add("canonical ids 确定性/一致性",
+            f"runs={len(ids_list)}, cross-rep={'same' if consistent else 'DIFF'}, "
+            f"vs expected={'match' if match else 'MISMATCH'}",
+            "跨轮一致且等于固定 expected ids",
+            "PASS" if consistent and match else "FAIL")
+
+    # ---- 8. VRAM return delta ------------------------------------------
+    if vram_delta_bytes is not None:
+        limit = cfg["vram_delta_after_suite_mib"] * 2 ** 20
+        add("套件后 VRAM 回到基线 (before→after)",
+            f"delta={vram_delta_bytes} B ({vram_delta_bytes/2**20:.1f} MiB)",
+            f"≤ {cfg['vram_delta_after_suite_mib']} MiB",
+            "PASS" if abs(vram_delta_bytes) <= limit else "FAIL")
+
+    verdict = "FAIL" if hard_fail else ("WARN" if warnings else "PASS")
+    return {"verdict": verdict, "rows": rows, "warnings": warnings,
+            "series": series, "ceiling": ceiling_info,
+            "vram_probe": vram_probe, "config": cfg}
+
+
+def gate_to_md(title, gate):
+    if not gate:
+        return f"# {title}\n\n（未运行该门）\n"
+    lines = [f"# {title}", "", f"**总体结论: {gate.get('verdict')}**", ""]
+    if gate.get("rows"):
+        lines += ["| 检查 | 当前 | 阈值/参考 | 判定 | 备注 |", "|---|---|---|:--:|---|"]
+        for row in gate["rows"]:
+            lines.append("| {name} | {cur} | {threshold} | **{verdict}** | {detail} |".format(
+                name=row.get("name", ""), cur=row.get("cur", ""),
+                threshold=row.get("threshold", row.get("thr", "")),
+                verdict=row.get("verdict", ""),
+                detail=row.get("detail", row.get("delta", ""))))
+        lines.append("")
+    for w in gate.get("warnings") or []:
+        lines += [f"WARN: {w}", ""]
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("inputs", nargs="*", help="run dirs or run root(s)")
@@ -796,10 +1280,32 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=None)
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--out-md", default=None)
-    ap.add_argument("--check", default=None, help="reference aggregate/run JSON")
+    ap.add_argument("--check", default=None, help="legacy w6 threshold gate: reference aggregate/run JSON")
+    ap.add_argument("--capacity-check", default=None, help="capacity-aware gate reference aggregate JSON")
+    ap.add_argument("--vram-probe-json", default=None, help="vram_peak_probe.sh vram_summary.json")
+    ap.add_argument("--vram-limit-gib", type=float, default=None)
+    ap.add_argument("--vram-delta-bytes", type=int, default=None, help="suite after-before VRAM delta")
+    ap.add_argument("--expected-ids", default=None, help="space/comma separated canonical ids")
+    ap.add_argument("--extract-gates", default=None, help="extract gate JSON/MD from an aggregate metrics.json")
+    ap.add_argument("--out-dir", default=None, help="output dir for --extract-gates")
     ap.add_argument("--label", default=None, help="override group label (legacy mode)")
     ap.add_argument("--meta", default=None, help="JSON string of report meta")
     args = ap.parse_args()
+
+    if args.extract_gates:
+        agg = json.loads(Path(args.extract_gates).read_text())
+        outdir = Path(args.out_dir or Path(args.extract_gates).parent)
+        outdir.mkdir(parents=True, exist_ok=True)
+        old = agg.get("regression")
+        cap = agg.get("capacity_gate")
+        (outdir / "gate_old_w6.json").write_text(
+            json.dumps(old, ensure_ascii=False, indent=2) if old else "null")
+        (outdir / "gate_capacity.json").write_text(
+            json.dumps(cap, ensure_ascii=False, indent=2) if cap else "null")
+        (outdir / "gate_old_w6.md").write_text(gate_to_md("旧 w6 性能门（DEFAULT_THRESHOLDS，阈值未改）", old))
+        (outdir / "gate_capacity.md").write_text(gate_to_md("容量感知门（capacity gate，102 槽口径）", cap))
+        print(f"gates extracted to {outdir}")
+        return 0
 
     runs = []
     if args.legacy_w6:
@@ -837,8 +1343,21 @@ def main():
         ref = json.loads(Path(args.check).read_text())
         check = run_check(agg, ref)
         agg["regression"] = check
+    cap_check = None
+    if args.capacity_check:
+        cap_ref = json.loads(Path(args.capacity_check).read_text())
+        vram_probe = None
+        if args.vram_probe_json and Path(args.vram_probe_json).exists():
+            vram_probe = json.loads(Path(args.vram_probe_json).read_text())
+        expected_ids = None
+        if args.expected_ids:
+            expected_ids = [int(x) for x in re.split(r"[\s,]+", args.expected_ids.strip()) if x]
+        cap_check = run_capacity_check(
+            agg, ref=cap_ref, vram_probe=vram_probe, expected_ids=expected_ids,
+            vram_limit_gib=args.vram_limit_gib, vram_delta_bytes=args.vram_delta_bytes)
+        agg["capacity_gate"] = cap_check
     meta = json.loads(args.meta) if args.meta else None
-    md = render_markdown(agg, check=check, meta=meta)
+    md = render_markdown(agg, check=check, meta=meta, cap_check=cap_check)
 
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(agg, ensure_ascii=False, indent=2))
@@ -846,7 +1365,7 @@ def main():
         Path(args.out_md).write_text(md)
     if not args.out_json and not args.out_md:
         print(md)
-    if check and check["verdict"] == "FAIL":
+    if (check and check["verdict"] == "FAIL") or (cap_check and cap_check["verdict"] == "FAIL"):
         return 2
     return 0
 

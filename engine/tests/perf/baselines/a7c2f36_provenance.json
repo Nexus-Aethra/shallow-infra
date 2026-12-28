@@ -1,0 +1,21 @@
+{
+  "baseline": "a7c2f36_fresh_metrics.json",
+  "main_repo": "/home/wpp/shallow-infra",
+  "main_head": "a7c2f360285a9a3200d52290845e7614f2fe26f6",
+  "parent_merge": "Merge pull request #1 (merge of gpu/w7-sync-pipeline); first parent 857d691",
+  "tree_identity": {
+    "command": "git diff --stat 857d691 a7c2f36",
+    "result": "EMPTY (0 diff lines); `git diff 857d691 a7c2f36 | wc -l` = 0",
+    "conclusion": "a7c2f36 tree content byte-identical to 857d691; no production code/configuration change between W9 measurement and a7c2f36."
+  },
+  "worktree": "/home/wpp/si-wt/gpu-audit @ gpu/gpu-audit e4f6aed",
+  "worktree_vs_a7c2f36": "Only engine/tests/perf tooling + docs/reports audit artifacts added; no engine/plugins production source differences.",
+  "reused_evidence": [
+    "docs/reports/perf_runs/20261228_030120_857d691_full/ (7 runs: canonical x3, sweep n1/n8/n32, once)",
+    "docs/reports/perf_runs/vram_probe_20261228_030629/ (1Hz physical VRAM peak 12,182,163,456 B)",
+    "docs/reports/W9_BASELINE_AUDIT_20261228.md"
+  ],
+  "fresh_sanity_suite": null,
+  "fresh_sanity_note": "Filled after the a7c2f36 --capacity-gate suite run (3 canonical + cap_n1/8/20/32/36 + once + n36 probe + MTP D1..4 sweep); see W10 report.",
+  "created": "2026-12-28"
+}
