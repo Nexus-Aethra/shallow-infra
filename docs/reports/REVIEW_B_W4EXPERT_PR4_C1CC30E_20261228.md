@@ -7,11 +7,17 @@
 - **复审时间**：2026-12-28 13:17–13:55 CST；GPU 全程 `flock -w 3600 /home/wpp/si-wt/.gpu_test.lock` 串行，未启动 llama-server，未写其他 worktree，未 push/merge main
 - **证据目录**：`docs/reports/perf_runs/20261228_1317_c1cc30e_b_pr4_review/`（W1–W5 日志+exit、两口径 W5 stats、两套 harness 三门 JSON/MD、静态扫描、PR 快照、卫生快照、驱动日志）
 
+> **【2026-12-28 14:55 更新 · C2 纯拆分 delta 复审完成】** B 已推送纯拆分 commit **`2fbe23ecbcfda14321a8524a0d84637051d20046`**（PR #4 新 HEAD，38 files +28224/−480 为 PR 累计；C2 delta 本身仅 6 files +774/−706）。D 在隔离树 `.review-b2`（detached 已从 `c1cc30e` 移至 `2fbe23e`）完成 delta 复审：**🟢 C2 纯拆分 delta GO（可合并）**——43/43 顶层函数逐字搬移、代码行零增删（新独有 8 行全部为模块注释）、5 个 TU 最大 370 行、include/花括号/源列表/链接完整；W4 500/802 checks、W5 默认与 `SI_W5_EXPERT_ASYNC_DEMAND=1` 两口径均 rc0，计数与 `c1cc30e` 逐项一致，测后卫生回 90,603,520 B/KFD=0/:8080 free。详见 **§11**。
+>
+> **合并状态提醒（14:52 实时 gh + 只读 merge-tree）**：main 已前进至 **`ab515785c5d7a4f15e564ad64e6f17c19345c64f`**（A PR #3 已合并），PR #4 实时 **mergeable=CONFLICTING / mergeStateStatus=DIRTY**；`git merge-tree --write-tree 2fbe23e ab51578` 显示**唯一内容冲突为 `engine/tests/check_w5_stats.py`**（B 的 W9 守恒断言 × A 的 W7 sync 断言，需做并集；C 的 MTP 断言已在 c98d945 基线内），引擎 .cpp/.hpp 无冲突。PR #4 整体仍沿用 §1 的 🟡 CONDITIONAL GO 分期口径：**C2 行数债本次清偿**，C3 合并树联合 W5 集成验证待 B merge main `ab51578` 解冲突后在 GPU 独占下执行。
+
 ---
 
 ## 1. 最终结论
 
 # 🟡 CONDITIONAL GO（阶段 2 增量可合并；**不是异步门 GO**；A2 异步 demand 不得默认翻转）
+
+> **C2 delta（`2fbe23e`）复审结论：🟢 GO —— 纯代码搬移、无行为改动，详见 §11。** 本 §1 的 CONDITIONAL GO 针对 PR #4 整体（C1 存量 P0×2 分期债务 + C3 合并树集成验证）；C2 的 900 行硬上限债已由本次拆分清偿，不改变 C1/C3 条件。
 
 **核心判断**：PR #4 相对基线 `a7c2f36` **未引入任何新的 P0/P1 缺陷**，并净消除 1 个存量 P0（ASYNC-002 `evictSlot` 宿主排空，`7205b43`）；默认配置下 canonical 运行时指标与冻结基线**逐项完全一致**（host_syncs 42589、events 323/140、H2D/D2H 字节、ids/文本 sha 全部相同），证明默认关路径零行为漂移；`SI_W5_EXPERT_ASYNC_DEMAND=1` 口径下 demand 阻塞同步精确下降 4467（=3×1489）、blocking_loads=0、等待 0ms、1489 槽全部 finalize，eviction 宿主排空保持 0，容量门双口径 PASS、VRAM/事件斜率/卫生全过。
 
@@ -313,3 +319,78 @@ SI_W5_EXPERT_ASYNC_DEMAND=1 bash engine/tests/perf/run_perf.sh [同上参数] --
 - 复审 HEAD：`c1cc30e1d898928659a4baa68c853e8fcf6ffbcd`（PR #4，MERGEABLE/CLEAN，13:40 复核）
 - 结论：**🟡 CONDITIONAL GO（阶段 2 增量）**——无本 PR 新增 P0/P1；eviction ASYNC-002 修复与 A2 flag-gated 异步 demand 经独立实测验证有效且默认零漂移；异步门整体仍 FAIL，剩余 P0×2 为 a7c2 存量阶段 3 blocker，须按 C1/C2/C3 处置；P2 行数债与 batch_poll 等 WARN 纳入阶段 3 跟踪。
 - 待办：Main 确认分期口径与 900 行门禁解释；合并 `c98d945` 后做 C+B 检查器联合 W5 集成验证；A PR #3 新 HEAD、E PR #5 最终 HEAD 到达后另行独立复审。
+
+---
+
+## 11. C2 纯拆分 delta 复审（HEAD `2fbe23e`，2026-12-28 14:25–14:55 CST）
+
+> 本节为 B 应 C2 行数债要求推送的纯拆分 commit 增量复审。隔离树 `.review-b2` 已 detached 移至 `2fbe23ecbcfda14321a8524a0d84637051d20046`；证据目录 `docs/reports/perf_runs/20261228_1425_2fbe23e_b_pr4_split_delta/`（下称 **EV_B2**）。
+
+### 11.1 Delta 范围与行数达标
+
+- commit `2fbe23e`「refactor(w9b): split expert_slot_pool.cpp into 5 modules (C2, no behavior change)」**仅 6 files，+774/−706**：`expert_slot_pool.cpp` 由 999 行拆为 5 个 TU，另 `engine/tests/run_w4_tests.sh` +4 行（W4_SRCS 登记新 TU）。无 `.hpp`、无其他源码/构建文件改动（`git show --stat` 核实）。
+- 拆分后行数（`wc -l`，含注释/空行）：
+
+| TU | 行数 | 职责（模块头注释） |
+|---|---:|---|
+| `expert_slot_pool.cpp` | **293** | 核心 `ExpertCache` 生命周期、配置、slot 池与查询 |
+| `expert_slot_pool_load.cpp` | **370** | expert load、completion、poll、async-demand drain、endStep |
+| `expert_slot_map.cpp` | **120** | 双缓冲 slot_map 上传与轮询 |
+| `expert_assignment.cpp` | **151** | token assignment 缓冲与 GpuMoeGroupedArgs 构造 |
+| `expert_slot_stats.cpp` | **129** | slot 内省与遥测聚合 |
+
+最大 370 行，**全部 ≤370，远低于 900 行硬上限**；5 文件合计 1063 行（含拆分后重复的 include/模块头注释，净代码行不增，见 11.2）。
+
+### 11.2 「纯搬移」静态证明（函数级 + 行级多重集）
+
+D 编写 `/tmp/b2_split_audit.py`（输出存档 `EV_B2/split_audit.txt`），对 `c1cc30e:engine/expert_slot_pool.cpp`（999 行旧文件）与 `2fbe23e` 的 5 个新 TU 做两层比对：
+
+1. **顶层函数级**：旧 43 个、新 43 个；**EXACT verbatim 43/43**；`MODIFIED 0`、`ADDED functions not in old: []`、`MISSING in new: []`。「重名」仅为两个 `ExpertCache::ExpertCache` 构造函数（拆分后分处 pool.cpp:27/60，对应默认/带参两个重载）与 const/非 const 两个 `pool()` 重载，均为预期。
+2. **行级多重集**（排除 `#include`、namespace 开闭括号等骨架行）：**旧文件独有代码行 = 0**；新文件独有 8 行，**全部为注释**（4 行 `// Split from expert_slot_pool.cpp (C2 pure file split; no behavior change).` + 4 行模块说明头）。即无任何可执行代码增删改。
+3. **完整性人工核查**：5 个新 TU 各自保留与旧文件相同的 8 个 `#include`；花括号配平（39/52/19/14/14 对，脚本统计）；所有函数仍是同一 `ExpertCache` 类成员（声明未动，无新增自由函数/extern 符号），跨 TU 调用经既有类声明链接。
+4. **构建源列表**：`engine/tests/run_w4_tests.sh:55-59` 的 `W4_SRCS` 已完整登记 5 个 TU（pool/pool_load/slot_map/assignment/slot_stats 逐一在列）；`engine/build_engine.sh:54` 用 `for src in *.cpp` glob 自动收录全部新 TU；全仓无 CMake/Makefile/其他显式源文件列表遗漏（`grep -R expert_slot_pool` 核实）。W4/W5 全部编译链接并运行 rc0，反向证明无遗漏 include、无重复/缺失符号。
+
+### 11.3 当前版静态检查器复扫（含 D 线扫描器修复）
+
+- 复审中发现 D 线检查器 `engine/tests/perf/check_async_blocking.py` 的 ASYNC-001a/ASYNC-007 原硬编码单文件 `expert_slot_pool.cpp`，拆分后会漏报 12 条迁移到新 TU 的 finding；D 已在 **`849ea66`**（gpu/gpu-audit，审核工具修复，非候选内容）改为 `glob("expert_slot_pool*.cpp")` 并追加 `expert_slot_map.cpp/expert_assignment.cpp/expert_slot_stats.cpp`。
+- 修复后对 `2fbe23e` 复扫（`EV_B2/b2split_static_fixed.json/.md`）：**68 条 = P0×2 / P1×52 / P2×14**（按规则 ASYNC-003×50、ASYNC-007×13、ASYNC-001×2、ASYNC-004×2、ASYNC-005×1；与 `c1cc30e` 的 68 条总数/严重度完全相同）。
+- **忽略行号后 finding 语义多重集与 `c1cc30e` 的 `b2_static.json` 完全相等**：13 条仅文件/行号迁移，例如 P0 `issueExpertLoad` → `expert_slot_pool_load.cpp:117`；ASYNC-007 → `expert_slot_pool_load.cpp:145/186/216/243/296/317`、`expert_slot_map.cpp:25/55/65`、`expert_assignment.cpp:38/47`、`expert_slot_pool.cpp:132/145`（含 `applyEnvPolicy` 两处）。无新增、无消失、无严重度变化。
+
+### 11.4 独立实测（隔离树 `.review-b2`，GPU 串行；完整日志 `EV_B2/`）
+
+> 说明：本段三次 GPU 阶段由 B2 驱动串行发起；14:37–14:44 期间与 E PR#5 复审链存在一次并行调度事故，根因与影响边界见 §11.6；**B2 三个阶段的测试体均在候选脚本同一把 `flock` 内串行执行，rc0 结论不受影响**，且测后卫生全部回基线。
+
+| 阶段 | 时间 | rc | 关键结果（D 独立解析 run.log 大 JSON） |
+|---|---|---:|---|
+| W4 | 14:29:11–14:32:32 | **0** | `test_vram_w4_integration: OK (500 checks)`；`test_w7_expert_sync: OK (802 checks)`；`W4_TESTS: ALL PASSED`（与 B 自述 500/802 一致；B 树 predictor_bridge 86 checks vs A/E 树 78，为分支基线差异，非本次 delta） |
+| W5 默认 | 14:32:33–14:38:32 | **0** | canonical：`gpu.host_syncs=42589`、`events_live=323`、H2D `10,093,243,208`、D2H `1,521,224,480`、`expert_cache.h2d_bytes=7,308,361,728`、`runtime.memory.peak_bytes=9,798,181,836`、`gpu.device_bytes_peak=2,442,627,688`；ec demand_hits 4911/loads 1489、prefetch 472/2016、prediction_resident 6675、evictions 11、`evict_async_markers=11`、`host_drained_count=0`、`total_slots=4080`、`global_poll_calls=800`；默认旧路径 demand_miss blocking_loads=1489、wait_ms_total=422.627、steady 531（预期连续性表现）；ids/文本对拍 PASS、`PLUGIN_PATH_HARNESS_PASS ids=16 compute_ops=10860 w4_expert_plans=800 predictor_compared=6080 hits=3469 prefetch_loads=2016 qsa_queries=200 cpu_matvec_calls=0`；`W5_MTP_STATS_OK accepted7/0.70` 且 ids 一致；`W5_TESTS: ALL PASSED`（B 树基线早于 C，无 `W5_MTP_GPU_OK` 标记，属预期） |
+| W5 `SI_W5_EXPERT_ASYNC_DEMAND=1` | 14:38:32–14:44:42 | **0** | canonical：**`host_syncs=38122`**（较默认 −4467 = 3×1489）、`events_live=323`、H2D/D2H/peak/slots 与默认逐项相同；`async_demand_loads=1489`、`async_finalized=1489`、`blocking_loads=0`、`demand_miss_wait_ms=0`、`async_demand_wait_events=4467`（事件等待调用数，非宿主阻塞）、`evict_async_markers=11`、`host_drained_count=0`、eviction host_syncs/polls=0、`expert_broker_batch_poll=518`；ids/文本/插件 harness/MTP stats 同样全 PASS；`W5_TESTS: ALL PASSED` |
+
+- **卫生**：驱动每阶段后快照（`EV_B2/hygiene/`）：`after_w4.txt`、`after_w5_def.txt` 均为 **VRAM 90,603,520 B / KFD `[]` / :8080 free / no-engine**，settle 轮询 1×4s 即回基线；`after_w5_async.txt` 14:44:42 采样 VRAM 90,603,520 B、KFD `[]`、:8080 free（settle 4×4s 回基线）；`99_final.txt` 14:44:55 VRAM/KFD 回基线（其 pgrep 反拍到 E harness 引擎，系 §11.6 快照串扰）。
+- **events 口径澄清**：B 自述「events140」对应 **cleanup 作用域 `cleanup_events_live=140`**（c1cc30e harness 容量门实测的池化/事件基线，见 §5.3 与 A/E 同门结果）；本次 W5 日志 canonical 大 JSON 的 `gpu.events_live=323` 是 runtime 全量存活事件口径，二者不矛盾；纯搬移不改变任一计数，且 W5 内置 `check_w5_stats.py` 全部断言通过。
+
+### 11.5 与 B 自述及 PR body 的一致性
+
+- B 自测「W4 500/802、W5 默认 ALL PASSED（host_syncs=42589/evict marker11/drained0/events140/ids）、ASYNC_DEMAND=1 ALL PASSED（host_syncs=38122/demand wait0/events140）、VRAM 90,603,520/KFD=0/:8080 空闲」经 D 独立复跑**全部属实**（events140 口径见 11.4 澄清）。
+- PR body 已更正 P1×52 措辞（51 条 A 线 qwen4 文件 + 1 条 `qwen4_expert_cache.cpp:18`）与行数项；D 复核当前 PR body 与 §7.4 指出的差异已消除。
+- C2 delta 未改任何测试断言、未改统计 schema、未改构建脚本除 W4_SRCS 外的内容；无新增二进制/产物入库。
+
+### 11.6 并行调度事故与卫生假阴性的如实记录（含整改）
+
+- **事故**：14:37:49–14:44:07 E PR#5 的 W5 与本 B2 链在同一台 MI50 上被 D 并行驱动。E W5 功能门全过但脚本 rc=1：卫生段单次 `rocm-smi` VRAM 采样 **5,473,435,648 B** 超阈值，且 `--showpids` 报 `foreign KFD PID 603971`（INFO 不置 rc，rc1  solely 来自 VRAM 阈值）。
+- **根因（代码级，已定位）**：`engine/tests/run_w5_tests.sh` 的 `flock -w 3600 "$LOCK" bash -c '...'` 只包裹 **99–169 行测试体**；**171–227 行 hygiene（VRAM 阈值采样、`--showpids` foreign 分类、:8080/残留进程检查）在 flock 闭合引号（169 行）之外**。E 测试体结束即放锁，B2 async 随即获锁启动引擎（PID 603971），E 锁外卫生段恰在 B2 引擎分配/存活窗口采样，形成 foreign PID 与 VRAM 假超标。B2 驱动在锁外的卫生快照也反拍到 E harness 的 canonical 引擎（`after_w5_async.txt` 中 PID 604311/604312、`99_final.txt` 中 604463），属同一竞态的双向快照串扰；**两条链的 GPU 测试体均被同一把锁串行，无引擎并发计算，B2 三阶段 rc0 与 E 功能门结论有效**。
+- **整改（执行 Main 14:48 指令）**：① D 线此后所有 review GPU 作业全局串行，同一时刻只跑一个 worktree 的 engine/测试，**外层 `flock -w 3600 /home/wpp/si-wt/.gpu_test.lock` 包住整个候选脚本（含卫生段）**，不再并行启动 E/B 或多测试脚本；② 实测 Linux 下外层 flock 与候选脚本内层 flock 对同一文件、经独立 open file description 会**互斥自锁**（`flock -w 2` 嵌套实验 inner rc=1 超时），故采用 `/tmp` 副本仅移除内层 `flock ... bash -c '` 包装行（测试体原样保留）、由外层 flock 持锁运行，副本与原脚本 `diff` 归档 EV；③ 不杀其他 agent（`config-clean` worktree 另有 E 线 PM3 链在跑，PID 604780 等，只读观察，待其结束）；④ 每阶段后确认 VRAM 90,603,520 B 量级、KFD `[]`、:8080 free、无残留 engine、锁释放；不启 llama-server。
+- 该 hygiene 锁范围缺陷属**测试脚本编排问题（P3，非产品代码缺陷）**：建议后续把 171–227 行卫生段移入 flock 体内（或在卫生段前重新取锁），从根上消除跨链卫生误报；D 可在阶段 3 测试硬化时提交修复建议（不在 B PR 范围内夹带）。
+
+### 11.7 合并状态、冲突预演与 C3 集成
+
+- 14:52 `gh pr view 4`：HEAD 仍为 `2fbe23e`，`mergeable=CONFLICTING`、`mergeStateStatus=DIRTY`（main 已合入 A PR#3 `ab51578`）。
+- 只读 `git merge-tree --write-tree --name-only 2fbe23e ab51578`（rc=1）：**唯一内容冲突 `engine/tests/check_w5_stats.py`**——B 的 W9 守恒/async 生命周期断言与 A 的 W7 sync 断言（`SI_W7_SYNC`/`W7_SYNC_OK` 统计）需做并集；C 的 MTP 断言已在 `c98d945` 基线中。`engine/qwen4_moe.cpp` 等 A 改动文件与 B 的 `expert_slot_pool*` 拆分**无内容冲突**（不同文件，自动合并）。
+- 建议 B 侧操作：merge main `ab51578` → 手工合并 `check_w5_stats.py` 两组断言（保持各自断言不弱化）→ 独占 GPU 跑合并树完整 W5（默认 + `SI_W5_EXPERT_ASYNC_DEMAND=1`，并确认 A 的 W7 口径在合并树可用），即原 C3 集成验证；D 可应 Main 要求对集成结果做独立复审。
+
+### 11.8 C2 delta 复审签署
+
+- 复审人：D 线独立审核 agent `s_000qvVYVupk`；复审 HEAD `2fbe23ecbcfda14321a8524a0d84637051d20046`（PR #4 新 HEAD）。
+- **结论：🟢 GO（C2 纯拆分 delta 可合并）**——纯搬移证明充分（43/43 逐字、代码行零增删）、行数债清偿、源列表/链接完整、静态语义多重集不变、W4/W5 双口径独立复测全 rc0 且计数零漂移、测后卫生回基线。
+- **PR #4 整体结论不变**：仍为 §1 的 **🟡 CONDITIONAL GO**——C1 存量 P0×2（`expert_slot_pool_load.cpp:117` ASYNC-001、`expert_cache.cpp:116/144` ASYNC-001/002，行号随拆分迁移）属阶段 3 清零项，不得默认翻转 `SI_W5_EXPERT_ASYNC_DEMAND`；C2 已闭环；C3 合并 `ab51578` 后集成 W5 为合并前置验证（唯一冲突 `check_w5_stats.py` 并集）。
+- 测后状态（14:55）：D 自有 `.review-b2` 树无残留 engine；GPU 基线 90,603,520 B / KFD `[]` / :8080 free；D 未 push、未 merge main、未改其他 worktree。

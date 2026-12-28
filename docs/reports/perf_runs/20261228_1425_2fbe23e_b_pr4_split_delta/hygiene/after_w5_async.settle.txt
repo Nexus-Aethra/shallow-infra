@@ -1,0 +1,1 @@
+settled after 4x4s: vram=90603520 kfd=0

@@ -1,0 +1,5 @@
+2026-12-28 14:44:55
+GPU[0]		: VRAM Total Used Memory (B): 90603520
+KFD: []
+:8080 free
+604463 timeout --signal=TERM --kill-after=15s 900s /home/wpp/si-wt/gpu-audit/.review-e/build/shallow-infra-engine --model-dir /home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL --ids 760,6511,314,9338,369 --max-tokens 16 --temp 0 --verbose --gpu --stats-out /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/harness/canonical_t16_r2/stats.json

@@ -1,0 +1,16 @@
+OLD functions: 43
+NEW functions: 43
+EXACT verbatim: 43/43
+MISSING in new: []
+DUPLICATE names: [('ExpertCache::ExpertCache', [('engine/expert_slot_pool.cpp', 27), ('engine/expert_slot_pool.cpp', 60)]), ('ExpertCache::ExpertCache', [('engine/expert_slot_pool.cpp', 27), ('engine/expert_slot_pool.cpp', 60)]), ('ExpertCache::pool', [('engine/expert_slot_pool.cpp', 252), ('engine/expert_slot_pool.cpp', 256)]), ('ExpertCache::pool', [('engine/expert_slot_pool.cpp', 252), ('engine/expert_slot_pool.cpp', 256)])]
+MODIFIED (0):
+ADDED functions not in old: []
+
+=== LINE MULTISET (code lines, excludes includes/namespace braces) ===
+lines only in OLD: 0
+lines only in NEW: 8
+  x1: // W4 ExpertCache module: expert load, completion, poll, async-demand drain and endStep
+  x4: // Split from expert_slot_pool.cpp (C2 pure file split; no behavior change).
+  x1: // W4 ExpertCache module: double-buffered slot_map uploads and polling
+  x1: // W4 ExpertCache module: token assignment buffers and GpuMoeGroupedArgs construction
+  x1: // W4 ExpertCache module: slot introspection and telemetry aggregation
