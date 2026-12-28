@@ -28,6 +28,7 @@
 #   --mtp-sweep "1,2,3,4" one t16 run per draft depth D (labels mtp_d<D>_t16)
 #   --capacity-gate      3 canonical + cap_n1/8/20/32/36 slope series + once +
 #                        1Hz physical VRAM probe at n36; emits both gates
+#                        (override N list with --cap-ns 1,8,20,32,36,40)
 #   --check REF.json     legacy w6 threshold gate (DEFAULT_THRESHOLDS, unchanged)
 #   --capacity-check R   capacity-aware gate vs same-capacity reference aggregate
 #
@@ -90,6 +91,7 @@ while [ $# -gt 0 ]; do
     --no-probe) DO_PROBE=0; shift ;;
     --probe-n) PROBE_N="$2"; shift 2 ;;
     --sweep-ns) SWEEP_NS="$2"; shift 2 ;;
+    --cap-ns) CAP_SWEEP_NS="$2"; shift 2 ;;
     --mtp)
       # Accept bare `--mtp` (D=1) or `--mtp D`.
       if [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; then MTP_D="$2"; shift 2; else MTP_D=1; shift; fi ;;
@@ -115,6 +117,12 @@ if [ "$MTP_D" -gt 0 ] || [ -n "$MTP_SWEEP" ]; then
 fi
 if [ "$MTP_D" -gt 0 ] || { [ -n "$MTP_SWEEP" ] && [ "$CAP_GATE" != "1" ]; }; then
   DO_ONCE=0
+fi
+# Report meta mode must reflect the actual invocation (capacity-gate keeps
+# priority when combined with an MTP sweep).
+if [ "$CAP_GATE" != "1" ]; then
+  if [ -n "$MTP_SWEEP" ]; then MODE="mtp-sweep";
+  elif [ "$MTP_D" -gt 0 ]; then MODE="mtp"; fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -426,16 +434,18 @@ log "metrics: $OUT_ROOT/metrics.json"
 "$PY" - "$OUT_ROOT" <<'PY' || true
 import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
-for name in ("gate_old_w6.json", "gate_capacity.json"):
-    p = d / name
-    rc = 0
-    if p.exists():
-        g = json.loads(p.read_text())
-        rc = 2 if g and g.get("verdict") == "FAIL" else 0
-    (d / name.replace(".json", ".exit")).write_text(str(rc))
-print("[perf] gate exits: old_w6=%s capacity=%s" % (
-    (d/"gate_old_w6.exit").read_text().strip(),
-    (d/"gate_capacity.exit").read_text().strip()))
+status = {}
+for name in ("gate_old_w6", "gate_capacity"):
+    p = d / f"{name}.json"
+    if not p.exists():
+        status[name] = "skipped"
+        continue
+    g = json.loads(p.read_text())
+    rc = 2 if g and g.get("verdict") == "FAIL" else 0
+    (d / f"{name}.exit").write_text(str(rc))
+    status[name] = f"{g.get('verdict') if g else 'null'}(exit={rc})"
+print("[perf] gate status: old_w6=%s capacity=%s" % (
+    status.get("gate_old_w6", "skipped"), status.get("gate_capacity", "skipped")))
 PY
 echo "$ENGINE_FAIL" > "$OUT_ROOT/suite.exit"
 

@@ -773,6 +773,12 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
         for k, v in rows:
             lines.append(f"| {k} | {v} |")
         lines.append("")
+    else:
+        lines.append("## 1. 摘要（canonical 16-token，多轮中位数）")
+        lines.append("")
+        lines.append("本套件无 `canonical_t16` 组（例如纯 `--mtp-sweep` 套件）；"
+                     "请见 §2 分组明细与 §6 MTP D sweep。")
+        lines.append("")
 
     lines.append("## 2. 分组明细（含 sweep / once）")
     lines.append("")
@@ -811,6 +817,11 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
                 ids=" ".join(map(str, (r.get("generated_ids") or [])[:8])) + ("…" if len(r.get("generated_ids") or []) > 8 else ""),
             ))
         lines.append("")
+    else:
+        lines.append("## 3. canonical 每轮原始值")
+        lines.append("")
+        lines.append("本套件无 canonical 组。")
+        lines.append("")
 
     # Pool buckets
     if canon and canon["runs"]:
@@ -823,10 +834,15 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
             for k, b in sorted(buckets.items(), key=lambda kv: -kv[1]["capacity_bytes"]):
                 lines.append(f"| {k} | {b['pools']} | {fmt_bytes(b['capacity_bytes'])} | {b['live_leases']} |")
             lines.append("")
+    else:
+        lines.append("## 4. VRAM 池分桶（canonical 首轮，容量口径）")
+        lines.append("")
+        lines.append("本套件无 canonical 组，无池分桶。")
+        lines.append("")
 
     # Regression
     if check:
-        lines.append("## 5. 回归门（vs 参考基线）")
+        lines.append("## 5. 回归门（vs 参考基线，旧 w6 DEFAULT_THRESHOLDS）")
         lines.append("")
         lines.append("| 指标 | 参考 | 当前中位 | 变化 | 阈值 | 判定 |")
         lines.append("|---|---:|---:|---:|---:|:--:|")
@@ -835,12 +851,17 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
         lines.append("")
         lines.append(f"**总体结论: {check['verdict']}**")
         lines.append("")
+    else:
+        lines.append("## 5. 回归门（vs 参考基线，旧 w6 DEFAULT_THRESHOLDS）")
+        lines.append("")
+        lines.append("本套件未传 `--check`，未运行旧 w6 门；旧门阈值保持冻结，见容量门 §7 与 `gate_old_w6.*`。")
+        lines.append("")
 
     # MTP D-sweep section
     mtp_groups = agg.get("mtp_groups") or {}
+    lines.append("## 6. MTP 投机解码 D sweep（--mtp D）")
+    lines.append("")
     if mtp_groups:
-        lines.append("## 6. MTP 投机解码 D sweep（--mtp D）")
-        lines.append("")
         lines.append("| D | groups | rounds | proposed | accepted | rate | mtp_ms | target_ms | wall_ms | gen tok/s | COW pages/begins/rollbacks | events cleanup | ids 一致 |")
         lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|:--:|")
         for d in sorted(mtp_groups):
@@ -864,6 +885,9 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
                      "target_ms 为权威 trunk 校验/提交，mtp_ms 为 blk.40 draft 前向。"
                      "投机解码目标权威，正常情况下各 D 的生成 ids 应与非 MTP greedy 完全一致。")
         lines.append("")
+    else:
+        lines.append("本套件未运行 MTP（无 `--mtp` / `--mtp-sweep`）。")
+        lines.append("")
 
     # Capacity-aware gate section
     if cap_check:
@@ -874,7 +898,10 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
         lines.append("| 检查 | 当前 | 阈值/参考 | 判定 | 备注 |")
         lines.append("|---|---|---|:--:|---|")
         for row in cap_check["rows"]:
-            lines.append("| {name} | {cur} | {threshold} | **{verdict}** | {detail} |".format(**row))
+            lines.append("| {name} | {cur} | {threshold} | **{verdict}** | {detail} |".format(
+                name=_mdcell(row.get("name", "")), cur=_mdcell(row.get("cur", "")),
+                threshold=_mdcell(row.get("threshold", "")),
+                verdict=_mdcell(row.get("verdict", "")), detail=_mdcell(row.get("detail", ""))))
         lines.append("")
         if cap_check.get("warnings"):
             lines.append("**WARN 项（不阻断，需人工确认）：**")
@@ -904,6 +931,12 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
                          f"结构总顶 {ceil['ceiling_leases']}；"
                          f"实测峰值 {ceil['max_cleanup_leases']}@n{ceil['max_at_n']}。")
             lines.append("")
+    else:
+        lines.append("## 7. 容量感知门（capacity gate，102 槽容量口径）")
+        lines.append("")
+        lines.append("本套件未传 `--capacity-check`（纯 MTP sweep 或旧套件）；"
+                     "容量门结论见 `gate_capacity.{json,md}` 与 W10 报告。")
+        lines.append("")
 
     lines.append("## 8. 复现")
     lines.append("")
@@ -1076,7 +1109,7 @@ def run_capacity_check(agg, ref=None, vram_probe=None, expected_ids=None,
             slope is not None and abs(slope) <= cfg["events_slope_abs_per_token"])
         add("cleanup events_live 斜率≈0 (W7-03)",
             f"range={spread}, slope={slope:+.4f}/tok, values={ys}",
-            f"range≤{cfg['events_range_tol']}, |slope|≤{cfg['events_slope_abs_per_token']}",
+            f"range≤{cfg['events_range_tol']}, abs(slope)≤{cfg['events_slope_abs_per_token']}",
             "PASS" if ok else "FAIL",
             detail="恒定 140 = 池化/事件基线；随 N 线性增长即 event 泄漏回归")
     else:
@@ -1254,6 +1287,10 @@ def run_capacity_check(agg, ref=None, vram_probe=None, expected_ids=None,
             "vram_probe": vram_probe, "config": cfg}
 
 
+def _mdcell(x):
+    return str("" if x is None else x).replace("|", "\\|").replace("\n", "<br>")
+
+
 def gate_to_md(title, gate):
     if not gate:
         return f"# {title}\n\n（未运行该门）\n"
@@ -1262,10 +1299,10 @@ def gate_to_md(title, gate):
         lines += ["| 检查 | 当前 | 阈值/参考 | 判定 | 备注 |", "|---|---|---|:--:|---|"]
         for row in gate["rows"]:
             lines.append("| {name} | {cur} | {threshold} | **{verdict}** | {detail} |".format(
-                name=row.get("name", ""), cur=row.get("cur", ""),
-                threshold=row.get("threshold", row.get("thr", "")),
-                verdict=row.get("verdict", ""),
-                detail=row.get("detail", row.get("delta", ""))))
+                name=_mdcell(row.get("name", "")), cur=_mdcell(row.get("cur", "")),
+                threshold=_mdcell(row.get("threshold", row.get("thr", ""))),
+                verdict=_mdcell(row.get("verdict", "")),
+                detail=_mdcell(row.get("detail", row.get("delta", "")))))
         lines.append("")
     for w in gate.get("warnings") or []:
         lines += [f"WARN: {w}", ""]
@@ -1298,13 +1335,20 @@ def main():
         outdir.mkdir(parents=True, exist_ok=True)
         old = agg.get("regression")
         cap = agg.get("capacity_gate")
-        (outdir / "gate_old_w6.json").write_text(
-            json.dumps(old, ensure_ascii=False, indent=2) if old else "null")
-        (outdir / "gate_capacity.json").write_text(
-            json.dumps(cap, ensure_ascii=False, indent=2) if cap else "null")
-        (outdir / "gate_old_w6.md").write_text(gate_to_md("旧 w6 性能门（DEFAULT_THRESHOLDS，阈值未改）", old))
-        (outdir / "gate_capacity.md").write_text(gate_to_md("容量感知门（capacity gate，102 槽口径）", cap))
-        print(f"gates extracted to {outdir}")
+        written = []
+        # Only emit artifacts for gates that actually ran; a pure MTP sweep
+        # suite has neither and must not leave misleading "null" gate files.
+        if old is not None:
+            (outdir / "gate_old_w6.json").write_text(json.dumps(old, ensure_ascii=False, indent=2))
+            (outdir / "gate_old_w6.md").write_text(
+                gate_to_md("旧 w6 性能门（DEFAULT_THRESHOLDS，阈值未改）", old))
+            written.append("gate_old_w6")
+        if cap is not None:
+            (outdir / "gate_capacity.json").write_text(json.dumps(cap, ensure_ascii=False, indent=2))
+            (outdir / "gate_capacity.md").write_text(
+                gate_to_md("容量感知门（capacity gate，102 槽口径）", cap))
+            written.append("gate_capacity")
+        print(f"gates extracted to {outdir}: {', '.join(written) if written else '(none ran)'}")
         return 0
 
     runs = []
