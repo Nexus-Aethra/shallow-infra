@@ -88,10 +88,14 @@ struct GpuHandle {
     // map keeps live-lease accounting (events_live); pooled handles are parked
     // here between leases and are NOT counted live.
     std::vector<void *> event_pool;
-    // Hip handles that a compute-stream wait was enqueued against.  Such an
-    // event is never recycled (a pending wait may still reference the handle);
-    // it is destroyed on release.  Copy-only events are safe to pool once done.
-    std::unordered_set<void *> compute_waited;
+    // Hip handles that were used as a stream-wait dependency in EITHER
+    // direction (compute stream waited on a copy event, or copy stream waited
+    // on a compute marker).  Such an event is never recycled: a pending stream
+    // wait may still reference the handle and re-recording it could race the
+    // wait.  It is destroyed on release (runtime defers destruction until the
+    // stream is done).  Events that were only recorded and host-synced/queried
+    // (the batched D2H download events) are safe to pool once complete.
+    std::unordered_set<void *> stream_waited;
     uint64_t events_created_total = 0;
     uint64_t events_reused_total = 0;
     // W7-01: host_syncs split by GpuSyncReason (index matches enum).
@@ -230,7 +234,7 @@ void gpu_destroy(GpuHandle * h) {
 
     for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
     h->events.clear();
-    h->compute_waited.clear();
+    h->stream_waited.clear();
     // Streams are drained above, so every parked (completed) pool event is
     // safe to destroy.
     for (void * ev : h->event_pool) (void)si_hip_gfx906_event_destroy(ev);
@@ -455,7 +459,7 @@ bool gpu_event_wait_compute(GpuHandle * h, uint64_t ev) {
     if (it == h->events.end()) return false;
     if (si_hip_gfx906_stream_wait_event(h->compute_stream, it->second) != 0)
         return false;
-    h->compute_waited.insert(it->second);
+    h->stream_waited.insert(it->second);
     return true;
 }
 
@@ -463,7 +467,13 @@ bool gpu_event_wait_copy(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0 || !h->copy_stream) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    return si_hip_gfx906_stream_wait_event(h->copy_stream, it->second) == 0;
+    if (si_hip_gfx906_stream_wait_event(h->copy_stream, it->second) != 0)
+        return false;
+    // A copy-stream wait (e.g. downloadSync ordering the D2H after a compute
+    // marker, or the Stage-3 fenced slot_map flush) also references the handle;
+    // never recycle it while that dependency may be pending.
+    h->stream_waited.insert(it->second);
+    return true;
 }
 
 bool gpu_event_ready(GpuHandle * h, uint64_t ev) {
@@ -488,13 +498,15 @@ void gpu_event_release(GpuHandle * h, uint64_t ev) {
     void * hip_ev = it->second;
     h->events.erase(it);
     h->stats.events_live = h->events.size();
-    const bool was_compute_waited = h->compute_waited.erase(hip_ev) > 0;
-    // W7-01: recycle only a completed, copy-only handle.  An in-flight event is
-    // destroyed (hipEventDestroy is deferred by the runtime); an event that a
-    // compute-stream wait references is never pooled to avoid re-record racing
-    // the pending wait.  Copy-stream waits are drained by the boundary sync
-    // before these events are released.
-    if (!was_compute_waited && si_hip_gfx906_event_query(hip_ev) == 1) {
+    const bool was_stream_waited = h->stream_waited.erase(hip_ev) > 0;
+    // W7-01: recycle only a completed handle that no stream wait references.
+    // An in-flight event is destroyed (hipEventDestroy is deferred by the
+    // runtime); an event used as a compute- or copy-stream wait dependency is
+    // never pooled, to avoid re-recording it while a pending wait may still
+    // reference the handle.  The batched D2H download events are only recorded
+    // and host-observed (stream FIFO completion via the final event), so they
+    // remain pool candidates once query()==1.
+    if (!was_stream_waited && si_hip_gfx906_event_query(hip_ev) == 1) {
         h->event_pool.push_back(hip_ev);
     } else {
         (void)si_hip_gfx906_event_destroy(hip_ev);

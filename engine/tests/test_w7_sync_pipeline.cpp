@@ -1,6 +1,6 @@
 // W7-01 unit test — unified async sync pipeline:
 //   * pooled event reuse (bounded creates, no live-map growth after release)
-//   * compute-waited events are never recycled (pending-wait safety)
+//   * stream-waited events (compute OR copy dependency) are never recycled
 //   * host-sync reason classification + nested-scope innermost-wins
 //   * GpuSyncPipeline token generation, non-blocking waits, fail-closed fallback
 //   * SI_W7_SYNC=0 rollback switch
@@ -73,6 +73,22 @@ int main() {
         gpu_event_release(h, e);
     }
     CHECK(gpu_event_pool_free(h) == free_before - 1);
+    CHECK(gpu_stats(h, &st) && st.events_live == 0);
+
+    // ---- T2b: a copy-stream-waited event is also destroyed, never pooled --
+    // downloadSync markers (and the Stage-3 fenced slot_map flush) make the
+    // copy stream wait on a compute event; that dependency must pin the handle
+    // exactly like a compute-stream wait, so it is not recycled.
+    const uint64_t free_before_c = gpu_event_pool_free(h);
+    CHECK(free_before_c >= 1);
+    {
+        const uint64_t e = gpu_compute_marker(h);
+        CHECK(e != 0);
+        CHECK(gpu_event_wait_copy(h, e));
+        CHECK(gpu_event_sync(h, e));
+        gpu_event_release(h, e);
+    }
+    CHECK(gpu_event_pool_free(h) == free_before_c - 1);
     CHECK(gpu_stats(h, &st) && st.events_live == 0);
 
     // ---- T3: reason classification, innermost scope wins --------------------
