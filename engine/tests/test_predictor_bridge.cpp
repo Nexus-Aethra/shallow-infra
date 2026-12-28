@@ -150,6 +150,34 @@ void test_topk_host_probs() {
     W4_CHECK(top[0] == 0 && top[1] == 1 && top[2] == 2);
 }
 
+// W9 admission: min_confidence trims low-probability candidates before
+// publication while preserving rank order and the async/non-blocking path.
+void test_min_confidence_filter() {
+    PredictorConfig cfg = makeCfg(32, 3);
+    cfg.min_confidence = 0.5;
+    PredictorBridge br(cfg, nullptr);
+    br.setProbabilityPredictor(std::make_unique<TopKArgmaxPredictor>(3));
+
+    auto p = probsWithPeak(7, 0.9f); // top-3: 7(0.9), 0(0.01), 1(0.01)
+    W4_CHECK(br.submitHostProbs(1, 0, p.data(), 12) != 0);
+    br.runOnce();
+
+    std::vector<uint16_t> top;
+    W4_CHECK(br.latestLayer(0, top));
+    W4_CHECK_EQ(top.size(), size_t(1));
+    W4_CHECK_EQ(top[0], uint16_t(7));
+    W4_CHECK_EQ(br.stats().confidence_filtered, uint64_t(2));
+
+    // Default (threshold 0) keeps the full top-k.
+    PredictorBridge br2(makeCfg(32, 3), nullptr);
+    br2.setProbabilityPredictor(std::make_unique<TopKArgmaxPredictor>(3));
+    br2.submitHostProbs(1, 0, p.data(), 12);
+    br2.runOnce();
+    W4_CHECK(br2.latestLayer(0, top));
+    W4_CHECK_EQ(top.size(), size_t(3));
+    W4_CHECK_EQ(br2.stats().confidence_filtered, uint64_t(0));
+}
+
 void test_async_and_f16() {
     std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
     PredictorBridge br(makeCfg(), be);
@@ -398,6 +426,7 @@ int main(int argc, char ** argv) {
     (void)argc;
     (void)argv;
     test_topk_host_probs();
+    test_min_confidence_filter();
     test_async_and_f16();
     test_async_event_gate_orders_consumption();
     test_destructor_drains_pending_d2h();

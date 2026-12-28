@@ -3,6 +3,7 @@
 #include "expert_cache.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -24,6 +25,54 @@ int ExpertCache::findFreeSlot(const LayerPool & p) const {
             p.slots[static_cast<size_t>(i)].expert < 0)
             return i;
     return -1;
+}
+
+int ExpertCache::countFreeSlots(const LayerPool & p) const {
+    int n = 0;
+    for (const ESlot & s : p.slots)
+        if (s.state == ExpertSlotState::Free && s.expert < 0) ++n;
+    return n;
+}
+
+// W9-09 forward-boundary detection.  poll(il) and planLayer(il) are both called
+// once per MoE layer in ascending id order, with poll immediately before plan
+// for the same layer.  A wrap edge is observed when the first (minimum) MoE
+// layer is seen again after a higher layer was seen; feeding both call sites
+// through one observer makes the edge idempotent for the poll+plan pair.
+void ExpertCache::observeLayerCall(int layer) {
+    if (layer == first_layer_id_) {
+        if (saw_higher_layer_) {
+            onForwardWrap();
+            saw_higher_layer_ = false;
+        }
+    } else if (layer > first_layer_id_) {
+        saw_higher_layer_ = true;
+    }
+    last_observed_layer_ = layer;
+}
+
+void ExpertCache::onForwardWrap() {
+    ++forward_boundaries_;
+    // W9-02: the global broker sweep may run once for the new forward.
+    global_poll_done_this_forward_ = false;
+    if (!phase_explicit_ && cfg_.prefill_steps > 0) {
+        // forward index of the new forward equals forward_boundaries_ (the
+        // first forward has index 0 and is prefill when prefill_steps > 0).
+        prefill_mode_ =
+            forward_boundaries_ < static_cast<uint64_t>(cfg_.prefill_steps);
+    }
+}
+
+void ExpertCache::setPrefillMode(bool is_prefill) {
+    phase_explicit_ = true;
+    prefill_mode_ = is_prefill;
+}
+
+void ExpertCache::noteForwardBoundary(bool is_prefill) {
+    ++forward_boundaries_;
+    global_poll_done_this_forward_ = false;
+    phase_explicit_ = true;
+    prefill_mode_ = is_prefill;
 }
 
 int ExpertCache::chooseVictim(LayerPool & p, const std::vector<uint16_t> & current,
@@ -70,6 +119,10 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     LayerPool * p = pool(layer);
     if (!p) throw std::invalid_argument("ExpertCache: unknown layer " + std::to_string(layer));
 
+    observeLayerCall(layer);
+    if (prefill_mode_) ++prefill_plans_;
+    else ++decode_plans_;
+
     ++step_;
     const uint64_t step = step_;
     const std::vector<uint16_t> cur = dedup(current_in);
@@ -99,37 +152,43 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         for (uint64_t ev : vs.events) be_->eventRelease(ev);
         vs.events.clear();
         // VRAM mode: the host expert tier is canonical, so an evicted GPU
-        // slot is dropped (no writeback).  Cross-stream fence: the compute
-        // stream may still be running the MoE kernels that read these weights.
-        // Record a compute marker and make the copy stream wait for it before
-        // the replacement H2D overwrites the slot; fence-gate the lease
-        // releases with the same marker.  The slot is re-acquired immediately
-        // by the load issued below, so drain the marker at this planning
-        // boundary before re-acquiring (demand loads already host-drain their
-        // H2D; this is one boundary wait per eviction, not a per-token sync).
+        // slot is dropped (no writeback).
+        //
+        // Stage 3 ASYNC-002 deferred generation reclamation.  The three
+        // FixedSlot leases stay bound to this stable cache slot for the
+        // slot's lifetime: issueExpertLoad reuses non-zero lease ids and its
+        // pointer-offset check proves the manager slot index equals the B
+        // slot index.  Eviction therefore never releases/re-acquires through
+        // the allocator, so no fence-gated poll_reap() is needed before the
+        // immediate same-slot reload.
+        //
+        // The GPU hazard is closed purely by stream ordering: record a
+        // compute marker and enqueue a copy-stream wait; the replacement H2D
+        // issued below is FIFO-after that wait on the same copy stream and
+        // cannot overwrite weights the previous generation's MoE kernels may
+        // still be reading.  The marker host handle is released once the wait
+        // is enqueued; the copy stream retains the event until the wait
+        // completes (same pattern as page_manager.cpp LRU eviction).
+        //
+        // Fail closed: without a marker/wait primitive we must not overwrite
+        // the slot.  There is deliberately no host eventSync/poll fallback on
+        // this hot path; a backend that cannot enqueue the wait is fatal.
         if (broker_.vram()) {
             const uint64_t compute_fence = be_->computeMarker();
-            if (compute_fence && !be_->eventWaitCopy(compute_fence)) {
-                // Fail closed: if the copy stream cannot be ordered behind the
-                // compute marker, drain on the host instead of overwriting a
-                // slot the kernel may still be reading (W7-08).
-                if (!be_->eventSync(compute_fence))
-                    throw std::runtime_error(
-                        "ExpertCache: eviction compute fence wait failed");
+            if (compute_fence == 0 || !be_->eventWaitCopy(compute_fence)) {
+                throw std::runtime_error(
+                    "ExpertCache: eviction compute fence enqueue failed at layer " +
+                    std::to_string(p->layer) + " slot " + std::to_string(slot));
             }
+            // Normalize lease residency to Ready so the reload's beginLoad()
+            // (Ready|Reserved -> Loading) is accepted.  This is a non-blocking
+            // ledger transition only; leases are retained, so there is no
+            // retire/reap and no broker sweep at this planning boundary.
             broker_.deactivate(vs.lease_gate);
             broker_.deactivate(vs.lease_up);
             broker_.deactivate(vs.lease_down);
-            broker_.releaseSlot(vs.lease_gate, compute_fence);
-            broker_.releaseSlot(vs.lease_up, compute_fence);
-            broker_.releaseSlot(vs.lease_down, compute_fence);
-            broker_.poll();
-            if (compute_fence) {
-                if (!be_->eventReady(compute_fence)) be_->eventSync(compute_fence);
-                broker_.poll(); // reap the fence-ready leases so hint alloc succeeds
-                be_->eventRelease(compute_fence);
-            }
-            vs.lease_gate = vs.lease_up = vs.lease_down = 0;
+            be_->eventRelease(compute_fence);
+            ++p->stats.evict_async_markers;
         }
     };
 
@@ -139,25 +198,56 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         if (it != p->resident.end()) {
             const int slot = it->second;
             ESlot & s = p->slots[static_cast<size_t>(slot)];
+            // Strict prefetch lifecycle hit: this resident generation was loaded
+            // by the prefetch path (demand==false) and is now consumed by demand.
+            // Count once, then flip provenance so later demand admissions of the
+            // same resident expert are plain demand_hits only.
+            const bool was_prefetch_origin = !s.demand;
+            if (s.state == ExpertSlotState::Loading && cfg_.async_demand_loads) {
+                // W9-B/A2: do not host-drain a loading resident (prefetch copy
+                // or an earlier async demand).  Arm the step-owned async-demand
+                // lifecycle; waitForCompute() at the end of this planLayer
+                // enqueues the compute-stream wait and endStep()/
+                // drainDemandLoads() finalizes after the compute fence.
+                s.pins = 1;
+                s.demand = true;
+                s.demand_async = true;
+                s.compute_wait_armed = false;
+                s.last_used_step = step;
+                if (was_prefetch_origin) {
+                    ++p->stats.prefetch_hits;
+                    ++plan.prefetch_hits;
+                }
+                ++p->stats.demand_hits;
+                ++plan.demand_hits;
+                plan.current_slots.push_back(slot);
+                continue;
+            }
             if (s.state == ExpertSlotState::Loading) {
+                // Legacy pin-drain (ASYNC-001b); the async mode branch above
+                // skips this host block entirely.  D async/v1 timing.
+                const bool steady = inSteadyState();
+                const auto drain_t0 = std::chrono::steady_clock::now();
                 for (uint64_t ev : s.events) {
                     be_->eventSync(ev);
+                    ++p->stats.demand_pin_drain_syncs;
                     be_->eventRelease(ev);
                 }
                 s.events.clear();
                 broker_.poll();
+                const uint64_t drain_ns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - drain_t0).count());
+                p->stats.demand_pin_drain_wait_ns += drain_ns;
+                recordDemandWait(p->stats, drain_ns, steady);
             }
             if (broker_.vram()) {
                 broker_.activate(s.lease_gate);
                 broker_.activate(s.lease_up);
                 broker_.activate(s.lease_down);
             }
-            // Strict prefetch lifecycle hit: this resident generation was loaded
-            // by the prefetch path (demand==false) and is now consumed by demand.
-            // Count once, then flip provenance so later demand admissions of the
-            // same resident expert are plain demand_hits only.  This covers a
-            // prefetch load that is still Loading and drained just above.
-            if (!s.demand) {
+            // This covers a prefetch load that is still Loading and drained above.
+            if (was_prefetch_origin) {
                 ++p->stats.prefetch_hits;
                 ++plan.prefetch_hits;
             }
@@ -197,8 +287,29 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     // 2) Prefetch path: predicted experts outside the current working set.
     // Demand admission has priority under slot pressure; prefetch may use free
     // slots or evict only victims allowed by the prediction protection policy.
+    //
+    // W9 admission gates (all best-effort; they only suppress speculative
+    // copies and never affect demand correctness):
+    //   a. prefill phase cap/skip  (W9-09: keep prefill H2D out of the way);
+    //   b. per-plan decode cap     (bound speculative loads per layer plan);
+    //   c. free-slot watermark     (reserve slots for imminent demand loads).
+    // A candidate rejected by a gate is counted as prefetch_throttled (a new
+    // funnel term), never as prefetch_dropped (which means no evictable slot).
+    const bool phase_prefill = prefill_mode_;
+    const int phase_cap = phase_prefill ? cfg_.prefill_max_prefetch_per_plan
+                                        : cfg_.decode_max_prefetch_per_plan;
+    auto countThrottle = [&](const char * reason) {
+        ++plan.prefetch_throttled;
+        ++p->stats.prefetch_throttled;
+        if (reason[0] == 'p') ++p->stats.throttled_prefill;
+        else if (reason[0] == 'c') ++p->stats.throttled_cap;
+        else ++p->stats.throttled_watermark;
+    };
     for (uint16_t e : pred) {
         if (cur_set.count(e)) continue;
+        // Funnel denominator: every deduped predicted non-current candidate.
+        ++plan.prefetch_candidates;
+        ++p->stats.prefetch_candidates;
         auto it = p->resident.find(e);
         if (it != p->resident.end()) {
             ESlot & s = p->slots[static_cast<size_t>(it->second)];
@@ -209,6 +320,25 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
             // prefetch-loaded generation later consumed by demand).
             ++p->stats.prediction_hits;
             ++plan.prediction_hits;
+            continue;
+        }
+
+        // (a) Phase cap/skip.  -1 skips all speculative prefetch in this phase;
+        // N>0 limits issued loads per plan (candidates are rank-ordered by the
+        // predictor, so the highest-probability ones are admitted first).
+        if (phase_cap < 0) {
+            countThrottle(phase_prefill ? "prefill" : "cap");
+            continue;
+        }
+        if (phase_cap > 0 &&
+            static_cast<int>(plan.prefetch_loads) >= phase_cap) {
+            countThrottle(phase_prefill ? "prefill" : "cap");
+            continue;
+        }
+        // (c) Free-slot watermark: preserve headroom for demand admissions.
+        if (cfg_.prefetch_min_free_slots > 0 &&
+            countFreeSlots(*p) <= cfg_.prefetch_min_free_slots) {
+            countThrottle("watermark");
             continue;
         }
 
@@ -248,6 +378,12 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     waitForCompute(layer);
 
     return plan;
+}
+
+uint64_t ExpertCache::slotContentGeneration(int layer, int slot) const {
+    const LayerPool * p = pool(layer);
+    if (!p || slot < 0 || slot >= cfg_.slots_per_layer) return 0;
+    return p->slots[static_cast<size_t>(slot)].generation;
 }
 
 } // namespace si

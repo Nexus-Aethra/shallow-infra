@@ -668,7 +668,12 @@ void test_expert_pool_leases_vram() {
     W4_CHECK(reinterpret_cast<const char *>(smap) >= cbase);
     W4_CHECK(reinterpret_cast<const char *>(smap) < cbase + cbytes);
 
-    const uint64_t gen_before = cache.slotLeaseGeneration(0, s1);
+    const uint64_t mgr_gen_before = cache.slotLeaseGeneration(0, s1);
+    const uint64_t content_gen_before = cache.slotContentGeneration(0, s1);
+    const uint64_t lid_gate = cache.slotLeaseId(0, s1, 0);
+    const uint64_t lid_up = cache.slotLeaseId(0, s1, 1);
+    const uint64_t lid_down = cache.slotLeaseId(0, s1, 2);
+    W4_CHECK(lid_gate && lid_up && lid_down);
 
     // Evict 1,2,3 with 4,5,6 then reload expert 1; LRU oldest is slot 0.
     cache.planLayer(0, {4, 5, 6}, nullptr);
@@ -681,8 +686,14 @@ void test_expert_pool_leases_vram() {
     const int s1b = cache.slotOfExpert(0, 1);
     W4_CHECK(s1b >= 0);
     W4_CHECK_EQ(s1b, s1);
-    const uint64_t gen_after = cache.slotLeaseGeneration(0, s1b);
-    W4_CHECK(gen_after > gen_before);
+    // Stage 3 deferred reclamation retains the three leases for the stable
+    // slot lifetime: same lease ids and unchanged manager generation, while
+    // the cache-slot content generation bumps on the evict/reload.
+    W4_CHECK_EQ(cache.slotLeaseId(0, s1b, 0), lid_gate);
+    W4_CHECK_EQ(cache.slotLeaseId(0, s1b, 1), lid_up);
+    W4_CHECK_EQ(cache.slotLeaseId(0, s1b, 2), lid_down);
+    W4_CHECK_EQ(cache.slotLeaseGeneration(0, s1b), mgr_gen_before);
+    W4_CHECK(cache.slotContentGeneration(0, s1b) > content_gen_before);
     W4_CHECK_EQ(cache.slotMapHost(0)[1], s1b);
     W4_CHECK_EQ(cache.slotMapHost(0)[4], -1);
 
@@ -1032,6 +1043,104 @@ void test_expert_stream_order() {
 }
 
 // ---------------------------------------------------------------------------
+// 11b. Stage 3 ASYNC-002 deferred eviction reclamation: no host eventSync /
+//      broker.poll on the eviction path; leases retained for the stable
+//      slot lifetime; marker -> copy-stream wait orders the replacement H2D;
+//      marker handle released after enqueue (events_live hygiene).
+// ---------------------------------------------------------------------------
+void test_expert_evict_deferred_reclaim() {
+    ModelSpec spec;
+    std::string err;
+    W4_CHECK(loadTiny(spec, err));
+    VramPlanResult r;
+    W4_CHECK(buildTiny(r, err, 1, 4, 3));
+    VmCtx ctx;
+    W4_CHECK(ctx.init(r));
+    auto be = std::make_shared<OrderBackend>();
+
+    ExpertCacheConfig cfg;
+    cfg.layer_ids = {0};
+    cfg.num_experts = 12;
+    cfg.top_k = 3;
+    cfg.hidden = 192;
+    cfg.expert_ff = 96;
+    cfg.w_type = 8;
+    cfg.slots_per_layer = 3;
+    cfg.async_demand_loads = true; // isolate eviction from legacy demand sync
+    ExpertCache cache(cfg, be, &ctx.vm);
+    ExpertHostTier tier = makeExpertTier(cache, 12);
+    cache.setHostSource(0, tier.src);
+
+    // Fill all three slots with async demand loads, then finalize at boundary.
+    cache.planLayer(0, {1, 2, 3}, nullptr);
+    cache.endStep();
+    W4_CHECK(cache.slotOfExpert(0, 1) >= 0);
+    W4_CHECK(cache.slotOfExpert(0, 2) >= 0);
+    W4_CHECK(cache.slotOfExpert(0, 3) >= 0);
+
+    uint64_t lid_before[3][3] = {};
+    for (int s = 0; s < 3; ++s)
+        for (int m = 0; m < 3; ++m)
+            lid_before[s][m] = cache.slotLeaseId(0, s, m);
+    for (int s = 0; s < 3; ++s)
+        for (int m = 0; m < 3; ++m)
+            W4_CHECK(lid_before[s][m] != 0);
+
+    be->recs.clear();
+
+    // Demand miss expert 4: evict one Ready victim and async-reload into the
+    // same stable slot.  The eviction itself must not host-drain.
+    cache.planLayer(0, {4}, nullptr);
+
+    const int m = be->findIdx("marker");
+    W4_CHECK(m >= 0);
+    const uint64_t marker_ev = be->recs[static_cast<size_t>(m)].ev;
+    W4_CHECK(be->recs[static_cast<size_t>(m) + 1].op == "waitCopy");
+    W4_CHECK_EQ(be->recs[static_cast<size_t>(m) + 1].ev, marker_ev);
+    // Marker handle is released immediately after the wait is enqueued; the
+    // copy stream retains the event until the wait completes.
+    W4_CHECK(be->ordered("marker", marker_ev, "release", marker_ev));
+    const int h2d = be->findIdx("h2d", 0, m + 2);
+    W4_CHECK(h2d > m + 1);
+    // Async demand issue + compute-wait arming: zero host sync records.
+    W4_CHECK_EQ(be->findIdx("sync"), -1);
+
+    const ExpertLayerStats ls = cache.layerStats(0);
+    W4_CHECK_EQ(ls.evictions, 1u);
+    W4_CHECK_EQ(ls.evict_async_markers, 1u);
+    W4_CHECK_EQ(ls.evict_host_drained, 0u);
+    W4_CHECK_EQ(ls.evict_host_drain_syncs, 0u);
+    W4_CHECK_EQ(ls.evict_host_drain_polls, 0u);
+    W4_CHECK_EQ(ls.evict_host_drain_ns, 0u);
+
+    // Leases retained across eviction/reload (no allocator release/re-acquire).
+    const int s4 = cache.slotOfExpert(0, 4);
+    W4_CHECK(s4 >= 0);
+    for (int mm = 0; mm < 3; ++mm)
+        W4_CHECK_EQ(cache.slotLeaseId(0, s4, mm), lid_before[s4][mm]);
+    W4_CHECK_EQ(cache.slotOfExpert(0, 1), -1);
+
+    // Token-boundary finalize completes the async demand load; bytes are the
+    // canonical expert-4 tier bytes in the same physical slot.
+    cache.endStep();
+    W4_CHECK_EQ(cache.slotState(0, s4), ExpertSlotState::Ready);
+    const int gidx = ctx.vm.find_pool(vram_pool::expertGate(0));
+    W4_CHECK(gidx >= 0);
+    const uint8_t * got = static_cast<const uint8_t *>(ctx.vm.pool_base(gidx)) +
+                          static_cast<size_t>(s4) * cache.gateUpStride();
+    W4_CHECK(std::memcmp(got,
+                         tier.gate.data() +
+                             static_cast<size_t>(4) * cache.gateUpStride(),
+                         128) == 0);
+
+    const ExpertCache::GlobalStats gs = cache.globalStats();
+    W4_CHECK_EQ(gs.evict_async_markers, 1u);
+    W4_CHECK_EQ(gs.evict_host_drain_polls, 0u);
+    W4_CHECK_EQ(gs.evict_host_drain_syncs, 0u);
+    W4_CHECK_EQ(gs.evict_host_drained, 0u);
+}
+
+// ---------------------------------------------------------------------------
 // 12. MTP commit releases shadow leases fenced by the shadow D2D event
 //     (boundary drain + event fence; never fence 0).
 // ---------------------------------------------------------------------------
@@ -1093,6 +1202,7 @@ int main() {
     test_page_stream_order();
     test_broker_fence_gated_release();
     test_expert_stream_order();
+    test_expert_evict_deferred_reclaim();
     test_mtp_commit_stream_fence();
     return w4test::finish("test_vram_w4_integration");
 }

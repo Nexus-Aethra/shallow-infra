@@ -50,6 +50,12 @@ struct PredictorConfig {
     int max_experts = 0;           // spec.moe.n_experts (required, > 0)
     int predict_k = 8;             // top-k candidates per layer for argmax
     int consumer_poll_us = 1000;   // sidecar sleep between iterations
+    // W9 admission: drop published candidates whose router probability is below
+    // this threshold (0.0 = disabled, legacy top-k publication).  Filtering is
+    // applied in the consumer thread before publish, so the A-line latestLayer
+    // read path and the async/non-blocking contract are unchanged.  Env:
+    // SI_W5_PREDICT_MIN_PROB.
+    double min_confidence = 0.0;
 };
 
 // ---------------------------------------------------------------------------
@@ -72,6 +78,11 @@ public:
     // latest[layer] = f32 probs (length n_experts) from the newest ring slots.
     virtual void predict(const std::map<int, std::vector<float>> & latest,
                          uint64_t token_idx, ExpertPredictionMap & out) = 0;
+    // D async/v1 predictor provenance (e.g. "TopKArgmaxPredictor",
+    // "MlpSidecarPredictor").  Default keeps external/test mocks compiling.
+    virtual const char * kind() const { return "unknown"; }
+    // Parameter count for the async/v1 predictor block (0 when unknown).
+    virtual uint64_t parameterCount() const { return 0; }
 };
 
 // Deterministic top-k argmax over the newest probs per layer.
@@ -80,6 +91,8 @@ public:
     explicit TopKArgmaxPredictor(int k) : k_(k > 0 ? k : 1) {}
     void predict(const std::map<int, std::vector<float>> & latest,
                  uint64_t token_idx, ExpertPredictionMap & out) override;
+    const char * kind() const override { return "TopKArgmaxPredictor"; }
+    uint64_t parameterCount() const override { return 0; }
 
 private:
     int k_;
@@ -163,6 +176,9 @@ public:
 
     void setSource(std::unique_ptr<IPredictionSource> source);
     void setProbabilityPredictor(std::unique_ptr<IProbabilityPredictor> predictor);
+    // D async/v1 predictor provenance (set at configuration time, read at stats).
+    const char * probabilityPredictorKind() const;
+    uint64_t probabilityPredictorParams() const;
 
     // Producer: async D2H probs -> ring.  dtype 0=f32, 1=f16.  Returns the
     // ring sequence id (0 on rejection / failure).
@@ -204,6 +220,7 @@ public:
         uint64_t source_records = 0;
         uint64_t hits = 0;
         uint64_t compared = 0;
+        uint64_t confidence_filtered = 0; // candidates dropped by min_confidence
         uint64_t latency_sum_us = 0;
         uint64_t latency_max_us = 0;
         uint64_t last_dwell_us = 0;

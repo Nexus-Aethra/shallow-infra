@@ -6,11 +6,20 @@
 #include "quant.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <stdexcept>
 
 namespace si {
+
+namespace {
+double envDouble(const char * name, double dflt) {
+    const char * s = std::getenv(name);
+    if (!s || !*s) return dflt;
+    return std::strtod(s, nullptr);
+}
+} // namespace
 
 // ---------------------------------------------------------------------------
 // PredictionSlots (double buffer)
@@ -67,6 +76,7 @@ PredictorBridge::PredictorBridge(PredictorConfig cfg, GpuHandle * gpu)
     : cfg_(std::move(cfg)), be_(make_default_copy_backend(gpu)) {
     if (cfg_.ring_slots <= 0 || cfg_.max_experts <= 0 || cfg_.predict_k <= 0)
         throw std::invalid_argument("PredictorBridge: ring_slots/max_experts/predict_k must be > 0");
+    cfg_.min_confidence = envDouble("SI_W5_PREDICT_MIN_PROB", cfg_.min_confidence);
     slot_bytes_ = (sizeof(RingSlot) +
                    static_cast<size_t>(cfg_.max_experts) * sizeof(float) + 63u) &
                   ~size_t(63u);
@@ -84,6 +94,7 @@ PredictorBridge::PredictorBridge(PredictorConfig cfg,
     if (!be_) throw std::invalid_argument("PredictorBridge: null shared backend");
     if (cfg_.ring_slots <= 0 || cfg_.max_experts <= 0 || cfg_.predict_k <= 0)
         throw std::invalid_argument("PredictorBridge: invalid config");
+    cfg_.min_confidence = envDouble("SI_W5_PREDICT_MIN_PROB", cfg_.min_confidence);
     slot_bytes_ = (sizeof(RingSlot) +
                    static_cast<size_t>(cfg_.max_experts) * sizeof(float) + 63u) &
                   ~size_t(63u);
@@ -145,6 +156,12 @@ void PredictorBridge::setSource(std::unique_ptr<IPredictionSource> source) {
 }
 void PredictorBridge::setProbabilityPredictor(std::unique_ptr<IProbabilityPredictor> predictor) {
     prob_predictor_ = std::move(predictor);
+}
+const char * PredictorBridge::probabilityPredictorKind() const {
+    return prob_predictor_ ? prob_predictor_->kind() : "none";
+}
+uint64_t PredictorBridge::probabilityPredictorParams() const {
+    return prob_predictor_ ? prob_predictor_->parameterCount() : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +310,31 @@ void PredictorBridge::processReadySlots() {
             }
             ExpertPredictionMap out;
             prob_predictor_->predict(snap, s->token_idx, out);
+            // W9 confidence admission: trim low-probability candidates before
+            // publication.  Uses the same snapshot probs the predictor consumed;
+            // ranking order is preserved and the hot path stays lock-free beyond
+            // the existing latest_mtx_ snapshot.
+            uint64_t confidence_filtered = 0;
+            if (cfg_.min_confidence > 0.0 && !out.empty()) {
+                for (auto & kv : out) {
+                    auto pit = snap.find(kv.first);
+                    if (pit == snap.end()) continue;
+                    const std::vector<float> & probs = pit->second;
+                    std::vector<uint16_t> kept;
+                    kept.reserve(kv.second.size());
+                    for (uint16_t e : kv.second) {
+                        if (static_cast<size_t>(e) < probs.size() &&
+                            probs[static_cast<size_t>(e)] >= cfg_.min_confidence)
+                            kept.push_back(e);
+                    }
+                    confidence_filtered += kv.second.size() - kept.size();
+                    kv.second.swap(kept);
+                }
+            }
+            if (confidence_filtered) {
+                std::lock_guard<std::mutex> lk(stats_mtx_);
+                stats_.confidence_filtered += confidence_filtered;
+            }
             if (!out.empty()) publishMap(out, s->token_idx);
         }
 

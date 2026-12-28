@@ -1,0 +1,3633 @@
+{
+  "schema": "shallow-infra-perf-aggregate/v1",
+  "groups": {
+    "canonical_t16": {
+      "median": {
+        "wall_total_ms": 10322.0,
+        "non_forward_overhead_ms": 1275.3999999999996,
+        "forwards_n": 20,
+        "decode_ms_median": 409.5,
+        "decode_ms_mean": 445.2894736842105,
+        "decode_ms_p95": 661.7,
+        "decode_tps_median": 2.442002442002442,
+        "prefill_ms_median": 586.1,
+        "prefill_tps_median": 1.7061934823408973,
+        "host_syncs": 42589,
+        "h2d_bytes": 10093243208,
+        "d2h_bytes": 1521224480,
+        "copy_ops": 43660,
+        "compute_ops": 10311,
+        "events_live_stats": 323,
+        "events_live_cleanup": 140,
+        "device_bytes_peak": 2442627688,
+        "memory_peak_bytes": 9798181836,
+        "pool_total_bytes": 11660644352,
+        "live_leases_stats": 11837,
+        "live_leases_cleanup": 11077,
+        "memory_used_stats": 9798181836,
+        "memory_used_cleanup": 7359711656,
+        "retired_leases_cleanup": 0,
+        "mtp_D": null,
+        "mtp_rounds": null,
+        "mtp_proposed": null,
+        "mtp_accepted": null,
+        "mtp_acceptance_rate": null,
+        "mtp_mtp_ms": null,
+        "mtp_target_ms": null,
+        "mtp_wall_ms": null,
+        "mtp_gen_tokens": null,
+        "mtp_wall_per_token_ms": null,
+        "mtp_cow_pages": 0,
+        "mtp_tentative_begins": 0,
+        "mtp_tentative_rollbacks": 0,
+        "expert_demand_hits": 4911,
+        "expert_demand_loads": 1489,
+        "expert_prefetch_hits": 472,
+        "expert_prefetch_loads": 2016,
+        "expert_prediction_hits": 6675,
+        "expert_prefetch_dropped": 0,
+        "expert_slots_per_layer": 102,
+        "expert_prefetch_yield": 0.23412698412698413,
+        "prediction_resident_rate": 0.7680358992060753,
+        "planning_funnel": 8691,
+        "expert_evictions": 11,
+        "expert_h2d_bytes": 7308361728,
+        "expert_device_bytes": 9798181836,
+        "predictor_submitted": 800,
+        "predictor_consumed": 800,
+        "predictor_hits": 3469,
+        "predictor_compared": 6080,
+        "qsa_queries": 200,
+        "cpu_calls_per_forward": 0.0,
+        "host_syncs_per_forward": 2129.45,
+        "h2d_bytes_per_forward": 504662160.4,
+        "d2h_bytes_per_forward": 76061224.0,
+        "expert_demand_loads_per_forward": 74.45,
+        "expert_evictions_per_forward": 0.55,
+        "expert_h2d_bytes_per_forward": 365418086.4,
+        "decode_n": 19,
+        "async_host_syncs_total": 42589,
+        "async_host_syncs_decode": null,
+        "async_host_syncs_prefill": null,
+        "async_decode_tokens": null,
+        "async_demand_miss_count": 1489,
+        "async_demand_miss_wait_ms_total": 394.322,
+        "async_demand_miss_wait_ms_max": 0.696245,
+        "async_steady_count": 531,
+        "async_steady_wait_ms": 237.882,
+        "async_warmup_tokens": 5,
+        "async_demand_async_loads": 0,
+        "async_demand_blocking_loads": 1489,
+        "async_evict_host_drained": 22,
+        "async_evict_async_marker": 0,
+        "async_evict_host_wait_ms": 12.2759,
+        "async_h2d_bytes_decode": 7308361728,
+        "async_d2h_bytes_decode": null,
+        "async_events_slope": null,
+        "async_prefetch_hits": 472,
+        "async_prefetch_loads": 2016,
+        "async_prefetch_dropped": 0,
+        "async_prefetch_yield": 0.234127,
+        "async_predictor_params": 0,
+        "async_predictor_probs_d2h": null,
+        "async_flat": {
+          "b_line_counters.batch_poll_calls": 0,
+          "b_line_counters.demand_blocking_syncs": 4467,
+          "b_line_counters.demand_blocking_wait_ns": 394321874,
+          "b_line_counters.demand_miss_wait_ns": 0,
+          "b_line_counters.demand_miss_wait_slots": 0,
+          "b_line_counters.demand_pin_drain_wait_ns": 0,
+          "b_line_counters.evict_host_drain_ns": 12275950,
+          "b_line_counters.evict_host_drained_invocations": 0,
+          "b_line_counters.slotmap_drain_syncs": 0,
+          "demand_miss.async_finalized": 0,
+          "demand_miss.async_loads": 0,
+          "demand_miss.blocking_loads": 1489,
+          "demand_miss.count": 1489,
+          "demand_miss.pin_drain_syncs": 0,
+          "demand_miss.steady_state_count": 531,
+          "demand_miss.steady_state_wait_ms": 237.882,
+          "demand_miss.wait_ms_max": 0.696245,
+          "demand_miss.wait_ms_total": 394.322,
+          "demand_miss.warmup_tokens": 5,
+          "eviction.async_marker_count": 0,
+          "eviction.host_drain_wait_ms": 12.2759,
+          "eviction.host_drained_count": 22,
+          "eviction.host_polls": 22,
+          "eviction.host_syncs": 0,
+          "h2d_bytes_decode": 7308361728,
+          "host_sync_breakdown.expert_broker_batch_poll": 0,
+          "host_sync_breakdown.expert_demand_load": 1489,
+          "host_sync_breakdown.expert_evict_slot_reuse": 22,
+          "host_sync_breakdown.other": 0,
+          "host_sync_breakdown.slotmap_assign_sync": 0,
+          "host_syncs_total": 42589,
+          "predictor.params": 0,
+          "prefetch.dropped": 0,
+          "prefetch.hits": 472,
+          "prefetch.loads": 2016,
+          "prefetch.yield": 0.234127
+        },
+        "async_strings": {
+          "schema": "shallow-infra-async/v1",
+          "scope": "total",
+          "scope_note": "B-line expert-cache milestone; whole-run cumulative. decode_tokens=null so the gate uses stderr decode_n; breakdown is total-scope upper bound until A-line phase signal + layer_* d2h counters land.",
+          "predictor.kind": "TopKArgmaxPredictor"
+        },
+        "async_breakdown": {
+          "expert_broker_batch_poll": 0,
+          "expert_demand_load": 1489,
+          "expert_evict_slot_reuse": 22,
+          "other": 0,
+          "slotmap_assign_sync": 0
+        },
+        "host_syncs_per_decode_token_total_upper": 2241.5263157894738,
+        "host_syncs_per_decode_token_decode_scoped": null,
+        "h2d_bytes_per_decode_token_total_upper": 531223326.7368421,
+        "h2d_bytes_per_decode_token_decode_scoped": 384650617.2631579,
+        "demand_loads_per_decode_token_upper": 78.36842105263158,
+        "demand_hit_rate": 0.76734375,
+        "prefetch_rate_semantics": "strict-lifecycle-v2",
+        "prefetch_hit_rate": 0.23412698412698413,
+        "predictor_feedback_hit_rate": 0.5705592105263158,
+        "decode_ms_pooled_median": 409.5,
+        "decode_tps_pooled": 2.442002442002442,
+        "n_reps": 1,
+        "generated_ids_consistent": true,
+        "stdout_hashes": [
+          "264a18a0c0e4c3ef"
+        ]
+      },
+      "runs": [
+        {
+          "schema": "shallow-infra-perf-run/v1",
+          "run_id": "canonical_t16_r1",
+          "label": "canonical_t16_r1",
+          "legacy": false,
+          "timestamp": null,
+          "git_commit": null,
+          "git_dirty": null,
+          "binary": null,
+          "model_dir": null,
+          "spec": null,
+          "command": null,
+          "env": {},
+          "exit_code": null,
+          "prompt_n": 1,
+          "max_tokens": null,
+          "mode": null,
+          "wall_total_ms": 10322.0,
+          "non_forward_overhead_ms": 1275.3999999999996,
+          "forwards": {
+            "n": 20,
+            "prefill_n": 1,
+            "decode_n": 19,
+            "prefill_ms": [
+              586.1
+            ],
+            "decode_ms": [
+              661.7,
+              609.9,
+              550.5,
+              520.0,
+              465.5,
+              506.7,
+              432.2,
+              409.5,
+              383.7,
+              375.5,
+              372.8,
+              406.9,
+              387.4,
+              380.3,
+              426.0,
+              423.9,
+              399.1,
+              370.9,
+              378.0
+            ],
+            "prefill_ms_median": 586.1,
+            "prefill_ms_mean": 586.1,
+            "decode_ms_median": 409.5,
+            "decode_ms_mean": 445.2894736842105,
+            "decode_ms_p95": 661.7,
+            "decode_ms_min": 370.9,
+            "decode_ms_max": 661.7,
+            "decode_tps_median": 2.442002442002442,
+            "prefill_tps_median": 1.7061934823408973
+          },
+          "cpu_calls_per_forward_median": 0.0,
+          "gpu_calls_legacy_per_forward_median": 0.0,
+          "generated_ids": [
+            11751,
+            13,
+            561,
+            6511,
+            314,
+            9338,
+            369,
+            524,
+            6924,
+            13,
+            14833,
+            11,
+            279,
+            6511,
+            314,
+            9338
+          ],
+          "stdout_sha256": "264a18a0c0e4c3ef",
+          "stdout_text": "Paris. The capital of France is not London. Therefore, the capital of France",
+          "gpu": {
+            "host_syncs": 42589,
+            "h2d_bytes": 10093243208,
+            "d2h_bytes": 1521224480,
+            "copy_ops": 43660,
+            "compute_ops": 10311,
+            "events_live": 323,
+            "device_bytes_live": 2441626216,
+            "device_bytes_peak": 2442627688,
+            "upload_count": 413
+          },
+          "gpu_cleanup": {
+            "host_syncs": 42589,
+            "h2d_bytes": 10093243208,
+            "d2h_bytes": 1521224480,
+            "events_live": 140,
+            "device_bytes_live": 4362344
+          },
+          "memory": {
+            "usable_bytes": 16635482079,
+            "reserve_bytes": 536870912,
+            "pool_total_bytes": 11660644352,
+            "used_bytes": 9798181836,
+            "peak_bytes": 9798181836,
+            "live_leases": 11837,
+            "retired_leases": 19,
+            "alloc_calls": 43830,
+            "release_calls": 31993,
+            "reap_calls": 4467
+          },
+          "memory_cleanup": {
+            "live_leases": 11077,
+            "retired_leases": 0,
+            "used_bytes": 7359711656,
+            "pool_total_bytes": 11660644352
+          },
+          "pool_buckets": {
+            "static_weights": {
+              "pools": 1,
+              "capacity_bytes": 2278023168,
+              "live_leases": 413
+            },
+            "gdn": {
+              "pools": 30,
+              "capacity_bytes": 65863680,
+              "live_leases": 30
+            },
+            "indexer": {
+              "pools": 11,
+              "capacity_bytes": 112640,
+              "live_leases": 11
+            },
+            "ple": {
+              "pools": 1,
+              "capacity_bytes": 294912,
+              "live_leases": 1
+            },
+            "mtp": {
+              "pools": 1,
+              "capacity_bytes": 65536,
+              "live_leases": 1
+            },
+            "control": {
+              "pools": 1,
+              "capacity_bytes": 516608,
+              "live_leases": 180
+            },
+            "workspace": {
+              "pools": 1,
+              "capacity_bytes": 134217728,
+              "live_leases": 0
+            },
+            "upload_staging": {
+              "pools": 1,
+              "capacity_bytes": 33554432,
+              "live_leases": 0
+            },
+            "tentative": {
+              "pools": 1,
+              "capacity_bytes": 82925056,
+              "live_leases": 0
+            },
+            "expert": {
+              "pools": 120,
+              "capacity_bytes": 8522956800,
+              "live_leases": 10482
+            },
+            "kv": {
+              "pools": 10,
+              "capacity_bytes": 5242880,
+              "live_leases": 20
+            },
+            "compat_scratch": {
+              "pools": 1,
+              "capacity_bytes": 536870912,
+              "live_leases": 699
+            }
+          },
+          "predictor": {
+            "submitted": 800,
+            "consumed": 800,
+            "published": 800,
+            "hits": 3469,
+            "compared": 6080,
+            "dropped": 0,
+            "thread_running": true
+          },
+          "predictor_cleanup": {
+            "submitted": 800,
+            "consumed": 800,
+            "hits": 3469,
+            "compared": 6080,
+            "thread_running": true
+          },
+          "expert_cache": {
+            "demand_hits": 4911,
+            "demand_loads": 1489,
+            "prefetch_hits": 472,
+            "prefetch_loads": 2016,
+            "prediction_hits": 6675,
+            "prediction_resident_rate": 0.768036,
+            "evictions": 11,
+            "evicted_next": 0,
+            "skipped": 0,
+            "prefetch_dropped": 0,
+            "h2d_bytes": 7308361728,
+            "slot_map_uploads": 800,
+            "assignment_uploads": 800,
+            "device_bytes": 9798181836,
+            "slots_per_layer": 102
+          },
+          "expert_cache_cleanup": {
+            "demand_hits": 4911,
+            "demand_loads": 1489,
+            "prefetch_hits": 472,
+            "prefetch_loads": 2016,
+            "evictions": 11,
+            "h2d_bytes": 7308361728,
+            "device_bytes": 7359711656
+          },
+          "expert_cumulative": {
+            "demand_hits": 4911,
+            "demand_loads": 1489,
+            "demand_hit_rate": 0.7673,
+            "prefetch_hits": 472,
+            "prefetch_loads": 2016,
+            "prefetch_hit_rate": 0.2341,
+            "prediction_hits": 6675,
+            "prediction_resident_rate": 0.768,
+            "prefetch_dropped": 0,
+            "evictions": 11,
+            "evicted_next_predicted": 0,
+            "h2d_bytes": 7308361728,
+            "slot_map_uploads": 800,
+            "assignment_uploads": 800,
+            "device_bytes": 9798181836
+          },
+          "expert_rates": {
+            "demand_hit_rate": 0.76734375,
+            "demand_miss_rate": 0.23265625,
+            "prefetch_rate_semantics": "strict-lifecycle-v2",
+            "prefetch_yield_strict": 0.23412698412698413,
+            "prefetch_hit_rate": 0.23412698412698413,
+            "planning_funnel": 8691,
+            "prediction_resident_rate": 0.7680358992060753,
+            "predictor_feedback_hit_rate": 0.5705592105263158
+          },
+          "gpu_chain": {
+            "path": "w5-modular-gpu-chain",
+            "modular_chain": true,
+            "compute_ops": 10860,
+            "w1_matvec": 3220,
+            "w2_indexer_chunks": 200,
+            "w2_qk_preprocess": 200,
+            "w2_kv_append": 200,
+            "w2_attention": 200,
+            "w3_gdn_steps": 600,
+            "w3_vec_ops": 5440,
+            "w4_expert_plans": 800,
+            "w4_expert_launches": 800,
+            "predictor_submits": 800,
+            "host_staging_bytes": 95242240,
+            "cpu_matvec_calls": 0,
+            "gpu_matvec_calls": 3220,
+            "gpu_matvec_counter": "w1_chain_matvec"
+          },
+          "qsa": {
+            "indexer_layers": 10,
+            "queries": 200,
+            "pools_scored": 0,
+            "pools_available": 450,
+            "cells_selected": 2100,
+            "dense_fast_queries": 200,
+            "sparse_select_queries": 0,
+            "avg_cells_per_query": 10.5,
+            "top_k_cells": 2048,
+            "top_k_override": 0,
+            "indexer_mode": "gpu-projected-with-dense-fast-path"
+          },
+          "cleanup_present": true,
+          "mtp": {
+            "gen_tokens_per_s": null,
+            "wall_ms_per_generated_token": null
+          },
+          "page_cache": {
+            "cow_pages": 0,
+            "tentative_begins": 0,
+            "tentative_rollbacks": 0,
+            "h2d_bytes": 0,
+            "d2h_bytes": 0,
+            "truncations": 0
+          },
+          "async": {
+            "schema": "shallow-infra-async/v1",
+            "scope": "total",
+            "scope_note": "B-line expert-cache milestone; whole-run cumulative. decode_tokens=null so the gate uses stderr decode_n; breakdown is total-scope upper bound until A-line phase signal + layer_* d2h counters land.",
+            "decode_tokens": null,
+            "host_syncs_total": 42589,
+            "host_syncs_decode": null,
+            "host_syncs_prefill": null,
+            "host_sync_breakdown": {
+              "expert_demand_load": 1489,
+              "expert_evict_slot_reuse": 22,
+              "expert_broker_batch_poll": 0,
+              "slotmap_assign_sync": 0,
+              "other": 0
+            },
+            "demand_miss": {
+              "count": 1489,
+              "wait_ms_total": 394.322,
+              "wait_ms_max": 0.696245,
+              "steady_state_count": 531,
+              "steady_state_wait_ms": 237.882,
+              "warmup_tokens": 5,
+              "async_loads": 0,
+              "blocking_loads": 1489,
+              "pin_drain_syncs": 0,
+              "async_finalized": 0
+            },
+            "eviction": {
+              "host_drained_count": 22,
+              "async_marker_count": 0,
+              "host_drain_wait_ms": 12.2759,
+              "host_syncs": 0,
+              "host_polls": 22
+            },
+            "h2d_bytes_decode": 7308361728,
+            "d2h_bytes_decode": null,
+            "prefetch": {
+              "hits": 472,
+              "loads": 2016,
+              "dropped": 0,
+              "yield": 0.234127,
+              "async": true
+            },
+            "events_live_slope": null,
+            "predictor": {
+              "kind": "TopKArgmaxPredictor",
+              "params": 0,
+              "probs_d2h_per_token": null
+            },
+            "b_line_counters": {
+              "demand_blocking_syncs": 4467,
+              "demand_blocking_wait_ns": 394321874,
+              "demand_pin_drain_wait_ns": 0,
+              "demand_miss_wait_slots": 0,
+              "demand_miss_wait_ns": 0,
+              "evict_host_drained_invocations": 0,
+              "evict_host_drain_ns": 12275950,
+              "slotmap_drain_syncs": 0,
+              "batch_poll_calls": 0
+            }
+          },
+          "async_derived": {
+            "decode_n": 19,
+            "host_syncs_per_decode_token_total_upper": 2241.5263157894738,
+            "host_syncs_per_decode_token_decode_scoped": null,
+            "h2d_bytes_per_decode_token_total_upper": 531223326.7368421,
+            "h2d_bytes_per_decode_token_decode_scoped": 384650617.2631579,
+            "demand_loads_per_decode_token_upper": 78.36842105263158
+          },
+          "pools_stats": [
+            {
+              "name": "static_weights",
+              "purpose": 0,
+              "kind": 0,
+              "capacity_bytes": 2278023168,
+              "used_bytes": 2278023168,
+              "live_leases": 413
+            },
+            {
+              "name": "w4_gdn_L0",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L1",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L2",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L3",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L4",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L5",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L6",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L7",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L8",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L9",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L10",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L11",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L12",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L13",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L14",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L15",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L16",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L17",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L18",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L19",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L20",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L21",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L22",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L23",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L24",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L25",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L26",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L27",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L28",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L29",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L30",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L31",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L32",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L33",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L34",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L35",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L36",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L37",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L38",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L39",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_ple",
+              "purpose": 9,
+              "kind": 1,
+              "capacity_bytes": 294912,
+              "used_bytes": 294912,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_mtp",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_mtp_state",
+              "purpose": 6,
+              "kind": 1,
+              "capacity_bytes": 65536,
+              "used_bytes": 65536,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_control",
+              "purpose": 9,
+              "kind": 0,
+              "capacity_bytes": 516608,
+              "used_bytes": 246080,
+              "live_leases": 180
+            },
+            {
+              "name": "workspace_activations",
+              "purpose": 5,
+              "kind": 0,
+              "capacity_bytes": 134217728,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "upload_staging",
+              "purpose": 7,
+              "kind": 0,
+              "capacity_bytes": 33554432,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "w4_mtp_tentative",
+              "purpose": 6,
+              "kind": 0,
+              "capacity_bytes": 82925056,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "w4_expert_gate_L0",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 60162048,
+              "live_leases": 102
+            },
+            {
+              "name": "w4_expert_up_L0",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 60162048,
+              "live_leases": 102
+            },
+            {
+              "name": "w4_expert_down_L0",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 73531392,
+              "live_leases": 102
+            },
+            {
+              "name": "w4_expert_gate_L1",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 56623104,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_up_L1",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 56623104,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_down_L1",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69206016,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_gate_L2",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 54263808,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_up_L2",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 54263808,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_down_L2",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 66322432,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_gate_L3",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_up_L3",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_down_L3",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69926912,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_gate_L4",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_up_L4",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_down_L4",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 70647808,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_gate_L5",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58392576,
+              "live_leases": 99
+            },
+            {
+              "name": "w4_expert_up_L5",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58392576,
+              "live_leases": 99
+            },
+            {
+              "name": "w4_expert_down_L5",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 71368704,
+              "live_leases": 99
+            },
+            {
+              "name": "w4_expert_gate_L6",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 43057152,
+              "live_leases": 73
+            },
+            {
+              "name": "w4_expert_up_L6",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 43057152,
+              "live_leases": 73
+            },
+            {
+              "name": "w4_expert_down_L6",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 52625408,
+              "live_leases": 73
+            },
+            {
+              "name": "w4_expert_gate_L7",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 49545216,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_up_L7",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 49545216,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_down_L7",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 60555264,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_gate_L8",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_up_L8",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_down_L8",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69926912,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_gate_L9",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_up_L9",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_down_L9",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 61997056,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_gate_L10",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_up_L10",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_down_L10",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 55508992,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_gate_L11",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_up_L11",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_down_L11",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 61997056,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_gate_L12",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_up_L12",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_down_L12",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 58392576,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_gate_L13",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_up_L13",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_down_L13",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 70647808,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_gate_L14",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58982400,
+              "live_leases": 100
+            },
+            {
+              "name": "w4_expert_up_L14",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58982400,
+              "live_leases": 100
+            },
+            {
+              "name": "w4_expert_down_L14",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 72089600,
+              "live_leases": 100
+            },
+            {
+              "name": "w4_expert_gate_L15",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L15",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L15",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L16",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 52494336,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_up_L16",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 52494336,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_down_L16",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 76554240,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_gate_L17",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 44826624,
+              "live_leases": 76
+            },
+            {
+              "name": "w4_expert_up_L17",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 44826624,
+              "live_leases": 76
+            },
+            {
+              "name": "w4_expert_down_L17",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 65372160,
+              "live_leases": 76
+            },
+            {
+              "name": "w4_expert_gate_L18",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_up_L18",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_down_L18",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 84295680,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_gate_L19",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 42467328,
+              "live_leases": 72
+            },
+            {
+              "name": "w4_expert_up_L19",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 42467328,
+              "live_leases": 72
+            },
+            {
+              "name": "w4_expert_down_L19",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 61931520,
+              "live_leases": 72
+            },
+            {
+              "name": "w4_expert_gate_L20",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_up_L20",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_down_L20",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 66232320,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_gate_L21",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 53084160,
+              "live_leases": 90
+            },
+            {
+              "name": "w4_expert_up_L21",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 53084160,
+              "live_leases": 90
+            },
+            {
+              "name": "w4_expert_down_L21",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 77414400,
+              "live_leases": 90
+            },
+            {
+              "name": "w4_expert_gate_L22",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_up_L22",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_down_L22",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 69672960,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_gate_L23",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L23",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L23",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 70533120,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L24",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 49020928,
+              "live_leases": 68
+            },
+            {
+              "name": "w4_expert_up_L24",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 49020928,
+              "live_leases": 68
+            },
+            {
+              "name": "w4_expert_down_L24",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 58490880,
+              "live_leases": 68
+            },
+            {
+              "name": "w4_expert_gate_L25",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 68485120,
+              "live_leases": 95
+            },
+            {
+              "name": "w4_expert_up_L25",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 68485120,
+              "live_leases": 95
+            },
+            {
+              "name": "w4_expert_down_L25",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 81715200,
+              "live_leases": 95
+            },
+            {
+              "name": "w4_expert_gate_L26",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 64159744,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_up_L26",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 64159744,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_down_L26",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 76554240,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_gate_L27",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_up_L27",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_down_L27",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 79994880,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_gate_L28",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_up_L28",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_down_L28",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 79994880,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_gate_L29",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_up_L29",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_down_L29",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 78274560,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_gate_L30",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 58392576,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_up_L30",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 58392576,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_down_L30",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 69672960,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_gate_L31",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L31",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L31",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 70533120,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L32",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L32",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L32",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 70533120,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L33",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 63438848,
+              "live_leases": 88
+            },
+            {
+              "name": "w4_expert_up_L33",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 63438848,
+              "live_leases": 88
+            },
+            {
+              "name": "w4_expert_down_L33",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 75694080,
+              "live_leases": 88
+            },
+            {
+              "name": "w4_expert_gate_L34",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 56950784,
+              "live_leases": 79
+            },
+            {
+              "name": "w4_expert_up_L34",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 56950784,
+              "live_leases": 79
+            },
+            {
+              "name": "w4_expert_down_L34",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 67952640,
+              "live_leases": 79
+            },
+            {
+              "name": "w4_expert_gate_L35",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 66322432,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_up_L35",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 66322432,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_down_L35",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 79134720,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_gate_L36",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 60555264,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_up_L36",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 60555264,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_down_L36",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 72253440,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_gate_L37",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 55508992,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_up_L37",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 55508992,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_down_L37",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 66232320,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_gate_L38",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_up_L38",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_down_L38",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 78274560,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_gate_L39",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69206016,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_up_L39",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69206016,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_down_L39",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 82575360,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_kv_L3",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L7",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L11",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L15",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L19",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L23",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L27",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L31",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L35",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L39",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w5_compat_scratch",
+              "purpose": 5,
+              "kind": 0,
+              "capacity_bytes": 536870912,
+              "used_bytes": 164809356,
+              "live_leases": 699
+            }
+          ],
+          "pools_cleanup": [
+            {
+              "name": "static_weights",
+              "purpose": 0,
+              "kind": 0,
+              "capacity_bytes": 2278023168,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "w4_gdn_L0",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L1",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L2",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L3",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L4",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L5",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L6",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L7",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L8",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L9",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L10",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L11",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L12",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L13",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L14",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L15",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L16",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L17",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L18",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L19",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L20",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L21",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L22",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L23",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L24",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L25",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L26",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L27",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L28",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L29",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L30",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L31",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L32",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L33",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L34",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L35",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L36",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L37",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_gdn_L38",
+              "purpose": 3,
+              "kind": 1,
+              "capacity_bytes": 2195456,
+              "used_bytes": 2195456,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_L39",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_ple",
+              "purpose": 9,
+              "kind": 1,
+              "capacity_bytes": 294912,
+              "used_bytes": 294912,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_indexer_mtp",
+              "purpose": 4,
+              "kind": 1,
+              "capacity_bytes": 10240,
+              "used_bytes": 10240,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_mtp_state",
+              "purpose": 6,
+              "kind": 1,
+              "capacity_bytes": 65536,
+              "used_bytes": 65536,
+              "live_leases": 1
+            },
+            {
+              "name": "w4_control",
+              "purpose": 9,
+              "kind": 0,
+              "capacity_bytes": 516608,
+              "used_bytes": 246080,
+              "live_leases": 180
+            },
+            {
+              "name": "workspace_activations",
+              "purpose": 5,
+              "kind": 0,
+              "capacity_bytes": 134217728,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "upload_staging",
+              "purpose": 7,
+              "kind": 0,
+              "capacity_bytes": 33554432,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "w4_mtp_tentative",
+              "purpose": 6,
+              "kind": 0,
+              "capacity_bytes": 82925056,
+              "used_bytes": 0,
+              "live_leases": 0
+            },
+            {
+              "name": "w4_expert_gate_L0",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 60162048,
+              "live_leases": 102
+            },
+            {
+              "name": "w4_expert_up_L0",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 60162048,
+              "live_leases": 102
+            },
+            {
+              "name": "w4_expert_down_L0",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 73531392,
+              "live_leases": 102
+            },
+            {
+              "name": "w4_expert_gate_L1",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 56623104,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_up_L1",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 56623104,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_down_L1",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69206016,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_gate_L2",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 54263808,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_up_L2",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 54263808,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_down_L2",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 66322432,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_gate_L3",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_up_L3",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_down_L3",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69926912,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_gate_L4",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_up_L4",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_down_L4",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 70647808,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_gate_L5",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58392576,
+              "live_leases": 99
+            },
+            {
+              "name": "w4_expert_up_L5",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58392576,
+              "live_leases": 99
+            },
+            {
+              "name": "w4_expert_down_L5",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 71368704,
+              "live_leases": 99
+            },
+            {
+              "name": "w4_expert_gate_L6",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 43057152,
+              "live_leases": 73
+            },
+            {
+              "name": "w4_expert_up_L6",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 43057152,
+              "live_leases": 73
+            },
+            {
+              "name": "w4_expert_down_L6",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 52625408,
+              "live_leases": 73
+            },
+            {
+              "name": "w4_expert_gate_L7",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 49545216,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_up_L7",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 49545216,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_down_L7",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 60555264,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_gate_L8",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_up_L8",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57212928,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_down_L8",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69926912,
+              "live_leases": 97
+            },
+            {
+              "name": "w4_expert_gate_L9",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_up_L9",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_down_L9",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 61997056,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_gate_L10",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_up_L10",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_down_L10",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 55508992,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_gate_L11",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_up_L11",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 50724864,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_down_L11",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 61997056,
+              "live_leases": 86
+            },
+            {
+              "name": "w4_expert_gate_L12",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_up_L12",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_down_L12",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 58392576,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_gate_L13",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_up_L13",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_down_L13",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 70647808,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_gate_L14",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58982400,
+              "live_leases": 100
+            },
+            {
+              "name": "w4_expert_up_L14",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 58982400,
+              "live_leases": 100
+            },
+            {
+              "name": "w4_expert_down_L14",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 72089600,
+              "live_leases": 100
+            },
+            {
+              "name": "w4_expert_gate_L15",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L15",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L15",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L16",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 52494336,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_up_L16",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 52494336,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_down_L16",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 76554240,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_gate_L17",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 44826624,
+              "live_leases": 76
+            },
+            {
+              "name": "w4_expert_up_L17",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 44826624,
+              "live_leases": 76
+            },
+            {
+              "name": "w4_expert_down_L17",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 65372160,
+              "live_leases": 76
+            },
+            {
+              "name": "w4_expert_gate_L18",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_up_L18",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 57802752,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_down_L18",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 84295680,
+              "live_leases": 98
+            },
+            {
+              "name": "w4_expert_gate_L19",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 42467328,
+              "live_leases": 72
+            },
+            {
+              "name": "w4_expert_up_L19",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 42467328,
+              "live_leases": 72
+            },
+            {
+              "name": "w4_expert_down_L19",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 61931520,
+              "live_leases": 72
+            },
+            {
+              "name": "w4_expert_gate_L20",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_up_L20",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 45416448,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_down_L20",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 66232320,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_gate_L21",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 53084160,
+              "live_leases": 90
+            },
+            {
+              "name": "w4_expert_up_L21",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 53084160,
+              "live_leases": 90
+            },
+            {
+              "name": "w4_expert_down_L21",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 77414400,
+              "live_leases": 90
+            },
+            {
+              "name": "w4_expert_gate_L22",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_up_L22",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 47775744,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_down_L22",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 69672960,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_gate_L23",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L23",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 60162048,
+              "used_bytes": 48365568,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L23",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 70533120,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L24",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 49020928,
+              "live_leases": 68
+            },
+            {
+              "name": "w4_expert_up_L24",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 49020928,
+              "live_leases": 68
+            },
+            {
+              "name": "w4_expert_down_L24",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 58490880,
+              "live_leases": 68
+            },
+            {
+              "name": "w4_expert_gate_L25",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 68485120,
+              "live_leases": 95
+            },
+            {
+              "name": "w4_expert_up_L25",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 68485120,
+              "live_leases": 95
+            },
+            {
+              "name": "w4_expert_down_L25",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 81715200,
+              "live_leases": 95
+            },
+            {
+              "name": "w4_expert_gate_L26",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 64159744,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_up_L26",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 64159744,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_down_L26",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 76554240,
+              "live_leases": 89
+            },
+            {
+              "name": "w4_expert_gate_L27",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_up_L27",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_down_L27",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 79994880,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_gate_L28",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_up_L28",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 67043328,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_down_L28",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 79994880,
+              "live_leases": 93
+            },
+            {
+              "name": "w4_expert_gate_L29",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_up_L29",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_down_L29",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 78274560,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_gate_L30",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 58392576,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_up_L30",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 58392576,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_down_L30",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 69672960,
+              "live_leases": 81
+            },
+            {
+              "name": "w4_expert_gate_L31",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L31",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L31",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 70533120,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L32",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_up_L32",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 59113472,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_down_L32",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 70533120,
+              "live_leases": 82
+            },
+            {
+              "name": "w4_expert_gate_L33",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 63438848,
+              "live_leases": 88
+            },
+            {
+              "name": "w4_expert_up_L33",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 63438848,
+              "live_leases": 88
+            },
+            {
+              "name": "w4_expert_down_L33",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 75694080,
+              "live_leases": 88
+            },
+            {
+              "name": "w4_expert_gate_L34",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 56950784,
+              "live_leases": 79
+            },
+            {
+              "name": "w4_expert_up_L34",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 56950784,
+              "live_leases": 79
+            },
+            {
+              "name": "w4_expert_down_L34",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 67952640,
+              "live_leases": 79
+            },
+            {
+              "name": "w4_expert_gate_L35",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 66322432,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_up_L35",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 66322432,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_down_L35",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 79134720,
+              "live_leases": 92
+            },
+            {
+              "name": "w4_expert_gate_L36",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 60555264,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_up_L36",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 60555264,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_down_L36",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 72253440,
+              "live_leases": 84
+            },
+            {
+              "name": "w4_expert_gate_L37",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 55508992,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_up_L37",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 55508992,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_down_L37",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 66232320,
+              "live_leases": 77
+            },
+            {
+              "name": "w4_expert_gate_L38",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_up_L38",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 65601536,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_down_L38",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 78274560,
+              "live_leases": 91
+            },
+            {
+              "name": "w4_expert_gate_L39",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69206016,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_up_L39",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 73531392,
+              "used_bytes": 69206016,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_expert_down_L39",
+              "purpose": 1,
+              "kind": 1,
+              "capacity_bytes": 87736320,
+              "used_bytes": 82575360,
+              "live_leases": 96
+            },
+            {
+              "name": "w4_kv_L3",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L7",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L11",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L15",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L19",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L23",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L27",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L31",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L35",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w4_kv_L39",
+              "purpose": 2,
+              "kind": 1,
+              "capacity_bytes": 524288,
+              "used_bytes": 131072,
+              "live_leases": 2
+            },
+            {
+              "name": "w5_compat_scratch",
+              "purpose": 5,
+              "kind": 0,
+              "capacity_bytes": 536870912,
+              "used_bytes": 4362344,
+              "live_leases": 352
+            }
+          ],
+          "per_forward": {
+            "host_syncs": 2129.45,
+            "h2d_bytes": 504662160.4,
+            "d2h_bytes": 76061224.0,
+            "copy_ops": 2183.0,
+            "compute_ops": 515.55,
+            "expert_demand_loads": 74.45,
+            "expert_evictions": 0.55,
+            "expert_h2d_bytes": 365418086.4
+          },
+          "vram_before_bytes": null,
+          "vram_after_bytes": null,
+          "residual_pids": [],
+          "log_files": {
+            "stderr": "/tmp/async_gate_milestone/canonical_t16_r1/stderr.log",
+            "stdout": "/tmp/async_gate_milestone/canonical_t16_r1/stdout.log",
+            "stats": "/tmp/async_gate_milestone/canonical_t16_r1/stats.json"
+          },
+          "group": "canonical_t16"
+        }
+      ]
+    }
+  },
+  "capacity_series": [],
+  "mtp_groups": {},
+  "generated_at": "2026-12-28T12:26:39.498265+08:00",
+  "async_gate": {
+    "schema": "shallow-infra-async-gate/v1",
+    "verdict": "FAIL",
+    "rows": [
+      {
+        "name": "P0 宿主阻塞模式（demand/evict 内 eventSync+poll）",
+        "ref": "",
+        "cur": "3 处 active: ASYNC-001 engine/expert_slot_pool.cpp:391; ASYNC-002 engine/expert_cache.cpp:175; ASYNC-001 engine/expert_cache.cpp:244",
+        "threshold": "ASYNC-001/002 清零；allowlist 必须写明理由/owner/过期",
+        "verdict": "FAIL",
+        "detail": "git a7c2f360285a9a3200d52290845e7614f2fe26f6 dirty, untracked=141；完整证据见 async_static.md"
+      },
+      {
+        "name": "P1 逐层同步/host-probs 边界清单",
+        "ref": "",
+        "cur": "52 处 active（ASYNC-003 engine/qwen4_moe.cpp:20 moe_h2d_sync; ASYNC-003 engine/qwen4_moe.cpp:30 moe_compute_sync; ASYNC-003 engine/qwen4_moe.cpp:35 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:36 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:38 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:64 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:65 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:79 moe_compute_sync）",
+        "threshold": "decode 热路径上的逐层 D2H/compute sync 必须由 runtime boundary 对账清零或入 allowlist",
+        "verdict": "WARN",
+        "detail": "静态清单不等于运行时阻塞；需与 host_sync_breakdown 对账"
+      },
+      {
+        "name": "P2 expert 子系统其余 eventSync/poll 清单",
+        "ref": "",
+        "cur": "14 处 active（engine/expert_slot_pool.cpp:132; engine/expert_slot_pool.cpp:145; engine/expert_slot_pool.cpp:419; engine/expert_slot_pool.cpp:460; engine/expert_slot_pool.cpp:490; engine/expert_slot_pool.cpp:517）",
+        "threshold": "逐一确认是否在 decode 热路径；prefill/容量增长路径可 allowlist",
+        "verdict": "WARN",
+        "detail": ""
+      },
+      {
+        "name": "decode 阻塞类 host_syncs/token（boundary 全口径）",
+        "ref": "",
+        "cur": "79.526（1511/19 tok；host-visible 合计 79.526/tok）",
+        "threshold": "≤ 1.0/token，且仅 logits 边界可宿主同步",
+        "verdict": "FAIL",
+        "detail": "blocking 明细: expert_demand_load=1489, expert_evict_slot_reuse=22, other=0, slotmap_assign_sync=0"
+      },
+      {
+        "name": "logits/sampling 边界 host_syncs/token",
+        "ref": "",
+        "cur": "0.000（0）",
+        "threshold": "≤ 1.0/token（每 token 一次采样边界）",
+        "verdict": "PASS",
+        "detail": "breakdown 无 logits 键"
+      },
+      {
+        "name": "token 边界 broker 批量 poll/token（非阻塞 drain，软限）",
+        "ref": "",
+        "cur": "0.000（0）",
+        "threshold": "≤ 2.0/token（软限 WARN；不得在 demand/evict 内逐个 poll）",
+        "verdict": "PASS",
+        "detail": "expert_broker_batch_poll=0"
+      },
+      {
+        "name": "host_syncs 总量 / 每 forward（连续性对照）",
+        "ref": "",
+        "cur": "42589 / 2129.4",
+        "threshold": "与旧门口径一致，仅作趋势对照",
+        "verdict": "PASS",
+        "detail": "旧 w6 门阈值冻结，由 gate_old_w6 独立判定"
+      },
+      {
+        "name": "稳态 demand_miss 宿主等待次数（warmup 除外）",
+        "ref": "",
+        "cur": "steady=531, total_miss=1489, blocking_loads=1489, async_loads=0",
+        "threshold": "steady_state_count=0（demand 不得 eventSync+poll）",
+        "verdict": "FAIL",
+        "detail": "wait_ms_total=394.322, wait_ms_max=0.696245"
+      },
+      {
+        "name": "稳态 demand_miss 等待 ms/token",
+        "ref": "",
+        "cur": "12.5201（steady_wait_ms=237.9/19 tok）",
+        "threshold": "≤ 1.0 ms/token",
+        "verdict": "FAIL",
+        "detail": ""
+      },
+      {
+        "name": "demand miss/token（预测器质量目标，非阻塞）",
+        "ref": "",
+        "cur": "78.37/token（count=1489）",
+        "threshold": "设计目标 ≈ 10/token；超出说明预取/预测质量不足，应改进 21M MLP 与 prefetch 策略",
+        "verdict": "WARN",
+        "detail": "miss 只影响性能；正确性不依赖预测器，miss 走异步高优预取"
+      },
+      {
+        "name": "阻塞式 demand load 计数（含 warmup）",
+        "ref": "",
+        "cur": "1489",
+        "threshold": "稳态应为 0；warmup 可计但需单列",
+        "verdict": "WARN",
+        "detail": ""
+      },
+      {
+        "name": "eviction 宿主排空次数（eventSync+poll 复用槽位）",
+        "ref": "",
+        "cur": "host_drained=22, async_marker=0, wait_ms=12.2759",
+        "threshold": "host_drained_count=0；evict 走 compute marker + copy stream wait / EVICTING 延迟回收",
+        "verdict": "FAIL",
+        "detail": ""
+      },
+      {
+        "name": "H2D bytes/token（decode 分口径）",
+        "ref": "672882881 B/tok",
+        "cur": "366.83 MiB/token vs ref 641.71（粗上界，-42.8%）",
+        "threshold": "同口径对比，超 +15% WARN（预取策略可改变流量）",
+        "verdict": "PASS",
+        "detail": ""
+      },
+      {
+        "name": "prefetch yield/hits/loads/dropped",
+        "ref": "",
+        "cur": "yield=0.2341, hits=472, loads=2016, dropped=0",
+        "threshold": "yield 需显著高于 a7c2 的 0.2341（预测器/调度改进）；dropped 需可解释",
+        "verdict": "PASS",
+        "detail": "yield=命中的有效预取/预取 load 数；dropped 为置信门丢弃，需报告原因"
+      },
+      {
+        "name": "events_live 斜率",
+        "ref": "",
+        "cur": "无 cap_n* 序列且未上报 async.events_live_slope",
+        "threshold": "需 --capacity-gate 套件或候选埋点",
+        "verdict": "WARN",
+        "detail": ""
+      },
+      {
+        "name": "lease 无增长（容量门未运行）",
+        "ref": "",
+        "cur": "未跑 --capacity-gate",
+        "threshold": "lease 泄漏由独立容量门覆盖；建议同套件补跑",
+        "verdict": "WARN",
+        "detail": ""
+      },
+      {
+        "name": "decode TPS 对 a7c2 before 基线回归",
+        "ref": "2.500 TPS",
+        "cur": "2.442 TPS vs ref 2.500（-2.3%）",
+        "threshold": "回落 >10% FAIL（不设绝对 TPS 地板）",
+        "verdict": "PASS",
+        "detail": "2.5 TPS 是假异步/宿主阻塞链产物，不是 MI50 上限；阶段3 目标是消除阻塞链后实测提升"
+      },
+      {
+        "name": "ids 精确对拍（跨轮 + expected）",
+        "ref": "",
+        "cur": "runs=1, cross-rep=same, expected=match",
+        "threshold": "必须逐 token 完全一致（异步预取不得影响正确性）",
+        "verdict": "PASS",
+        "detail": ""
+      },
+      {
+        "name": "text 精确对拍（stdout sha 跨轮 + 期望片段）",
+        "ref": "",
+        "cur": "cross-rep=same; sha16=['264a18a0c0e4c3ef']; expected-text match",
+        "threshold": "stdout 文本必须与基线逐字一致；异步只允许改变时序",
+        "verdict": "PASS",
+        "detail": ""
+      },
+      {
+        "name": "物理 VRAM 峰值 (1Hz rocm-smi)",
+        "ref": "",
+        "cur": "n/a",
+        "threshold": "≤ 14 GiB",
+        "verdict": "WARN",
+        "detail": "未提供 vram_summary.json"
+      },
+      {
+        "name": "预测器形态（仍是 host probs TopKArgmax）",
+        "ref": "",
+        "cur": "kind=TopKArgmaxPredictor, params=0, probs_d2h/tok=None",
+        "threshold": "需替换为 21M MLP sidecar/更强可验证模型并去逐层 submitHostProbs",
+        "verdict": "WARN",
+        "detail": ""
+      }
+    ],
+    "warnings": [
+      "P1 逐层同步/host-probs 边界清单: 52 处 active（ASYNC-003 engine/qwen4_moe.cpp:20 moe_h2d_sync; ASYNC-003 engine/qwen4_moe.cpp:30 moe_compute_sync; ASYNC-003 engine/qwen4_moe.cpp:35 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:36 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:38 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:64 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:65 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:79 moe_compute_sync）",
+      "P2 expert 子系统其余 eventSync/poll 清单: 14 处 active（engine/expert_slot_pool.cpp:132; engine/expert_slot_pool.cpp:145; engine/expert_slot_pool.cpp:419; engine/expert_slot_pool.cpp:460; engine/expert_slot_pool.cpp:490; engine/expert_slot_pool.cpp:517）",
+      "demand miss/token（预测器质量目标，非阻塞）: 78.37/token（count=1489）",
+      "阻塞式 demand load 计数（含 warmup）: 1489",
+      "events_live 斜率: 无 cap_n* 序列且未上报 async.events_live_slope",
+      "lease 无增长（容量门未运行）: 未跑 --capacity-gate",
+      "物理 VRAM 峰值 (1Hz rocm-smi): n/a",
+      "预测器形态（仍是 host probs TopKArgmax）: kind=TopKArgmaxPredictor, params=0, probs_d2h/tok=None"
+    ],
+    "static_summary": {
+      "verdict": "BLOCKED",
+      "total": 69,
+      "active": 69,
+      "allowlisted": 0,
+      "by_severity": {
+        "P0": 3,
+        "P2": 14,
+        "P1": 52
+      },
+      "git_head": "a7c2f360285a9a3200d52290845e7614f2fe26f6",
+      "git_dirty": true,
+      "untracked_count": 141
+    },
+    "breakdown_per_token": {
+      "expert_broker_batch_poll": 0.0,
+      "expert_demand_load": 78.36842105263158,
+      "expert_evict_slot_reuse": 1.1578947368421053,
+      "other": 0.0,
+      "slotmap_assign_sync": 0.0
+    },
+    "config": {
+      "host_syncs_decode_per_token_hard": 1.0,
+      "broker_poll_per_token_soft": 2.0,
+      "steady_wait_ms_per_token": 1.0,
+      "target_demand_miss_per_token": 10.0,
+      "h2d_regress_warn_tol": 0.15,
+      "tps_regress_fail_tol": 0.1,
+      "vram_peak_limit_gib": 14.0,
+      "vram_delta_after_suite_mib": 256,
+      "events_slope_abs_per_token": 0.1,
+      "events_range_tol": 2
+    }
+  }
+}

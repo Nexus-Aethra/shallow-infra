@@ -1,0 +1,16 @@
+=== a2_def_r1 start 12:25:20 env: 
+[a2_def_r1] rc=0 wall=10639.7ms vram_before=90603520 after=5472575488
+=== a2_def_r1 rc=0 end 12:25:31
+=== a2_async_r1 start 12:25:31 env: SI_W5_EXPERT_ASYNC_DEMAND=1
+[a2_async_r1] rc=0 wall=10471.3ms vram_before=90603520 after=90603520
+=== a2_async_r1 rc=0 end 12:25:42
+=== a2_async_r2 start 12:25:42 env: SI_W5_EXPERT_ASYNC_DEMAND=1
+[a2_async_r2] rc=0 wall=10927.7ms vram_before=90603520 after=5533442048
+=== a2_async_r2 rc=0 end 12:25:54
+=== a2_async_dedup start 12:25:54 env: SI_W5_EXPERT_ASYNC_DEMAND=1 SI_W5_EXPERT_POLL_DEDUP=1
+[a2_async_dedup] rc=0 wall=10133.1ms vram_before=90603520 after=90603520
+=== a2_async_dedup rc=0 end 12:26:04
+=== a2_async_w909 start 12:26:04 env: SI_W5_EXPERT_ASYNC_DEMAND=1 SI_W5_EXPERT_PREFILL_STEPS=5 SI_W5_EXPERT_PREFILL_MAX=-1
+[a2_async_w909] rc=0 wall=9850.9ms vram_before=90603520 after=90603520
+=== a2_async_w909 rc=0 end 12:26:15
+A2_BATCH_DONE
