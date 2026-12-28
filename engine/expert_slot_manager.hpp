@@ -238,8 +238,8 @@ public:
                       int mtp_layer = -1)
         : slots_per_layer_(std::max(1, slots_per_layer)),
           dynamic_layers_(dynamic_layers), num_layers_(num_layers),
-          num_experts_(num_experts), cache_mib_(cache_mib),
-          mtp_layer_(mtp_layer),
+          num_experts_(num_experts), mtp_layer_(mtp_layer),
+          cache_mib_(cache_mib),
           slot_bytes_approx_((cache_mib * 1024ULL * 1024ULL) /
                              (uint64_t(std::max(1, dynamic_layers)) *
                               uint64_t(std::max(1, slots_per_layer)))) {
