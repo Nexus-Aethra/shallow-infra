@@ -43,8 +43,7 @@ inline int & checks() {
 inline std::string resolveConfig(const std::string & dir, const std::string & name) {
     for (const std::string & p :
          {dir + "/" + name, "../" + dir + "/" + name, "../../" + dir + "/" + name,
-          "../../../" + dir + "/" + name, "/home/wpp/si-wt/w4/configs/" + name,
-          "/home/wpp/shallow-infra/configs/" + name}) {
+          "../../../" + dir + "/" + name}) {
         std::ifstream f(p);
         if (f.good()) return p;
     }
