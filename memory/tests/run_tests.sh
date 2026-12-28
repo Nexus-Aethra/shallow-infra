@@ -7,6 +7,7 @@
 #   device PTE table:        test_page_table
 #   expert segment slots/tbl test_segment_table
 #   NexusDB backend adapter: test_vram_adapter
+#   real libnexusdb.so smoke (dlopen, skipped if lib absent): test_nexusdb_lib_smoke
 #   C ABI v0 + singleton + double-free: test_instance_c_api
 #   layout parity (C++):     test_layout_cpp
 #   pure C11 header compile: test_c_header_c11.c
@@ -33,6 +34,18 @@ CORE_SRC=(
   "$MEM/src/c_api_paging.cpp"
   "$MEM/src/c_api_segment.cpp"
 )
+
+NEXUSDB_REAL_LIB="${NEXUSDB_LIB:-}"
+if [ -z "$NEXUSDB_REAL_LIB" ]; then
+  for cand in \
+    /home/wpp/nexus/NexusDB/target/release/libnexusdb.so \
+    /home/wpp/nexus/NexusDB/target/debug/libnexusdb.so \
+    /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/release/libnexusdb.so \
+    /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/debug/libnexusdb.so; do
+    if [ -f "$cand" ]; then NEXUSDB_REAL_LIB="$cand"; break; fi
+  done
+fi
+echo "NexusDB real cdylib smoke target: ${NEXUSDB_REAL_LIB:-<none>}"
 
 run_suite() {
   local tag="$1"
@@ -73,6 +86,22 @@ run_suite() {
     "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
     "$DIR/test_vram_adapter.cpp" -o "$out/test_vram_adapter"
   "$out/test_vram_adapter"
+
+  # real libnexusdb.so smoke: dlopen + si_vram_* flow with our adapter.
+  # Skipped (exit 77 / absent) when no built NexusDB cdylib is available; the
+  # vendored-header + layout contract tests above always run regardless.
+  if [ -n "$NEXUSDB_REAL_LIB" ]; then
+    "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+      "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
+      "$DIR/test_nexusdb_lib_smoke.cpp" -ldl -o "$out/test_nexusdb_lib_smoke"
+    set +e
+    NEXUSDB_LIB="$NEXUSDB_REAL_LIB" "$out/test_nexusdb_lib_smoke"
+    smoke_rc=$?
+    set -e
+    if [ "$smoke_rc" -ne 0 ] && [ "$smoke_rc" -ne 77 ]; then exit "$smoke_rc"; fi
+  else
+    echo "test_nexusdb_lib_smoke: SKIP (no libnexusdb.so; set NEXUSDB_LIB or build NexusDB with cargo build --lib)"
+  fi
 
   # C ABI v0 (instance, page pool/table, segment pool/table, double destroy)
   "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \

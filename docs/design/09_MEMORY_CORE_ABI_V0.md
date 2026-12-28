@@ -54,12 +54,27 @@
   savepoint、配额、ResidencyCatalog 与 `si_vram_*` C ABI 全部归它；本库不再定义/实现 `ITierStore`、
   `IPageBackingStore`、`ResidencyCatalog`、`ObjectDesc`/`TierPlacement` 等**第二套权威**，也不再保留
   `tier_store.hpp` / `page_backing_store.hpp` / `residency_catalog.hpp`。
-- **对齐 NexusDB C ABI**：本库原样 vendored PR #78 的 `include/nexusdb_vram_engine.h` 到
-  `memory/include/shallow_infra/memory/nexusdb_vram_engine.h`（只加来源注释，不改一行声明）；
+- **对齐 NexusDB C ABI（已合并 main）**：NexusDB PR #78 已独立复审 APPROVE 并合并到
+  `main@ea40744837ca7702bcfa9ea48f8bb66dc90587ff`（merge commit；头与 `a6e085f` 逐字相同）。
+  本库从 main@ea40744 原样重新 vendor `include/nexusdb_vram_engine.h` 到
+  `memory/include/shallow_infra/memory/nexusdb_vram_engine.h`（只加 6 行来源注释，不改一行声明；main 头 434 行）；
   `VramBackendAdapter` 实现其 `si_vram_backend_ops_t`，测试以该头 + 静态断言验证常量/布局一致
-  （`si_pte_t`↔`si_vram_pte_t`、页 kind/PTE flag、`si_vram_tier_placement_t`/`si_vram_object_desc_t` 偏移）。
-  本环境未链接 Rust 库，因此适配器以直接调用 ops 的测试覆盖（不引入未解析 `si_vram_engine_*` 引用）；
-  NexusDB 侧 `si_vram_engine_*` 是调用方唯一入口。
+  （`si_pte_t`↔`si_vram_pte_t`、页 kind/PTE flag、`si_vram_tier_placement_t`(32B)/
+  `si_vram_object_desc_t`(168B) 偏移，以及最新 `si_vram_page_info_t` **80B**、
+  `retiring` offset 56、`bytes` offset 64、`host_ram_ptr` offset 72、`si_vram_config_t` 88B、
+  `si_vram_pte_table_stats_t` 64B）。
+  **真实 cdylib 联调已加入门禁**：`test_nexusdb_lib_smoke` 通过 `dlopen` 加载已构建的
+  `libnexusdb.so`（NexusDB worktree debug cdylib，a6e085f/main@ea40744 源码树一致，51 个
+  `si_vram_*` 导出符号），用本库 `VramBackendAdapter` 作为注入 vtable 跑通真实
+  `si_vram_engine_create` → `ensure_page`/`lookup_page`/`page_info`（80B 结构，`retiring` 字段）→
+  `write_page`/`read_page`（Host-RAM ↔ HBM 经 adapter async copy+fence）→ stale generation
+  `SI_VRAM_ERR_STALE_GENERATION` + `last_error` → `promote_page`/`poll`（HBM resident）→
+  `acquire_lease`/`release_lease(fence)`（观察 `retiring=1` → poll 后 `retiring=0`、tier 回落
+  Host-RAM）→ `si_vram_pte_table_create/begin_update/make_pte/set_pte/publish/commit_generation/
+  active_table/device_lookup`（错误 kind 返回 `SI_VRAM_INVALID_PAGE`）→ `stats`/`drop_page`/
+  `engine_destroy` 后 adapter/pool/host/event/lease 零泄漏。测试以 `dlopen`/`dlsym` 函数指针调用，
+  不静态链接 `-lnexusdb`；未找到 `libnexusdb.so` 时打印 SKIP（exit 77 视为非失败），头文件/布局
+  契约测试始终运行。NexusDB 侧 `si_vram_engine_*` 是调用方唯一入口。
 - **shallow-infra-memory（C++）只做 HBM/device adapter**：`VramPagePool` 是纯物理匿名页池（Free ↔
   Reserved → Loading → Ready ⇄ InUse → Pinned，Ready → Spilling，Ready → Evicting → Free），**不做**
   PageKey 查找/重复检测/LRU 受害者选择/驱逐策略——何时分配、驱逐谁、往哪层放、何时预取由 NexusDB
@@ -87,7 +102,7 @@
 | `include/.../segment_table.hpp` + `src/segment_table.cpp` | `SegmentEntry` + `deviceSegmentLookup` + `SegmentSlotPool`（物理专家段槽，host canonical，无 spill；LRU 仅用于 **槽池内部物理槽淘汰**，属 HBM 物理分配器行为，不是逻辑页策略；保留 `chooseVictim/allocSlot` 但调用方是 NexusDB 的 Expert 段映射管理者）+ `SegmentTable` 双缓冲表 |
 | `include/.../internal/double_buffer_table.hpp` | 双缓冲模板：lease+memset_device 清零、event_create→h2d→event_record、record 失败 destroy+stream_sync、`event_query<0` 失败计数+fail-closed、`busy()` |
 | `include/.../instance.hpp` + `src/instance.cpp` | 单实例 `MemoryInstance`：持有并注入唯一 `VramManager`；外部句柄注册表（index+generation token）；`create/destroy/get/addHandle/removeHandle`；`destroy` 要求 `handles==0 && live_leases()==0` 否则 BUSY |
-| `include/.../nexusdb_vram_engine.h` | vendored NexusDB PR #78 C ABI（唯一权威接口，原样拷贝） |
+| `include/.../nexusdb_vram_engine.h` | vendored NexusDB main@ea40744 C ABI（唯一权威接口，原样拷贝 + 6 行 provenance；main 头 434 行，含 80B `si_vram_page_info_t`/`retiring` 语义） |
 | `include/.../nexusdb_adapter.hpp` + `src/nexusdb_adapter.cpp` | 薄 device adapter：实现 `si_vram_backend_ops_t`（HBM=manager lease，HostRam=pageable host_alloc，async copy+fence，失败 fail-closed） |
 | `include/.../abi.h` | C ABI 0.1.0：版本、错误码 0..13、`si_memory_struct_header_t`、`si_memory_backend_ops_t` 纯 C 函数表（含 stream/event/memset/host_alloc）、`si_memory_instance_desc_t{header, ops*, hbm_budget_bytes}` |
 | `include/.../c_api.h` | 纯 C 自包含 C ABI：实例、页池、页表、segment 池/表、纯 device helpers、布局 `_Static_assert` |
@@ -122,6 +137,22 @@
   5 NOT_INITIALIZED, 6 ALLOC_FAILED, 7 BAD_STATE, 8 NOT_READY, 9 STALE_GENERATION,
   10 NOT_FOUND, 11 OUT_OF_RANGE, 12 BUSY, 13 INTERNAL`（`si_memory_status_string` 返回对应名）。
   所有导出函数以 `try/catch` 包裹：`std::bad_alloc→ALLOC_FAILED`，其他异常→`INTERNAL`（绝不跨 C 边界抛）。
+- **两套错误码命名空间严格独立（不可数值直通）**：NexusDB `SI_VRAM_ERR_*` 为
+  `0 OK, 1 INVALID_ARGUMENT, 2 NOT_FOUND, 3 ALREADY_EXISTS, 4 UNMAPPED, 5 STALE_GENERATION,
+  6 QUOTA_EXCEEDED, 7 LEASE_CONFLICT, 8 PROTECTED, 9 BUSY, 10 INVALID_STATE, 11 NOT_READY,
+  12 NO_FALLBACK, 13 UNSUPPORTED, 14 BACKEND, 15 STORE, 16 INTERNAL`；与 `si_memory_status_t`
+  （0..13，语义不同，例如 BUSY 在 NexusDB 是 9、在本库是 12；STALE_GENERATION 是 5 vs 9）
+  **数值不兼容**。C 头明确要求显式转换层、禁止跨边界传原始状态值。本库适配器走
+  `si_vram_backend_ops_t`，其回调契约只有 `0` 成功 / 非 `0` 失败，**从不**把 `si_memory_status_t`
+  或 `SI_VRAM_ERR_*` 数值跨边界传递；`test_c_header_c11.c` / `test_layout_cpp.cpp` 以静态断言钉死
+  两套数值并断言命名空间不同（`SI_VRAM_ERR_BUSY != SI_MEMORY_ERR_BUSY`）。
+- **NexusDB 头新语义（main@ea40744）**：`si_vram_page_info_t` 80B，`retiring=1` 表示
+  fence-bound lease release 正等待 `si_vram_poll()`，期间页保持 InUse 保护、所有修改/rollback/
+  snapshot fail-closed，直到 retirement 完成或 fence 失败（`pin/set_in_use` 允许并推迟 retire）；
+  `si_vram_poll` 非阻塞并重试孤儿 free；`si_vram_engine_destroy` best-effort 回收残留 backend slots；
+  engine 句柄内部同步、PTE `active_table` 指针在下一次 mutating call 前有效；Store 内部由
+  PageStore/PageSpace 构成（无独立 `setBackingStore` 导出）；PTE commit 仅接受 `compute_fence_ready`。
+  已由静态断言 + 真实库 smoke 覆盖。
 - ABI 变更流程：追加字段/符号保持 v0；删除/重排/语义破坏 → `MAJOR++` + soname 升级。
 - C++ API 不对外导出：共享库仅暴露 `si_*`（`-fvisibility=hidden -fvisibility-inlines-hidden` +
   version script 双重保证，`nm -D` 门禁验证 `non-si == 0`）；C++ API 随静态库 `libshallow_infra_memory.a` 交付。
@@ -190,8 +221,12 @@
 - 布局静态断言（`c_api.h`/`abi.h` + `test_c_header_c11.c`）：header 8B、instance desc 24B、
   `si_pte_t` 16B、`si_segment_entry_t` 16B、`si_page_pool_config_t` 24B、`si_page_info_t` 24B、
   `si_page_table_config_t` 24B、`si_segment_pool_config_t` 24B、`si_segment_slot_info_t` 32B、
-  `si_segment_table_config_t` 16B，及与 NexusDB `si_vram_pte_t`/kind/flags/tier/`si_vram_backend_ops_t`/
-  `si_vram_tier_placement_t`（32B）/`si_vram_object_desc_t`（168B）的对齐断言。
+  `si_segment_table_config_t` 16B，及与 NexusDB `si_vram_pte_t`(16B)/kind/flags/tier/
+  `si_vram_backend_ops_t`/`si_vram_tier_placement_t`（32B）/`si_vram_object_desc_t`（168B）的对齐断言；
+  以及 main@ea40744 新增：`si_vram_page_key_t`(16B)、`si_vram_page_info_t`(80B，`retiring` offset 56、
+  `bytes` offset 64、`host_ram_ptr` offset 72)、`si_vram_pte_table_stats_t`(64B)、
+  `si_vram_config_t`(88B，`backend` offset 40、`store` offset 48)、`SI_VRAM_ERR_*` 0..16 与
+  `si_memory_status_t` 命名空间独立的断言（C11 `_Static_assert` + C++ `static_assert` 双份）。
 - `VramManager` 旧 C++ 账本不提供 C ABI 包装（legacy 兼容仅 C++；逻辑页权威由 NexusDB
   `si_vram_engine_*` 取代）。
 
@@ -211,6 +246,9 @@
 - `test_segment_table`（物理槽池 + 双缓冲 segment 表、事件失败、lookup 全分支）；
 - `test_vram_adapter`（NexusDB `si_vram_backend_ops_t`：HBM lease、Host-RAM、async copy+fence、
   在飞 copy 保护、失败/超时/未知 fence、shutdown 无泄漏）；
+- `test_nexusdb_lib_smoke`（**真实 `libnexusdb.so` dlopen smoke**：`NEXUSDB_LIB` 或仓库候选路径；
+  建引擎/建页/查询/读写/promote/poll/fence lease retirement(`retiring`) / PTE 双缓冲发布提交/
+  `si_vram_device_lookup`/drop/destroy 零泄漏；上述顺序以 74 checks 覆盖；缺库时 SKIP exit 77）；
 - `test_instance_c_api`（C ABI 实例/页池/页表/segment、double destroy/stale handle/跨 kind、
   BUSY destroy、失败注入、错误码、纯 helper；ASan 兼查 UAF）；
 - `test_layout_cpp`（C++ 类型 vs C ABI vs NexusDB ABI 布局静态断言）；
@@ -242,9 +280,12 @@
 
 ## 9. 未决/残余风险
 
-1. **Rust 链接集成**：本 worktree 环境不构建 NexusDB Rust 库；`nexusdb_adapter` 通过直接调用
-   `si_vram_backend_ops_t` 验证语义，与 `si_vram_engine_*` 的端到端联调须在 NexusDB PR #78 合并/构建后补
-   （接口/布局已静态断言对齐）。
+1. **Rust 真实库集成（已补 smoke，非生产默认链）**：`test_nexusdb_lib_smoke` 通过 `dlopen` 加载已构建的
+   NexusDB debug cdylib 跑通真实 `si_vram_engine_*` 端到端；当前 cdylib 来自 NexusDB
+   `.worktrees/vram-engine/target/debug`（源码树 a6e085f 与 main@ea40744 的 vram-engine 源码/头一致）。
+   若仓库/环境没有构建好的 `libnexusdb.so`，run_tests 打印 SKIP，头文件/布局契约测试仍全跑；
+   生产构建仍需把 NexusDB cdylib 纳入发布/部署物并链接调用 `si_vram_engine_*`（本 PR 仅做 adapter 与
+   smoke，不把 Rust 库纳入 shallow-infra 构建产物）。
 2. **外部 compute fence 集成**：adapter 支持 `markFenceReady`/`trackFence` 注册调用方 compute fence；
    GPU 后端 event→fence id 的生产注册点属阶段 4 接线，当前未知 fence fail-closed。
 3. **多流接线**：C ABI 默认 `copy_stream=nullptr`（backend 立即完成语义）；生产 compute/copy 多流与

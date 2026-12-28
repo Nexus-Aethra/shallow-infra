@@ -4,8 +4,9 @@ HBM / device backend adapter library (`libshallow_infra_memory.a` + `libshallow_
 model-agnostic, backend-agnostic and storage-agnostic.
 
 **Architecture (2026-12-28 review-remediated; docs/design/09, 01 §3.6/§3.7, 05 §3.5/§10.6):**
-NexusDB vram-engine (Rust, PR #78, `include/nexusdb_vram_engine.h` — vendored verbatim as
-`include/shallow_infra/memory/nexusdb_vram_engine.h`) is the **single authority** for logical
+NexusDB vram-engine (Rust, PR #78 merged to `main@ea40744`; `include/nexusdb_vram_engine.h` —
+re-vendored verbatim as `include/shallow_infra/memory/nexusdb_vram_engine.h`) is the **single
+authority** for logical
 pages / unified virtual page table / HBM↔Host RAM↔NexusDB page store 3-tier placement /
 UlaCache association / lease / generation / COW / savepoint / eviction policy / quotas /
 ResidencyCatalog+ObjectDesc.
@@ -52,7 +53,9 @@ Hot path reads only device pointers (`activeTable()+activeGeneration()`, `device
 - `include/shallow_infra/memory/segment_table.hpp` + `src/segment_table.cpp` — expert segment slots
   (`SegmentSlotPool`, physical HBM slots, no spill/dirty) + `SegmentTable`.
 - `include/shallow_infra/memory/internal/double_buffer_table.hpp` — shared double-buffer mechanism.
-- `include/shallow_infra/memory/nexusdb_vram_engine.h` — vendored NexusDB vram-engine C ABI.
+- `include/shallow_infra/memory/nexusdb_vram_engine.h` — vendored NexusDB main@ea40744 C ABI
+  (80B `si_vram_page_info_t` with `retiring` at offset 56; `SI_VRAM_ERR_*` namespace is distinct
+  from `si_memory_status_t` — never pass raw status values across the boundary).
 - `include/shallow_infra/memory/nexusdb_adapter.hpp` + `src/nexusdb_adapter.cpp` — device adapter.
 - `include/shallow_infra/memory/instance.hpp` + `src/instance.cpp` — single `MemoryInstance`.
 - `include/shallow_infra/memory/abi.h`, `c_api.h`, `c_backend.hpp` + `src/c_backend.cpp`,
@@ -61,8 +64,9 @@ Hot path reads only device pointers (`activeTable()+activeGeneration()`, `device
 - `abi_exports.map` — linker version script (only `si_*` exported).
 - `tests/` — CPU-only tests: `mock_backend.hpp` (failure injection + `PROT_NONE` guarded device
   memory), `test_util.hpp`, `test_page_pool.cpp`, `test_page_table.cpp`, `test_segment_table.cpp`,
-  `test_vram_adapter.cpp`, `test_instance_c_api.cpp`, `test_layout_cpp.cpp`, `test_c_header_c11.c`,
-  `test_c_host.c` (pure C11 runtime).  Legacy `test_vram_manager.cpp` / `test_vram_residency.cpp`
+  `test_vram_adapter.cpp`, `test_nexusdb_lib_smoke.cpp` (real `libnexusdb.so` dlopen smoke, skipped
+  if no cdylib; `NEXUSDB_LIB` overrides path), `test_instance_c_api.cpp`, `test_layout_cpp.cpp`,
+  `test_c_header_c11.c`, `test_c_host.c` (pure C11 runtime).  Legacy `test_vram_manager.cpp` / `test_vram_residency.cpp`
   exercise the source-compatible VramManager ledger only.
 
 ## Build & test

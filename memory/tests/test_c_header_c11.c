@@ -51,6 +51,35 @@ _Static_assert(SI_VRAM_TIER_HBM == 0u, "tier HBM");
 _Static_assert(SI_VRAM_TIER_HOST_RAM == 1u, "tier HostRam");
 _Static_assert(SI_VRAM_TIER_STORE == 2u, "tier Store");
 
+/* NexusDB status-code namespace is distinct from si_memory_status_t */
+_Static_assert(SI_VRAM_OK == 0, "vram OK");
+_Static_assert(SI_VRAM_ERR_INVALID_ARGUMENT == 1, "vram IA");
+_Static_assert(SI_VRAM_ERR_BACKEND == 14 && SI_VRAM_ERR_STORE == 15 &&
+               SI_VRAM_ERR_INTERNAL == 16, "vram backend/store/internal");
+_Static_assert(SI_VRAM_ERR_BUSY == 9 && SI_MEMORY_ERR_BUSY == 12,
+               "namespaces differ: never pass raw status across the boundary");
+
+/* NexusDB si_vram_page_info_t is 80 bytes with retiring at offset 56 */
+_Static_assert(sizeof(si_vram_page_key_t) == 16, "page key 16B");
+_Static_assert(sizeof(si_vram_page_info_t) == 80, "page info 80B");
+_Static_assert(offsetof(si_vram_page_info_t, key) == 0, "pi.key");
+_Static_assert(offsetof(si_vram_page_info_t, page_id) == 16, "pi.page_id");
+_Static_assert(offsetof(si_vram_page_info_t, tier) == 24, "pi.tier");
+_Static_assert(offsetof(si_vram_page_info_t, resident) == 28, "pi.resident");
+_Static_assert(offsetof(si_vram_page_info_t, generation) == 32, "pi.generation");
+_Static_assert(offsetof(si_vram_page_info_t, hbm_generation) == 36, "pi.hbm_gen");
+_Static_assert(offsetof(si_vram_page_info_t, hbm_phys) == 40, "pi.hbm_phys");
+_Static_assert(offsetof(si_vram_page_info_t, dirty) == 44, "pi.dirty");
+_Static_assert(offsetof(si_vram_page_info_t, pinned) == 48, "pi.pinned");
+_Static_assert(offsetof(si_vram_page_info_t, leased) == 52, "pi.leased");
+_Static_assert(offsetof(si_vram_page_info_t, retiring) == 56, "pi.retiring");
+_Static_assert(offsetof(si_vram_page_info_t, bytes) == 64, "pi.bytes");
+_Static_assert(offsetof(si_vram_page_info_t, host_ram_ptr) == 72, "pi.host_ram_ptr");
+_Static_assert(sizeof(si_vram_pte_table_stats_t) == 64, "pte stats 64B");
+_Static_assert(sizeof(si_vram_config_t) == 88, "config 88B");
+_Static_assert(offsetof(si_vram_config_t, backend) == 40, "cfg.backend off");
+_Static_assert(offsetof(si_vram_config_t, store) == 48, "cfg.store off");
+
 /* NexusDB vtable + copy req + tier placement / object desc layout frozen */
 _Static_assert(sizeof(si_vram_copy_req_t) == 24, "copy req 24B");
 _Static_assert(offsetof(si_vram_copy_req_t, bytes) == 16, "copy req bytes off");

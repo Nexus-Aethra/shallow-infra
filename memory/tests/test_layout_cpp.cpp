@@ -49,6 +49,18 @@ static_assert(kInvalidSlot == SI_MEMORY_INVALID_SLOT, "invalid slot");
 static_assert(static_cast<uint32_t>(PageState::Free) == SI_PAGE_STATE_FREE &&
               static_cast<uint32_t>(PageState::Evicting) == SI_PAGE_STATE_EVICTING, "page states");
 
+static_assert(sizeof(si_vram_page_key_t) == 16, "page key ABI");
+static_assert(sizeof(si_vram_page_info_t) == 80, "page info 80B ABI");
+static_assert(offsetof(si_vram_page_info_t, retiring) == 56, "page info retiring off");
+static_assert(offsetof(si_vram_page_info_t, bytes) == 64, "page info bytes off");
+static_assert(offsetof(si_vram_page_info_t, host_ram_ptr) == 72, "page info host_ram_ptr off");
+static_assert(SI_VRAM_OK == 0 && SI_VRAM_ERR_BACKEND == 14 && SI_VRAM_ERR_STORE == 15 &&
+              SI_VRAM_ERR_INTERNAL == 16 && SI_VRAM_ERR_BUSY == 9, "vram status codes");
+static_assert(SI_VRAM_ERR_BUSY != SI_MEMORY_ERR_BUSY, "distinct status namespaces");
+static_assert(sizeof(si_vram_pte_table_stats_t) == 64, "pte stats 64B ABI");
+static_assert(sizeof(si_vram_config_t) == 88, "config 88B ABI");
+static_assert(offsetof(si_vram_config_t, backend) == 40, "cfg backend off");
+static_assert(offsetof(si_vram_config_t, store) == 48, "cfg store off");
 static_assert(sizeof(si_vram_copy_req_t) == 24, "copy req ABI");
 static_assert(sizeof(si_vram_backend_ops_t) == 64, "backend ops ABI");
 static_assert(sizeof(si_vram_tier_placement_t) == 32, "tier placement ABI");
