@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="580" viewBox="0 0 1400 580" role="img" aria-label="Shallow Infra continuous GPU execution target dataflow">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b14"/>
+      <stop offset="1" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="gpu" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#0c2332"/>
+      <stop offset="0.55" stop-color="#0e1a2b"/>
+      <stop offset="1" stop-color="#221a12"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1a2942" stroke-width="0.6" opacity="0.42"/>
+    </pattern>
+    <marker id="ac" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#39d5ff"/></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#ffb25e"/></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#59f7b0"/></marker>
+  </defs>
+  <rect width="1400" height="580" fill="url(#bg)"/>
+  <rect width="1400" height="580" fill="url(#grid)"/>
+  <text x="52" y="48" fill="#7c91b3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" letter-spacing="2.2">CONTINUOUS GPU EXECUTION  /  TARGET DATAFLOW</text>
+  <text x="52" y="84" fill="#eef5ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="30" font-weight="700">Run the whole token on device.</text>
+  <text x="52" y="112" fill="#94a8c7" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="16">One compute stream. Device-resident activations, router, page/segment tables. Cross the host boundary only at token edges.</text>
+  <rect x="1098" y="36" width="250" height="34" rx="17" fill="#0c1729" stroke="#27405f"/>
+  <circle cx="1118" cy="53" r="4" fill="#ffb25e"/>
+  <text x="1130" y="58" fill="#b8c9e2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5">STAGE 3 TARGET  /  DESIGN</text>
+
+  <!-- GPU lane background -->
+  <rect x="50" y="150" width="1300" height="250" rx="18" fill="url(#gpu)" stroke="#39d5ff" stroke-opacity="0.35"/>
+  <text x="74" y="178" fill="#39d5ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="1.5">COMPUTE STREAM  /  GPU HBM</text>
+  <text x="1326" y="178" text-anchor="end" fill="#6f8ca8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">LAYER-LOCAL HOST SYNC: 0 (TARGET)</text>
+
+  <!-- chain nodes row: 6 nodes then loop -->
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+    <rect x="74" y="206" width="150" height="88" rx="13" fill="#0a1627" stroke="#2c4d6c"/>
+    <text x="88" y="230" fill="#7c91b3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">INPUT</text>
+    <text x="88" y="254" fill="#f0f6ff" font-size="16" font-weight="650">Token / embed</text>
+    <text x="88" y="276" fill="#8fa8c8" font-size="12">device buffer</text>
+
+    <path d="M 228 250 L 250 250" stroke="#39d5ff" stroke-width="1.5" marker-end="url(#ac)"/>
+    <rect x="254" y="206" width="152" height="88" rx="13" fill="#0a1627" stroke="#2c4d6c"/>
+    <text x="268" y="230" fill="#7c91b3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">FUSE 01</text>
+    <text x="268" y="254" fill="#f0f6ff" font-size="16" font-weight="650">HC mix</text>
+    <text x="268" y="276" fill="#8fa8c8" font-size="12">device residual</text>
+
+    <path d="M 410 250 L 432 250" stroke="#39d5ff" stroke-width="1.5" marker-end="url(#ac)"/>
+    <rect x="436" y="206" width="238" height="88" rx="13" fill="#0a1627" stroke="#39d5ff" stroke-opacity="0.6"/>
+    <text x="450" y="230" fill="#39d5ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">STATE PLANES / PAGED</text>
+    <text x="450" y="254" fill="#f0f6ff" font-size="16" font-weight="650">GDN × 30  +  QSA × 10</text>
+    <text x="450" y="276" fill="#8fa8c8" font-size="11.5">KV · indexer · GDN state pages</text>
+
+    <path d="M 678 250 L 700 250" stroke="#39d5ff" stroke-width="1.5" marker-end="url(#ac)"/>
+    <rect x="704" y="206" width="172" height="88" rx="13" fill="#0a1627" stroke="#2c4d6c"/>
+    <text x="718" y="230" fill="#7c91b3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">ROUTING</text>
+    <text x="718" y="254" fill="#f0f6ff" font-size="16" font-weight="650">Router top-8 / 256</text>
+    <text x="718" y="276" fill="#8fa8c8" font-size="11.5">probs / ids / weights</text>
+
+    <path d="M 880 250 L 902 250" stroke="#39d5ff" stroke-width="1.5" marker-end="url(#ac)"/>
+    <rect x="906" y="206" width="216" height="88" rx="13" fill="#0a1627" stroke="#ffb25e" stroke-opacity="0.65"/>
+    <text x="920" y="230" fill="#ffb25e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">RESIDENT-ONLY MOE</text>
+    <text x="920" y="254" fill="#f0f6ff" font-size="16" font-weight="650">Grouped MoE + shared</text>
+    <text x="920" y="276" fill="#8fa8c8" font-size="11.5">active segment table · no CPU miss</text>
+
+    <path d="M 1126 250 L 1148 250" stroke="#39d5ff" stroke-width="1.5" marker-end="url(#ac)"/>
+    <rect x="1152" y="206" width="174" height="88" rx="13" fill="#0a1627" stroke="#2c4d6c"/>
+    <text x="1166" y="230" fill="#7c91b3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">FUSE 02</text>
+    <text x="1166" y="254" fill="#f0f6ff" font-size="16" font-weight="650">HC combine</text>
+    <text x="1166" y="276" fill="#8fa8c8" font-size="12">device residual</text>
+  </g>
+
+  <!-- loop rail -->
+  <path d="M 1239 300 C 1239 334, 1050 334, 1050 316 L 1050 316" fill="none" stroke="#39d5ff" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="5 5" marker-end="url(#ac)"/>
+  <path d="M 310 300 C 310 340, 1020 340, 1020 314" fill="none" stroke="#39d5ff" stroke-opacity="0.45" stroke-width="1.4" stroke-dasharray="5 5" marker-end="url(#ac)"/>
+  <rect x="432" y="316" width="252" height="28" rx="14" fill="#091321" stroke="#244564"/>
+  <text x="558" y="335" text-anchor="middle" fill="#9edfff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">× 40 LAYERS  →  LM HEAD  →  LOGITS</text>
+  <text x="1188" y="378" text-anchor="end" fill="#6f8ca8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8">all intermediates remain in HBM / device scratch</text>
+
+  <!-- predictor lane -->
+  <rect x="50" y="430" width="1300" height="98" rx="16" fill="#0c1424" stroke="#ffb25e" stroke-opacity="0.35"/>
+  <text x="74" y="458" fill="#ffb25e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" letter-spacing="1.5">CPU SIDE / OVERLAPPED WITH GPU COMPUTE</text>
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
+    <rect x="74" y="472" width="248" height="38" rx="10" fill="#131b2b" stroke="#4b3a25"/>
+    <text x="92" y="497" fill="#ffe0bd">CPU predictor sidecar</text>
+    <path d="M 326 491 L 356 491" stroke="#ffb25e" stroke-width="1.5" marker-end="url(#aa)"/>
+    <rect x="360" y="472" width="286" height="38" rx="10" fill="#131b2b" stroke="#4b3a25"/>
+    <text x="378" y="497" fill="#ffe0bd">predict next expert set (per layer)</text>
+    <path d="M 650 491 L 680 491" stroke="#ffb25e" stroke-width="1.5" marker-end="url(#aa)"/>
+    <rect x="684" y="472" width="266" height="38" rx="10" fill="#131b2b" stroke="#4b3a25"/>
+    <text x="702" y="497" fill="#ffe0bd">async H2D on copy stream</text>
+    <path d="M 954 491 L 984 491" stroke="#ffb25e" stroke-width="1.5" marker-end="url(#aa)"/>
+    <rect x="988" y="472" width="338" height="38" rx="10" fill="#131b2b" stroke="#4b3a25"/>
+    <text x="1006" y="497" fill="#ffe0bd">inactive segment table → token-boundary fence</text>
+  </g>
+
+  <!-- token boundary -->
+  <path d="M 50 556 L 1326 556" stroke="#59f7b0" stroke-opacity="0.55" stroke-width="1.3" stroke-dasharray="7 7"/>
+  <circle cx="50" cy="556" r="4" fill="#59f7b0"/>
+  <text x="64" y="566" fill="#8fd9b9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2">TOKEN BOUNDARY:  ONE HOST-VISIBLE SYNC  ·  PUBLISH NEXT-S GENERATION  ·  SWAP PAGE/SEGMENT TABLE  ·  SAMPLE NEXT TOKEN</text>
+</svg>

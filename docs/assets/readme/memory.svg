@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="640" viewBox="0 0 1400 640" role="img" aria-label="Shallow Infra virtual VRAM and UlaCache memory tiers">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b14"/>
+      <stop offset="1" stop-color="#0b1324"/>
+    </linearGradient>
+    <linearGradient id="hbm" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b2434"/>
+      <stop offset="1" stop-color="#0b1322"/>
+    </linearGradient>
+    <linearGradient id="ram" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2a1d10"/>
+      <stop offset="1" stop-color="#10131d"/>
+    </linearGradient>
+    <linearGradient id="store" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111d2c"/>
+      <stop offset="1" stop-color="#0c121c"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1a2942" stroke-width="0.6" opacity="0.42"/>
+    </pattern>
+    <marker id="ac" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#39d5ff"/></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#ffb25e"/></marker>
+  </defs>
+  <rect width="1400" height="640" fill="url(#bg)"/>
+  <rect width="1400" height="640" fill="url(#grid)"/>
+  <text x="52" y="50" fill="#7c91b3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" letter-spacing="2.2">VIRTUAL VRAM  /  ULACACHE</text>
+  <text x="52" y="86" fill="#eef5ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="30" font-weight="700">Swap explicitly. Keep the hot path on device.</text>
+  <text x="52" y="114" fill="#94a8c7" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="16">Three memory tiers under one logical catalog. Policy stays outside — the service executes explicit, fail-closed operations.</text>
+  <rect x="1108" y="38" width="242" height="34" rx="17" fill="#0c1729" stroke="#27405f"/>
+  <circle cx="1128" cy="55" r="4" fill="#ffb25e"/>
+  <text x="1140" y="60" fill="#b8c9e2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">EXPLICIT SWAP INTERFACE</text>
+
+  <!-- HBM -->
+  <rect x="50" y="150" width="350" height="224" rx="18" fill="url(#hbm)" stroke="#39d5ff" stroke-opacity="0.7" stroke-width="1.5"/>
+  <rect x="50" y="150" width="6" height="224" rx="3" fill="#39d5ff"/>
+  <text x="76" y="184" fill="#39d5ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" letter-spacing="1.6">TIER 0  /  HOT</text>
+  <text x="76" y="217" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" font-weight="700">HBM · 16 GB</text>
+  <text x="76" y="241" fill="#9bb2cf" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5">AMD MI50 · gfx906 · 60 CU · wave64</text>
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5">
+    <rect x="76" y="264" width="136" height="32" rx="10" fill="#071a27" stroke="#24506a"/><text x="91" y="285" fill="#bdefff">resident params</text>
+    <rect x="222" y="264" width="150" height="32" rx="10" fill="#071a27" stroke="#24506a"/><text x="237" y="285" fill="#bdefff">expert segments</text>
+    <rect x="76" y="304" width="296" height="32" rx="10" fill="#071a27" stroke="#24506a"/><text x="91" y="325" fill="#bdefff">KV / GDN / indexer state pages</text>
+  </g>
+  <text x="76" y="354" fill="#6f8ca8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">DEVICE PTE + SEGMENT TABLES · DOUBLE-BUFFERED GEN</text>
+
+  <!-- Host RAM -->
+  <rect x="525" y="150" width="350" height="224" rx="18" fill="url(#ram)" stroke="#ffb25e" stroke-opacity="0.65" stroke-width="1.5"/>
+  <rect x="525" y="150" width="6" height="224" rx="3" fill="#ffb25e"/>
+  <text x="551" y="184" fill="#ffb25e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" letter-spacing="1.6">TIER 1  /  BACKING</text>
+  <text x="551" y="217" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" font-weight="700">HOST RAM</text>
+  <text x="551" y="241" fill="#9bb2cf" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5">pageable backing · per-allocation ledger</text>
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5">
+    <rect x="551" y="264" width="136" height="32" rx="10" fill="#1c140c" stroke="#5c4328"/><text x="566" y="285" fill="#ffe0bd">page writeback</text>
+    <rect x="697" y="264" width="150" height="32" rx="10" fill="#1c140c" stroke="#5c4328"/><text x="712" y="285" fill="#ffe0bd">expert canonical</text>
+    <rect x="551" y="304" width="296" height="32" rx="10" fill="#1c140c" stroke="#5c4328"/><text x="566" y="325" fill="#ffe0bd">small pinned staging · bounded DMA ring</text>
+  </g>
+  <text x="551" y="354" fill="#a88a64" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">NO GIANT POOL · NO HIDDEN POLICY</text>
+
+  <!-- Store -->
+  <rect x="1000" y="150" width="350" height="224" rx="18" fill="url(#store)" stroke="#7487ab" stroke-opacity="0.7" stroke-width="1.4"/>
+  <rect x="1000" y="150" width="6" height="224" rx="3" fill="#8ea4c9"/>
+  <text x="1026" y="184" fill="#a9bdd8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" letter-spacing="1.6">TIER 2  /  COLD + DURABLE</text>
+  <text x="1026" y="217" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" font-weight="700">NEXUSDB STORE</text>
+  <text x="1026" y="241" fill="#9bb2cf" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5">PageStore / PageSpace · PLE images</text>
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="12.5">
+    <rect x="1026" y="264" width="132" height="32" rx="10" fill="#0c1624" stroke="#3d4f6c"/><text x="1041" y="285" fill="#cfdff5">fixed pages</text>
+    <rect x="1168" y="264" width="156" height="32" rx="10" fill="#0c1624" stroke="#3d4f6c"/><text x="1183" y="285" fill="#cfdff5">WAL / checkpoint</text>
+    <rect x="1026" y="304" width="298" height="32" rx="10" fill="#0c1624" stroke="#3d4f6c"/><text x="1041" y="325" fill="#cfdff5">mmap page cache · PLE lookup</text>
+  </g>
+  <text x="1026" y="354" fill="#7d91b0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">NO PER-TOKEN SQL / JSON / WAL FSYNC</text>
+
+  <!-- swap arrows between tiers -->
+  <path d="M 404 258 L 521 258" stroke="#39d5ff" stroke-width="1.7" marker-start="url(#ac)" marker-end="url(#ac)"/>
+  <text x="462" y="236" text-anchor="middle" fill="#9feaff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8">promote / demote</text>
+  <text x="462" y="280" text-anchor="middle" fill="#6f8ca8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2">HBM ↔ HOST RAM</text>
+
+  <path d="M 879 258 L 996 258" stroke="#ffb25e" stroke-width="1.7" marker-start="url(#aa)" marker-end="url(#aa)"/>
+  <text x="937" y="236" text-anchor="middle" fill="#ffd2a3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8">spill / load</text>
+  <text x="937" y="280" text-anchor="middle" fill="#a88a64" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2">HOST RAM ↔ STORE</text>
+
+  <!-- catalog band -->
+  <rect x="50" y="424" width="1300" height="154" rx="18" fill="#0c1424" stroke="#273b58"/>
+  <text x="76" y="456" fill="#8fa8c8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" letter-spacing="1.5">RESIDENCY CATALOG  /  FOUR OBJECT CLASSES</text>
+  <g>
+    <rect x="76" y="474" width="300" height="80" rx="12" fill="#0a1423" stroke="#253a56"/>
+    <text x="92" y="500" fill="#ffb25e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">CLASS 01</text>
+    <text x="92" y="520" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">Non-expert params</text>
+    <text x="92" y="540" fill="#8fa8c8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">ExtentMap · pinned resident</text>
+
+    <rect x="390" y="474" width="300" height="80" rx="12" fill="#0a1423" stroke="#253a56"/>
+    <text x="406" y="500" fill="#ffb25e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">CLASS 02</text>
+    <text x="406" y="520" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">Expert blocks</text>
+    <text x="406" y="540" fill="#8fa8c8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">SegmentTable · host-canonical</text>
+
+    <rect x="704" y="474" width="300" height="80" rx="12" fill="#0a1423" stroke="#253a56"/>
+    <text x="720" y="500" fill="#39d5ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">CLASS 03</text>
+    <text x="720" y="520" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">Runtime state</text>
+    <text x="720" y="540" fill="#8fa8c8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">PageTable · KV / GDN / indexer / MTP</text>
+
+    <rect x="1018" y="474" width="300" height="80" rx="12" fill="#0a1423" stroke="#253a56"/>
+    <text x="1034" y="500" fill="#59f7b0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">CLASS 04</text>
+    <text x="1034" y="520" fill="#f0f6ff" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600">PLE / lookup tables</text>
+    <text x="1034" y="540" fill="#8fa8c8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.3">HostMmap · CPU page-cache lookup</text>
+  </g>
+  <text x="52" y="614" fill="#6f86a5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.2">DESIGNED FOR THE 16 GB WALL  ·  HBM↔HOST SWAP INTERFACES LANDED  ·  AUTHORITY: NEXUSDB vram_engine (Rust, C ABI)</text>
+</svg>
