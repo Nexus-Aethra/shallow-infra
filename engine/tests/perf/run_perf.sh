@@ -20,6 +20,8 @@
 #   bash engine/tests/perf/run_perf.sh --full [--reps 3] [--check REF.json]
 #   bash engine/tests/perf/run_perf.sh --capacity-gate [--capacity-check REF.json]
 #                                     [--check OLD_REF.json] [--probe-n 36]
+#   bash engine/tests/perf/run_perf.sh --capacity-gate --async-gate \
+#                                     [--async-baseline REF.json] [--async-repo PATH]
 #   bash engine/tests/perf/run_perf.sh --mtp 1 --mtp-sweep 1,2,3,4 [--no-once]
 #   bash engine/tests/perf/run_perf.sh --legacy-w6 /home/wpp/si-wt/reviews/logs/W6_FINAL_20261227_2345
 #
@@ -31,6 +33,13 @@
 #                        (override N list with --cap-ns 1,8,20,32,36,40)
 #   --check REF.json     legacy w6 threshold gate (DEFAULT_THRESHOLDS, unchanged)
 #   --capacity-check R   capacity-aware gate vs same-capacity reference aggregate
+#   --async-gate         Stage 3 true-async gate: runs check_async_blocking.py
+#                        on --async-repo (default this worktree), parses the
+#                        async contract, and emits gate_async.{json,md,exit}.
+#                        Old w6 / capacity / async gates stay independent and
+#                        their thresholds are never modified by this flag.
+#   --async-baseline R   a7c2 before baseline for TPS/H2D regression rows
+#   --async-static-json  reuse a precomputed checker JSON instead of scanning
 #
 # Env overrides:
 #   ENGINE_BIN, MODEL_DIR, SPEC_JSON, PROMPT_IDS, LOCK_FILE, OUT_ROOT,
@@ -68,6 +77,12 @@ DO_PROBE=0
 PROBE_N=36
 CAP_CHECK_REF=""
 EXPECTED_IDS="11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338"
+EXPECTED_TEXT="Paris. The capital of France is not London"
+ASYNC_GATE=0
+ASYNC_REPO="$ROOT"
+ASYNC_REF="$SCRIPT_DIR/baselines/a7c2f36_stage3_async_baseline.json"
+ASYNC_STATIC=""
+ASYNC_ALLOWLIST="$SCRIPT_DIR/baselines/async_allowlist.json"
 ENGINE_FAIL=0
 
 log() { printf '[perf] %s\n' "$*" >&2; }
@@ -98,6 +113,13 @@ while [ $# -gt 0 ]; do
     --mtp-sweep) MTP_SWEEP="$2"; shift 2 ;;
     --expected-ids) EXPECTED_IDS="$2"; shift 2 ;;
     --no-expected-ids) EXPECTED_IDS=""; shift ;;
+    --expected-text) EXPECTED_TEXT="$2"; shift 2 ;;
+    --no-expected-text) EXPECTED_TEXT=""; shift ;;
+    --async-gate) ASYNC_GATE=1; shift ;;
+    --async-repo) ASYNC_REPO="$2"; shift 2 ;;
+    --async-baseline) ASYNC_REF="$2"; shift 2 ;;
+    --async-static-json) ASYNC_STATIC="$2"; shift 2 ;;
+    --async-allowlist) ASYNC_ALLOWLIST="$2"; shift 2 ;;
     --legacy-w6) LEGACY_DIR="$2"; shift 2 ;;
     --lock) LOCK_FILE="$2"; shift 2 ;;
     --out) OUT_ROOT_ARG="$2"; shift 2 ;;
@@ -411,7 +433,29 @@ fi
 # ---------------------------------------------------------------------------
 # Aggregate + report (legacy w6 gate and capacity-aware gate are independent)
 # ---------------------------------------------------------------------------
-META="$(python3 -c "import json;print(json.dumps({'host':'$HOST','commit':'$GIT_COMMIT','dirty_files':'$GIT_DIRTY','model':'$MODEL_DIR','spec':'$SPEC_JSON','prompt_ids':'$PROMPT_IDS','mode':'$MODE','mtp_d':'$MTP_D','mtp_sweep':'$MTP_SWEEP','capacity_gate':'$CAP_GATE','lock':'$LOCK_FILE'},ensure_ascii=False))")"
+# Stage 3 async gate: static blocking-pattern scan of the candidate tree.
+# The checker exits 0 even when verdict=BLOCKED; the parser gate decides FAIL.
+STATIC_USED=""
+if [ "$ASYNC_GATE" = "1" ]; then
+  if [ -n "$ASYNC_STATIC" ] && [ -f "$ASYNC_STATIC" ]; then
+    STATIC_USED="$ASYNC_STATIC"
+    log "async static scan reused: $STATIC_USED"
+  else
+    STATIC_USED="$OUT_ROOT/async_static.json"
+    STATIC_MD="$OUT_ROOT/async_static.md"
+    AL_ARGS=()
+    [ -f "$ASYNC_ALLOWLIST" ] && AL_ARGS=(--allowlist "$ASYNC_ALLOWLIST")
+    log "async static scan: $ASYNC_REPO (allowlist=${ASYNC_ALLOWLIST})"
+    set +e
+    "$PY" "$SCRIPT_DIR/check_async_blocking.py" --repo "$ASYNC_REPO" \
+      "${AL_ARGS[@]}" --json-out "$STATIC_USED" --md-out "$STATIC_MD"
+    STATIC_RC=$?
+    set -e
+    log "async static scan rc=$STATIC_RC (verdict in async_static.json)"
+  fi
+fi
+
+META="$(python3 -c "import json;print(json.dumps({'host':'$HOST','commit':'$GIT_COMMIT','dirty_files':'$GIT_DIRTY','model':'$MODEL_DIR','spec':'$SPEC_JSON','prompt_ids':'$PROMPT_IDS','mode':'$MODE','mtp_d':'$MTP_D','mtp_sweep':'$MTP_SWEEP','capacity_gate':'$CAP_GATE','async_gate':'$ASYNC_GATE','async_repo':'$ASYNC_REPO','lock':'$LOCK_FILE'},ensure_ascii=False))")"
 PARSER_ARGS=("$OUT_ROOT" --prompt-n "$PROMPT_N" --max-tokens "$MAX_TOKENS"
              --meta "$META"
              --out-json "$OUT_ROOT/metrics.json" --out-md "$OUT_ROOT/report.md")
@@ -421,6 +465,11 @@ PARSER_ARGS=("$OUT_ROOT" --prompt-n "$PROMPT_N" --max-tokens "$MAX_TOKENS"
 [ -n "$VRAM_DELTA_BYTES" ] && PARSER_ARGS+=(--vram-delta-bytes "$VRAM_DELTA_BYTES")
 if [ -f "$OUT_ROOT/vram_probe/vram_summary.json" ]; then
   PARSER_ARGS+=(--vram-probe-json "$OUT_ROOT/vram_probe/vram_summary.json")
+fi
+if [ "$ASYNC_GATE" = "1" ]; then
+  [ -f "$ASYNC_REF" ] && PARSER_ARGS+=(--async-check "$ASYNC_REF")
+  [ -n "$STATIC_USED" ] && PARSER_ARGS+=(--async-static-json "$STATIC_USED")
+  [ -n "$EXPECTED_TEXT" ] && PARSER_ARGS+=(--expected-text "$EXPECTED_TEXT")
 fi
 set +e
 "$PY" "$SCRIPT_DIR/perf_metrics.py" "${PARSER_ARGS[@]}"
@@ -435,7 +484,7 @@ log "metrics: $OUT_ROOT/metrics.json"
 import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
 status = {}
-for name in ("gate_old_w6", "gate_capacity"):
+for name in ("gate_old_w6", "gate_capacity", "gate_async"):
     p = d / f"{name}.json"
     if not p.exists():
         status[name] = "skipped"
@@ -444,8 +493,9 @@ for name in ("gate_old_w6", "gate_capacity"):
     rc = 2 if g and g.get("verdict") == "FAIL" else 0
     (d / f"{name}.exit").write_text(str(rc))
     status[name] = f"{g.get('verdict') if g else 'null'}(exit={rc})"
-print("[perf] gate status: old_w6=%s capacity=%s" % (
-    status.get("gate_old_w6", "skipped"), status.get("gate_capacity", "skipped")))
+print("[perf] gate status: old_w6=%s capacity=%s async=%s" % (
+    status.get("gate_old_w6", "skipped"), status.get("gate_capacity", "skipped"),
+    status.get("gate_async", "skipped")))
 PY
 echo "$ENGINE_FAIL" > "$OUT_ROOT/suite.exit"
 
@@ -461,15 +511,29 @@ fi
 #  * capacity-gate mode: capacity gate FAIL -> 2; the legacy w6 gate keeps its
 #    own gate_old_w6.exit (against the pre-capacity 04408ad reference its two
 #    capacity-mismatch rows are EXPECTED to FAIL), but does not flip the suite
-#    rc here -- the two gates are reported independently as required.
+#    rc here -- the gates are reported independently as required.
+#  * async gate FAIL (gate_async.exit=2) always flips the suite rc to 2.
 #  * other modes: parser rc (legacy --check FAIL -> 2) is preserved.
 if [ "$ENGINE_FAIL" -gt 0 ]; then
   RC=2
 elif [ "$CAP_GATE" = "1" ]; then
+  # Capacity mode deliberately isolates the legacy w6 gate: its two
+  # capacity-mismatch rows are EXPECTED to FAIL against the pre-capacity ref.
+  RC=0
   CAP_RC=0
   [ -f "$OUT_ROOT/gate_capacity.exit" ] && CAP_RC="$(cat "$OUT_ROOT/gate_capacity.exit")"
-  if [ "$CAP_RC" = "2" ]; then RC=2; else RC=0; fi
-  log "capacity-gate mode: suite rc follows gate_capacity.exit=$CAP_RC; " \
-      "legacy gate_old_w6.exit=$(cat "$OUT_ROOT/gate_old_w6.exit" 2>/dev/null || echo n/a) (independent)"
+  [ "$CAP_RC" = "2" ] && RC=2
+  ASYNC_RC=0
+  [ -f "$OUT_ROOT/gate_async.exit" ] && ASYNC_RC="$(cat "$OUT_ROOT/gate_async.exit")"
+  [ "$ASYNC_RC" = "2" ] && RC=2
+  log "capacity-gate mode: suite rc=$RC; capacity.exit=$CAP_RC " \
+      "async.exit=$ASYNC_RC legacy gate_old_w6.exit=$(cat "$OUT_ROOT/gate_old_w6.exit" 2>/dev/null || echo n/a) (independent)"
+elif [ "$ASYNC_GATE" = "1" ]; then
+  # Non-capacity async run: preserve parser RC (covers legacy --check FAIL),
+  # and enforce the async gate exit file explicitly.
+  ASYNC_RC=0
+  [ -f "$OUT_ROOT/gate_async.exit" ] && ASYNC_RC="$(cat "$OUT_ROOT/gate_async.exit")"
+  [ "$ASYNC_RC" = "2" ] && RC=2
+  log "async-gate mode: suite rc=$RC (parser rc); async.exit=$ASYNC_RC"
 fi
 exit "$RC"

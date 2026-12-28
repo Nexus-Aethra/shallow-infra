@@ -104,6 +104,57 @@ n36 物理 VRAM 探针；结束自动产出 `gate_old_w6.{json,md,exit}` 与
 `gate_capacity.{json,md,exit}`，任一门 FAIL 时套件退出码非 0（引擎失败
 另计 `suite.exit`）。
 
+## 阶段 3 异步门（`--async-gate`，2026-12-28 新增，基线 a7c2f36）
+
+背景：2.5 TPS 是**假异步/宿主阻塞链**（`issueExpertLoad(demand=true)` 内
+`eventSync+broker.poll`、`evictSlot` 宿主排空、逐层 D2H/compute sync、host probs
+TopK 预测器）所致，**不是 MI50 硬件上限**；本门只验证"宿主阻塞链已拆除"，
+**不设绝对 TPS 地板**（TPS 仅对 a7c2 before 基线做 >10% 回落 FAIL）。
+
+- 静态检查器 `check_async_blocking.py`（纯标准库、只读、无需 GPU）：
+  - `ASYNC-001` P0 demand 阻塞：`issueExpertLoad` demand 分支（expert_slot_pool.cpp）
+    与 `planLayer` demand-pin Loading 排空（expert_cache.cpp，第二个 demand 阻塞点）；
+  - `ASYNC-002` P0 `evictSlot` lambda 内 `eventSync/poll` 宿主排空；
+  - `ASYNC-003` P1 五个逐层模块（qwen4_moe/hc/gdn/qsa/ple）的 sync 调用点清单；
+  - `ASYNC-004` P1 `submitHostProbs` 热路径调用与 `TopKArgmaxPredictor` 实例化；
+  - `ASYNC-005` P2 `qwen4_moe.cpp` 逐层 `cache->poll`；
+  - `ASYNC-006` P2 绕过封装的直连 HIP/CUDA 同步；
+  - `ASYNC-007` P2 expert 子系统其余 `eventSync/poll`（waitForCompute 回退、
+    slot-map/assignment 上传排空、poll API），需逐点确认是否在 decode 热路径。
+  - 支持 `--allowlist`（按 rule+file+line/symbol 匹配，须含 reason/owner/expires；
+    命中项保留证据并在报告中单列，不静默消失）。检查器即使 verdict=BLOCKED 也
+    退出 0，由 parser 门判定 FAIL。
+- 运行时契约：stats.json 顶层 `async`（回退 `runtime.async` /
+  `runtime.gpu.async`，schema `shallow-infra-async/v1`），字段见
+  `docs/reports/STAGE3_PERF_GATE_PLAN.md` §3。候选未上报时相关行判 WARN/UNKNOWN，
+  **绝不假 PASS**。
+- 门函数 `run_async_check`（`ASYNC_DEFAULTS`）输出
+  `gate_async.{json,md,exit}`：静态 P0、decode 阻塞类 syncs/token（硬 ≤1，
+  仅 `logits_sample` 允许；broker 批量 poll 单列软限 ≤2/token）、稳态
+  demand_miss 等待（count=0、≤1ms/token）、eviction host_drained=0、H2D/token
+  对同口径 ref +15% WARN、prefetch yield/hits/loads/dropped、events slope、
+  lease（复用容量门）、TPS 回归、ids/text 精确对拍、VRAM、预测器形态。
+- 冻结基线：`baselines/a7c2f36_stage3_async_baseline.json`（before 粗口径上界，
+  全量计数器/15 decode token，含 prefill）与
+  `baselines/a7c2f36_async_static.json`（a7c2 树静态扫描冻结版：
+  3 P0 / 52 P1 / 8 P2，63 findings）。
+- 用法：
+
+```bash
+# 容量门 + 异步门同套件（flock 串行；旧 w6 门仍独立出结论）
+bash engine/tests/perf/run_perf.sh --capacity-gate --async-gate \
+  --async-baseline engine/tests/perf/baselines/a7c2f36_stage3_async_baseline.json \
+  --expected-ids "11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338"
+# 只跑静态扫描（不占 GPU）
+python3 engine/tests/perf/check_async_blocking.py --repo /home/wpp/si-wt/gpu-audit \
+  --json-out /tmp/async_static.json --md-out /tmp/async_static.md
+```
+
+旧 w6 门（`DEFAULT_THRESHOLDS`）、容量门（`CAPACITY_DEFAULTS`）、异步门
+（`ASYNC_DEFAULTS`）**三者分开报告，阈值互不修改**；`run_perf.sh` 仅在
+`--capacity-gate` 模式下让套件 rc 跟随容量门（隔离旧 w6 的预期 FAIL），
+异步门 FAIL 在任何模式下都使套件 rc=2。
+
 ## MTP 投机解码（`--mtp` / `--mtp-sweep`，2026-12-28 新增）
 
 - `run_perf.sh --mtp [D]`：单轮 MTP，透传引擎 `--mtp [D]`（裸 `--mtp`

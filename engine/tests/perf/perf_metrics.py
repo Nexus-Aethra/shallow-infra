@@ -169,6 +169,14 @@ def extract_stats(stats: dict | None):
     qsa = stats.get("qsa", {}) or {}
     mtp = stats.get("mtp", {}) if isinstance(stats.get("mtp"), dict) else {}
     page_cache = rt.get("page_cache", {}) if isinstance(rt.get("page_cache"), dict) else {}
+    # Stage 3 async contract (shallow-infra-async/v1).  Candidates may emit it at
+    # top level "async", or under runtime.async / runtime.gpu.async.  The whole
+    # dict is preserved verbatim so new leaves parse without parser changes.
+    async_block = None
+    for cand in (stats.get("async"), rt.get("async"), gpu.get("async")):
+        if isinstance(cand, dict) and cand:
+            async_block = cand
+            break
     pools_stats = mem.get("pools", []) or []
     pools_cleanup = mem_clean.get("pools", []) or []
     # 857d691+ emits the authoritative rich expert block at top-level "expert"
@@ -246,6 +254,10 @@ def extract_stats(stats: dict | None):
             ("free_calls", gpu.get("free_calls")),
             ("lease_count", gpu.get("lease_count")),
             ("upload_count", gpu.get("upload_count")),
+            ("host_syncs_decode", gpu.get("host_syncs_decode")),
+            ("host_syncs_prefill", gpu.get("host_syncs_prefill")),
+            ("h2d_bytes_decode", gpu.get("h2d_bytes_decode")),
+            ("d2h_bytes_decode", gpu.get("d2h_bytes_decode")),
         ),
         "gpu_cleanup": pick(
             ("host_syncs", gpu_clean.get("host_syncs")),
@@ -352,6 +364,7 @@ def extract_stats(stats: dict | None):
         ),
         "pools_stats": pools_stats,
         "pools_cleanup": pools_cleanup,
+        "async": async_block or {},
     }
 
 
@@ -464,6 +477,32 @@ def build_run(run_dir: Path, legacy=False, prompt_n=None, max_tokens=None,
     if parsed["total_wall_ms"] is not None and fws:
         overhead = parsed["total_wall_ms"] - sum(f["forward_ms"] for f in fws)
 
+    # Stage 3 coarse upper-bound normalization.  The a7c2 baseline has no
+    # decode-scoped counters: total counters include prefill, so dividing by
+    # decode tokens yields an explicit UPPER BOUND, never a pass/fail value.
+    async_block = ex.get("async", {}) or {}
+    async_derived = {}
+    if n_dec_fwd:
+        hs_dec = async_block.get("host_syncs_decode")
+        if hs_dec is None:
+            hs_dec = gpu.get("host_syncs_decode")
+        h2d_dec = async_block.get("h2d_bytes_decode")
+        if h2d_dec is None:
+            h2d_dec = gpu.get("h2d_bytes_decode")
+        async_derived = {
+            "decode_n": n_dec_fwd,
+            "host_syncs_per_decode_token_total_upper":
+                (gpu.get("host_syncs") / n_dec_fwd) if gpu.get("host_syncs") is not None else None,
+            "host_syncs_per_decode_token_decode_scoped":
+                (hs_dec / n_dec_fwd) if isinstance(hs_dec, (int, float)) else None,
+            "h2d_bytes_per_decode_token_total_upper":
+                (gpu.get("h2d_bytes") / n_dec_fwd) if gpu.get("h2d_bytes") is not None else None,
+            "h2d_bytes_per_decode_token_decode_scoped":
+                (h2d_dec / n_dec_fwd) if isinstance(h2d_dec, (int, float)) else None,
+            "demand_loads_per_decode_token_upper":
+                (ec.get("demand_loads") / n_dec_fwd) if ec.get("demand_loads") is not None else None,
+        }
+
     run = {
         "schema": "shallow-infra-perf-run/v1",
         "run_id": run_dir.name,
@@ -520,6 +559,8 @@ def build_run(run_dir: Path, legacy=False, prompt_n=None, max_tokens=None,
         "cleanup_present": ex.get("cleanup_present", False),
         "mtp": mtp,
         "page_cache": ex.get("page_cache", {}),
+        "async": ex.get("async", {}),
+        "async_derived": async_derived,
         "pools_stats": ex.get("pools_stats", []),
         "pools_cleanup": ex.get("pools_cleanup", []),
         "per_forward": {
@@ -639,8 +680,90 @@ def aggregate(runs):
             "expert_demand_loads_per_forward": ("per_forward", "expert_demand_loads"),
             "expert_evictions_per_forward": ("per_forward", "expert_evictions"),
             "expert_h2d_bytes_per_forward": ("per_forward", "expert_h2d_bytes"),
+            "decode_n": ("forwards", "decode_n"),
+            "async_host_syncs_total": ("async", "host_syncs_total"),
+            "async_host_syncs_decode": ("async", "host_syncs_decode"),
+            "async_host_syncs_prefill": ("async", "host_syncs_prefill"),
+            "async_decode_tokens": ("async", "decode_tokens"),
+            "async_demand_miss_count": ("async", "demand_miss", "count"),
+            "async_demand_miss_wait_ms_total": ("async", "demand_miss", "wait_ms_total"),
+            "async_demand_miss_wait_ms_max": ("async", "demand_miss", "wait_ms_max"),
+            "async_steady_count": ("async", "demand_miss", "steady_state_count"),
+            "async_steady_wait_ms": ("async", "demand_miss", "steady_state_wait_ms"),
+            "async_warmup_tokens": ("async", "demand_miss", "warmup_tokens"),
+            "async_demand_async_loads": ("async", "demand_miss", "async_loads"),
+            "async_demand_blocking_loads": ("async", "demand_miss", "blocking_loads"),
+            "async_evict_host_drained": ("async", "eviction", "host_drained_count"),
+            "async_evict_async_marker": ("async", "eviction", "async_marker_count"),
+            "async_evict_host_wait_ms": ("async", "eviction", "host_drain_wait_ms"),
+            "async_h2d_bytes_decode": ("async", "h2d_bytes_decode"),
+            "async_d2h_bytes_decode": ("async", "d2h_bytes_decode"),
+            "async_events_slope": ("async", "events_live_slope"),
+            "async_prefetch_hits": ("async", "prefetch", "hits"),
+            "async_prefetch_loads": ("async", "prefetch", "loads"),
+            "async_prefetch_dropped": ("async", "prefetch", "dropped"),
+            "async_prefetch_yield": ("async", "prefetch", "yield"),
+            "async_predictor_params": ("async", "predictor", "params"),
+            "async_predictor_probs_d2h": ("async", "predictor", "probs_d2h_per_token"),
         }
         med = {k: med_of(rs, p) for k, p in scalar_paths.items()}
+
+        # Generic flattening of the whole async contract so future candidate
+        # leaves are aggregated without parser edits.  Numeric leaves -> median;
+        # string leaves -> first non-empty value; host_sync_breakdown is a
+        # per-boundary dict and gets its own median dict.
+        def _flatten_numeric(d, prefix=""):
+            out = {}
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    key = f"{prefix}.{k}" if prefix else str(k)
+                    if isinstance(v, bool):
+                        continue
+                    if isinstance(v, (int, float)):
+                        out[key] = v
+                    elif isinstance(v, dict):
+                        out.update(_flatten_numeric(v, key))
+            return out
+
+        flat_keys = set()
+        flat_by_run = []
+        strings = {}
+        bd_keys = set()
+        bd_by_run = []
+        for r in rs:
+            ab = r.get("async") or {}
+            flat = _flatten_numeric(ab)
+            flat_by_run.append(flat)
+            flat_keys.update(flat)
+            for k, v in ab.items():
+                if isinstance(v, str) and v and k not in strings:
+                    strings[k] = v
+            pred = ab.get("predictor")
+            if isinstance(pred, dict):
+                for k, v in pred.items():
+                    if isinstance(v, str) and v and f"predictor.{k}" not in strings:
+                        strings[f"predictor.{k}"] = v
+            bd = ab.get("host_sync_breakdown")
+            if isinstance(bd, dict):
+                bd_by_run.append(bd)
+                bd_keys.update(bd.keys())
+        med["async_flat"] = {
+            k: _median([f[k] for f in flat_by_run if k in f]) for k in sorted(flat_keys)
+        }
+        med["async_strings"] = strings
+        bd_med = {}
+        for k in sorted(bd_keys):
+            vals = [bd[k] for bd in bd_by_run if isinstance(bd.get(k), (int, float))]
+            bd_med[k] = _median(vals) if vals else None
+        med["async_breakdown"] = bd_med
+        # Coarse upper-bound normalization from run-level derived fields.
+        for dk in ("host_syncs_per_decode_token_total_upper",
+                   "host_syncs_per_decode_token_decode_scoped",
+                   "h2d_bytes_per_decode_token_total_upper",
+                   "h2d_bytes_per_decode_token_decode_scoped",
+                   "demand_loads_per_decode_token_upper"):
+            med[dk] = _median([(r.get("async_derived") or {}).get(dk) for r in rs
+                               if (r.get("async_derived") or {}).get(dk) is not None])
         # Rates from median counters.
         dh, dl = med.get("expert_demand_hits"), med.get("expert_demand_loads")
         ph, pl = med.get("expert_prefetch_hits"), med.get("expert_prefetch_loads")
@@ -728,7 +851,8 @@ def fmt_pct(x):
     return "n/a" if x is None else f"{100 * x:.1f}%"
 
 
-def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
+def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None,
+                    async_check=None):
     lines = []
     lines.append("# Shallow Infra W5/W6 GPU 性能剖析报告（perf_metrics.py 生成）")
     lines.append("")
@@ -938,7 +1062,52 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
                      "容量门结论见 `gate_capacity.{json,md}` 与 W10 报告。")
         lines.append("")
 
-    lines.append("## 8. 复现")
+    if async_check:
+        lines.append("## 8. 异步门（Stage 3：真异步 GPU 融合验收，ASYNC_DEFAULTS）")
+        lines.append("")
+        lines.append(f"**总体结论: {async_check.get('verdict')}**"
+                     "（FAIL 阻断；WARN 需人工确认；UNKNOWN 表示埋点缺失，不得假 PASS）")
+        lines.append("")
+        ss = async_check.get("static_summary")
+        if ss:
+            lines.append(f"静态扫描：active={ss.get('active')} / total={ss.get('total')}，"
+                         f"allowlisted={ss.get('allowlisted')}，by_severity={ss.get('by_severity')}，"
+                         f"git={ss.get('git_head')}{' dirty' if ss.get('git_dirty') else ''}"
+                         f"{(' untracked=' + str(ss.get('untracked_count'))) if isinstance(ss.get('untracked_count'), int) else ''}")
+            lines.append("")
+        lines.append("| 检查 | 当前 | 阈值/参考 | 判定 | 备注 |")
+        lines.append("|---|---|---|:--:|---|")
+        for row in async_check.get("rows", []):
+            lines.append("| {name} | {cur} | {threshold} | **{verdict}** | {detail} |".format(
+                name=_mdcell(row.get("name", "")), cur=_mdcell(row.get("cur", "")),
+                threshold=_mdcell(row.get("threshold", "")),
+                verdict=_mdcell(row.get("verdict", "")), detail=_mdcell(row.get("detail", ""))))
+        lines.append("")
+        bp = async_check.get("breakdown_per_token")
+        if bp:
+            lines.append("boundary 拆分（每 decode token，中位）：")
+            lines.append("")
+            lines.append("| boundary | syncs/token |")
+            lines.append("|---|---:|")
+            for k, v in sorted(bp.items(), key=lambda kv: -(kv[1] or 0)):
+                lines.append(f"| {_mdcell(k)} | {v:.3f} |" if isinstance(v, (int, float))
+                             else f"| {_mdcell(k)} | {_mdcell(v)} |")
+            lines.append("")
+        if async_check.get("warnings"):
+            lines.append("**WARN 项（不阻断，需人工确认）：**")
+            for w in async_check["warnings"]:
+                lines.append(f"- {w}")
+            lines.append("")
+    else:
+        lines.append("## 8. 异步门（Stage 3：真异步 GPU 融合验收）")
+        lines.append("")
+        lines.append("本套件未传 `--async-gate`（或 parser 未收到 `--async-static-json`）；"
+                     "异步门结论见 `gate_async.{json,md}` 与 "
+                     "`docs/reports/STAGE3_PERF_GATE_PLAN.md`。旧 w6 门与容量门阈值冻结，"
+                     "与本门分开报告。")
+        lines.append("")
+
+    lines.append("## 9. 复现")
     lines.append("")
     lines.append("```bash")
     lines.append("cd /home/wpp/si-wt/gpu-audit")
@@ -950,6 +1119,10 @@ def render_markdown(agg, ref=None, check=None, meta=None, cap_check=None):
     lines.append("  --capacity-check engine/tests/perf/baselines/a7c2f36_fresh_metrics.json")
     lines.append("# MTP D=1..4 sweep（可与容量门套件分两次持锁运行）")
     lines.append("bash engine/tests/perf/run_perf.sh --mtp-sweep 1,2,3,4")
+    lines.append("# Stage 3 异步门（静态检查器 + 异步契约 + 旧门/容量门独立）")
+    lines.append("bash engine/tests/perf/run_perf.sh --capacity-gate --async-gate \\")
+    lines.append("  --async-baseline engine/tests/perf/baselines/a7c2f36_stage3_async_baseline.json \\")
+    lines.append("  --expected-ids 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338")
     lines.append("```")
     lines.append("")
     lines.append("> 所有 GPU 运行经 `flock /home/wpp/si-wt/.gpu_test.lock` 串行；脚本只运行本 worktree 构建的二进制，不触碰其他 worktree。")
@@ -1287,6 +1460,458 @@ def run_capacity_check(agg, ref=None, vram_probe=None, expected_ids=None,
             "vram_probe": vram_probe, "config": cfg}
 
 
+# ---------------------------------------------------------------------------
+# Stage 3 true-async GPU fusion gate
+# ---------------------------------------------------------------------------
+ASYNC_DEFAULTS = {
+    # Ordinary decode must have <=1 host-visible sync per token, and only the
+    # logits/sampling boundary is allowed to be host-visible.
+    "host_syncs_decode_per_token_hard": 1.0,
+    # Token-boundary batched broker.poll is a non-blocking drain; reported with
+    # a soft cap, never counted as a blocking sync.
+    "broker_poll_per_token_soft": 2.0,
+    # Steady-state demand-miss host wait must be ~0 (warmup excluded).
+    "steady_wait_ms_per_token": 1.0,
+    # Predictor quality target (WARN only): design target ~10 demand misses/tok.
+    "target_demand_miss_per_token": 10.0,
+    # H2D bytes/token vs same-scope ref: +15% WARN (prefetch policy may shift).
+    "h2d_regress_warn_tol": 0.15,
+    # TPS regression vs the a7c2 BEFORE baseline: >10% FAIL.  There is
+    # deliberately NO absolute TPS floor: 2.5 TPS is the false-async blocking
+    # chain, not a hardware ceiling, and must not be accepted as a target.
+    "tps_regress_fail_tol": 0.10,
+    "vram_peak_limit_gib": 14.0,
+    "vram_delta_after_suite_mib": 256,
+    "events_slope_abs_per_token": 0.1,
+    "events_range_tol": 2,
+}
+
+# Boundary classification for host_sync_breakdown (contract v1).
+LOGITS_BOUNDARY_RE = re.compile(r"^logits", re.I)
+BROKER_POLL_BOUNDARY_RE = re.compile(r"broker.*poll|batch.*poll", re.I)
+
+
+def _async_ref_median(ref):
+    if not ref:
+        return None
+    if isinstance(ref.get("canonical_median"), dict):
+        return ref["canonical_median"]
+    return _ref_canonical_median(ref)
+
+
+def _norm_ws(s):
+    return " ".join((s or "").split())
+
+
+def run_async_check(agg, static=None, ref=None, expected_ids=None,
+                    expected_text=None, vram_probe=None, vram_delta_bytes=None,
+                    vram_limit_gib=None, tps_regress_tol=None):
+    """Stage 3 acceptance gate: prove the host-blocking chain is gone.
+
+    Three evidence sources are combined:
+      1. static checker JSON (check_async_blocking.py) -- P0/P1/P2 patterns;
+      2. runtime async contract block (shallow-infra-async/v1) from stats;
+      3. existing canonical/capacity aggregates (TPS, ids/text, VRAM, slope).
+    Missing instrumentation is WARN/UNKNOWN, never a fake PASS.  The legacy
+    w6 gate and the capacity gate are reported separately and their thresholds
+    are frozen; this gate has its own ASYNC_DEFAULTS.
+    """
+    cfg = dict(ASYNC_DEFAULTS)
+    if vram_limit_gib is not None:
+        cfg["vram_peak_limit_gib"] = vram_limit_gib
+    if tps_regress_tol is not None:
+        cfg["tps_regress_fail_tol"] = tps_regress_tol
+
+    rows = []
+    warnings = []
+    hard_fail = False
+
+    def add(name, cur, thr, verdict, ref="", detail=""):
+        nonlocal hard_fail
+        if verdict == "FAIL":
+            hard_fail = True
+        if verdict == "WARN":
+            warnings.append(f"{name}: {cur}")
+        rows.append({"name": name, "ref": ref, "cur": cur, "threshold": thr,
+                     "verdict": verdict, "detail": detail})
+
+    cur_canon = agg["groups"].get("canonical_t16") or agg["groups"].get("canonical")
+    cm = cur_canon["median"] if cur_canon else {}
+    af = cm.get("async_flat", {}) or {}
+    astr = cm.get("async_strings", {}) or {}
+    bd = cm.get("async_breakdown", {}) or {}
+    decode_tokens = af.get("decode_tokens")
+    if decode_tokens is None:
+        decode_tokens = cm.get("decode_n")
+    decode_n = cm.get("decode_n")
+
+    # ---- 1. static blocking-pattern scan ----------------------------------
+    if not static:
+        add("静态宿主阻塞扫描 (ASYNC-001..007)", "未提供 --async-static-json",
+            "候选树必须经 check_async_blocking.py 扫描", "WARN",
+            detail="无静态证据时不能判定阻塞链已清除；运行 run_perf --async-gate 会自动扫描")
+        static_summary = None
+    else:
+        findings = static.get("findings", []) or []
+        active = [f for f in findings if not f.get("allowlisted")]
+        allowed = [f for f in findings if f.get("allowlisted")]
+        by_sev = {}
+        for f in active:
+            by_sev[f["severity"]] = by_sev.get(f["severity"], 0) + 1
+        p0 = [f for f in active if f["severity"] == "P0"]
+        p1 = [f for f in active if f["severity"] == "P1"]
+        p2 = [f for f in active if f["severity"] == "P2"]
+        git_info = static.get("git") if isinstance(static.get("git"), dict) else {}
+        static_summary = {
+            "verdict": static.get("verdict"),
+            "total": len(findings), "active": len(active),
+            "allowlisted": len(allowed), "by_severity": by_sev,
+            "git_head": static.get("git_head") or git_info.get("head"),
+            "git_dirty": static.get("git_dirty") if static.get("git_dirty") is not None
+                         else git_info.get("dirty"),
+            "untracked_count": static.get("untracked_count"),
+        }
+        head = static_summary["git_head"] or "?"
+        dirty = " dirty" if static_summary["git_dirty"] else ""
+        untracked = static_summary.get("untracked_count")
+        untracked_s = f", untracked={untracked}" if isinstance(untracked, int) else ""
+        if p0:
+            locs = "; ".join(f"{f['id']} {f['file']}:{f['line']}" for f in p0[:8])
+            add("P0 宿主阻塞模式（demand/evict 内 eventSync+poll）",
+                f"{len(p0)} 处 active: {locs}",
+                "ASYNC-001/002 清零；allowlist 必须写明理由/owner/过期",
+                "FAIL", detail=f"git {head}{dirty}{untracked_s}；完整证据见 async_static.md")
+        else:
+            add("P0 宿主阻塞模式（demand/evict 内 eventSync+poll）",
+                "0 active" + (f"（{len(allowed)} allowlisted）" if allowed else ""),
+                "ASYNC-001/002 清零", "PASS",
+                detail=f"git {head}{dirty}{untracked_s}")
+        if p1:
+            locs = "; ".join(f"{f['id']} {f['file']}:{f['line']} {f.get('boundary','')}"
+                             for f in p1[:8])
+            add("P1 逐层同步/host-probs 边界清单",
+                f"{len(p1)} 处 active（{locs}）",
+                "decode 热路径上的逐层 D2H/compute sync 必须由 runtime boundary 对账清零或入 allowlist",
+                "WARN", detail="静态清单不等于运行时阻塞；需与 host_sync_breakdown 对账")
+        else:
+            add("P1 逐层同步/host-probs 边界清单", "0 active", "逐层 boundary 清零或 allowlist", "PASS")
+        if p2:
+            add("P2 expert 子系统其余 eventSync/poll 清单",
+                f"{len(p2)} 处 active（" +
+                "; ".join(f"{f['file']}:{f['line']}" for f in p2[:6]) + "）",
+                "逐一确认是否在 decode 热路径；prefill/容量增长路径可 allowlist",
+                "WARN")
+        if allowed:
+            add("allowlist 命中（保留证据，不静默消失）",
+                f"{len(allowed)} 条", "理由/owner/expires 齐全", "WARN",
+                detail="; ".join(f"{f['id']} {f['file']}:{f['line']} — {f.get('allowlist_reason')}"
+                                 for f in allowed[:5]))
+
+    # ---- 2. host_syncs/token with boundary classification -----------------
+    total_bd = sum(v for v in bd.values() if isinstance(v, (int, float))) if bd else None
+    if bd and decode_tokens:
+        blocking = {}
+        logits = {}
+        broker = {}
+        for k, v in bd.items():
+            if not isinstance(v, (int, float)):
+                continue
+            if LOGITS_BOUNDARY_RE.search(k):
+                logits[k] = v
+            elif BROKER_POLL_BOUNDARY_RE.search(k):
+                broker[k] = v
+            else:
+                blocking[k] = v
+        b_total = sum(blocking.values())
+        l_total = sum(logits.values())
+        p_total = sum(broker.values())
+        b_per = b_total / decode_tokens
+        l_per = l_total / decode_tokens
+        p_per = p_total / decode_tokens
+        add("decode 阻塞类 host_syncs/token（boundary 全口径）",
+            f"{b_per:.3f}（{b_total:.0f}/{decode_tokens:.0f} tok；"
+            f"host-visible 合计 {total_bd/decode_tokens:.3f}/tok）",
+            f"≤ {cfg['host_syncs_decode_per_token_hard']:.1f}/token，且仅 logits 边界可宿主同步",
+            "PASS" if b_per <= cfg["host_syncs_decode_per_token_hard"] + 1e-9 else "FAIL",
+            detail="blocking 明细: " + ", ".join(f"{k}={v:.0f}" for k, v in
+                                                  sorted(blocking.items(), key=lambda kv: -kv[1])[:10]))
+        add("logits/sampling 边界 host_syncs/token",
+            f"{l_per:.3f}（{l_total:.0f}）",
+            "≤ 1.0/token（每 token 一次采样边界）",
+            "PASS" if l_per <= 1.0 + 1e-9 else "FAIL",
+            detail="; ".join(f"{k}={v:.0f}" for k, v in logits.items()) or "breakdown 无 logits 键")
+        if broker:
+            add("token 边界 broker 批量 poll/token（非阻塞 drain，软限）",
+                f"{p_per:.3f}（{p_total:.0f}）",
+                f"≤ {cfg['broker_poll_per_token_soft']:.1f}/token（软限 WARN；不得在 demand/evict 内逐个 poll）",
+                "PASS" if p_per <= cfg["broker_poll_per_token_soft"] + 1e-9 else "WARN",
+                detail="; ".join(f"{k}={v:.0f}" for k, v in broker.items()))
+        gate_breakdown = {k: (v / decode_tokens if isinstance(v, (int, float)) else v)
+                          for k, v in bd.items()}
+    elif af.get("host_syncs_decode") is not None and decode_tokens:
+        per = af["host_syncs_decode"] / decode_tokens
+        add("decode host_syncs/token（无 boundary 拆分，按 decode 总数）",
+            f"{per:.3f}（{af['host_syncs_decode']:.0f}/{decode_tokens:.0f}）",
+            f"≤ {cfg['host_syncs_decode_per_token_hard']:.1f}/token；需补 host_sync_breakdown 才能确认边界",
+            "PASS" if per <= cfg["host_syncs_decode_per_token_hard"] + 1e-9 else "FAIL",
+            detail="候选未上报 host_sync_breakdown，无法区分 logits 与阻塞边界，建议补埋点")
+        gate_breakdown = None
+    else:
+        upper = cm.get("host_syncs_per_decode_token_total_upper")
+        add("decode host_syncs/token（分口径缺失，UNKNOWN）",
+            (f"粗上界 {upper:.1f}/token（total {cm.get('host_syncs')}/decode_n={decode_n}，含 prefill）"
+             if upper is not None else "无任何 host_syncs 数据"),
+            "需 async.host_syncs_decode + host_sync_breakdown；粗上界含 prefill，不能据此判达标",
+            "WARN",
+            detail="旧 a7c2 基线只有全口径计数器；WARN 表示证据不足，不得判 PASS")
+        gate_breakdown = None
+    add("host_syncs 总量 / 每 forward（连续性对照）",
+        f"{cm.get('host_syncs')} / {cm.get('host_syncs_per_forward') and round(cm['host_syncs_per_forward'], 1)}",
+        "与旧门口径一致，仅作趋势对照", "PASS",
+        detail="旧 w6 门阈值冻结，由 gate_old_w6 独立判定")
+
+    # ---- 3. demand miss wait ----------------------------------------------
+    dm_count = af.get("demand_miss.count")
+    if dm_count is not None or af.get("demand_miss.steady_state_count") is not None:
+        steady_n = af.get("demand_miss.steady_state_count") or 0
+        steady_ms = af.get("demand_miss.steady_state_wait_ms") or 0.0
+        wait_total = af.get("demand_miss.wait_ms_total")
+        blocking_loads = af.get("demand_miss.blocking_loads")
+        async_loads = af.get("demand_miss.async_loads")
+        add("稳态 demand_miss 宿主等待次数（warmup 除外）",
+            f"steady={steady_n}, total_miss={dm_count}, blocking_loads={blocking_loads}, async_loads={async_loads}",
+            "steady_state_count=0（demand 不得 eventSync+poll）",
+            "PASS" if steady_n == 0 else "FAIL",
+            detail=f"wait_ms_total={wait_total}, wait_ms_max={af.get('demand_miss.wait_ms_max')}")
+        if decode_tokens:
+            per_tok = steady_ms / decode_tokens
+            add("稳态 demand_miss 等待 ms/token",
+                f"{per_tok:.4f}（steady_wait_ms={steady_ms:.1f}/{decode_tokens:.0f} tok）",
+                f"≤ {cfg['steady_wait_ms_per_token']:.1f} ms/token",
+                "PASS" if per_tok <= cfg["steady_wait_ms_per_token"] else "FAIL")
+            if dm_count is not None:
+                miss_per_tok = dm_count / decode_tokens
+                add("demand miss/token（预测器质量目标，非阻塞）",
+                    f"{miss_per_tok:.2f}/token（count={dm_count:.0f}）",
+                    f"设计目标 ≈ {cfg['target_demand_miss_per_token']:.0f}/token；"
+                    "超出说明预取/预测质量不足，应改进 21M MLP 与 prefetch 策略",
+                    "PASS" if miss_per_tok <= cfg["target_demand_miss_per_token"] * 1.5 else "WARN",
+                    detail="miss 只影响性能；正确性不依赖预测器，miss 走异步高优预取")
+        if blocking_loads:
+            add("阻塞式 demand load 计数（含 warmup）",
+                f"{blocking_loads}", "稳态应为 0；warmup 可计但需单列", "WARN")
+    else:
+        add("demand_miss_wait 埋点", "未上报 async.demand_miss.*",
+            "需 count/wait_ms_total/wait_ms_max/steady_state_*/async_loads/blocking_loads",
+            "WARN", detail="静态 ASYNC-001 仍会对 demand 内 eventSync+poll 判 P0")
+
+    # ---- 4. eviction host drain -------------------------------------------
+    hd = af.get("eviction.host_drained_count")
+    if hd is not None or af.get("eviction.async_marker_count") is not None:
+        add("eviction 宿主排空次数（eventSync+poll 复用槽位）",
+            f"host_drained={hd}, async_marker={af.get('eviction.async_marker_count')}, "
+            f"wait_ms={af.get('eviction.host_drain_wait_ms')}",
+            "host_drained_count=0；evict 走 compute marker + copy stream wait / EVICTING 延迟回收",
+            "PASS" if (hd or 0) == 0 else "FAIL")
+    else:
+        add("eviction host drain 埋点", "未上报 async.eviction.*",
+            "需 host_drained_count/async_marker_count/host_drain_wait_ms", "WARN",
+            detail="静态 ASYNC-002 覆盖 evictSlot lambda 内 eventSync+poll")
+
+    # ---- 5. H2D bytes/token ----------------------------------------------
+    h2d_dec = af.get("h2d_bytes_decode")
+    if h2d_dec is not None and decode_tokens:
+        h2d_per = h2d_dec / decode_tokens
+        scope = "decode 分口径"
+    elif cm.get("h2d_bytes") is not None and decode_n:
+        h2d_per = cm.get("h2d_bytes") / decode_n
+        scope = "粗上界（total/decode_n，含 prefill）"
+    else:
+        h2d_per, scope = None, "无数据"
+    if h2d_per is not None:
+        rm = _async_ref_median(ref)
+        ref_per = None
+        ref_scope = ""
+        if rm:
+            if rm.get("async_h2d_bytes_decode") is not None and decode_tokens:
+                ref_per = rm["async_h2d_bytes_decode"] / decode_tokens
+                ref_scope = "decode 分口径"
+            elif rm.get("h2d_bytes") is not None and rm.get("decode_n"):
+                ref_per = rm["h2d_bytes"] / rm["decode_n"]
+                ref_scope = "粗上界"
+        if ref_per:
+            delta = (h2d_per - ref_per) / ref_per
+            add(f"H2D bytes/token（{scope}）",
+                f"{h2d_per/2**20:.2f} MiB/token vs ref {ref_per/2**20:.2f}（{ref_scope}，{delta*100:+.1f}%）",
+                f"同口径对比，超 +{cfg['h2d_regress_warn_tol']*100:.0f}% WARN（预取策略可改变流量）",
+                "PASS" if delta <= cfg["h2d_regress_warn_tol"] else "WARN",
+                ref=f"{ref_per:.0f} B/tok")
+        else:
+            add(f"H2D bytes/token（{scope}）", f"{h2d_per/2**20:.2f} MiB/token",
+                "缺少同口径 ref；仅记录，不判回归", "WARN")
+        if af.get("d2h_bytes_decode") is not None and decode_tokens:
+            add("D2H bytes/token（decode 分口径）",
+                f"{af['d2h_bytes_decode']/decode_tokens/2**20:.3f} MiB/token",
+                "probs/ids/weights 应仅在 token 边界异步 D2H ring 回收", "PASS")
+
+    # ---- 6. prefetch yield/hits/loads/dropped -----------------------------
+    pf_hits = af.get("prefetch.hits")
+    pf_loads = af.get("prefetch.loads")
+    pf_drop = af.get("prefetch.dropped")
+    pf_yield = af.get("prefetch.yield")
+    if pf_hits is None:
+        pf_hits = cm.get("expert_prefetch_hits")
+        pf_loads = cm.get("expert_prefetch_loads")
+        pf_drop = cm.get("expert_prefetch_dropped")
+        pf_yield = cm.get("expert_prefetch_yield")
+    if pf_hits is not None or pf_loads is not None:
+        yld = pf_yield if pf_yield is not None else (
+            (pf_hits / pf_loads) if pf_hits is not None and pf_loads else None)
+        yld_s = f"{yld:.4f}" if isinstance(yld, (int, float)) else "n/a"
+        add("prefetch yield/hits/loads/dropped",
+            f"yield={yld_s}, hits={pf_hits}, "
+            f"loads={pf_loads}, dropped={pf_drop}",
+            "yield 需显著高于 a7c2 的 0.2341（预测器/调度改进）；dropped 需可解释",
+            "WARN" if (pf_drop or 0) > 0 else "PASS",
+            detail="yield=命中的有效预取/预取 load 数；dropped 为置信门丢弃，需报告原因")
+
+    # ---- 7. events_live slope --------------------------------------------
+    series = agg.get("capacity_series") or []
+    ev_pts = [(p["n"], p["events_live_cleanup"]) for p in series
+              if p.get("events_live_cleanup") is not None]
+    slope = af.get("events_live_slope")
+    if len(ev_pts) >= 2:
+        xs = [n for n, _ in ev_pts]
+        ys = [v for _, v in ev_pts]
+        s = _linfit_slope(xs, ys)
+        spread = max(ys) - min(ys)
+        ok = spread <= cfg["events_range_tol"] and (
+            s is not None and abs(s) <= cfg["events_slope_abs_per_token"])
+        add("events_live 斜率≈0（N sweep 复用容量门序列）",
+            f"slope={s:+.4f}/tok, range={spread}, values={ys}",
+            f"|slope|≤{cfg['events_slope_abs_per_token']}, range≤{cfg['events_range_tol']}",
+            "PASS" if ok else "FAIL")
+    elif isinstance(slope, (int, float)):
+        add("events_live 斜率（候选上报）", f"{slope:+.4f}/tok",
+            f"|slope|≤{cfg['events_slope_abs_per_token']}",
+            "PASS" if abs(slope) <= cfg["events_slope_abs_per_token"] else "FAIL")
+    else:
+        add("events_live 斜率", "无 cap_n* 序列且未上报 async.events_live_slope",
+            "需 --capacity-gate 套件或候选埋点", "WARN")
+
+    # ---- 8. lease growth (delegated to capacity gate) --------------------
+    cap_gate = agg.get("capacity_gate")
+    if cap_gate is not None:
+        add("lease 无增长/无泄漏（复用容量门结论，不重复判定）",
+            f"capacity_gate={cap_gate.get('verdict')}",
+            "容量门硬顶/归还口径独立冻结",
+            "PASS" if cap_gate.get("verdict") != "FAIL" else "FAIL",
+            detail="详见 gate_capacity.md；异步门不修改其阈值")
+    else:
+        add("lease 无增长（容量门未运行）", "未跑 --capacity-gate",
+            "lease 泄漏由独立容量门覆盖；建议同套件补跑", "WARN")
+
+    # ---- 9. TPS (no absolute floor; regression vs before baseline) -------
+    tps = cm.get("decode_tps_median")
+    rm = _async_ref_median(ref)
+    ref_tps = (rm or {}).get("decode_tps_median")
+    if tps is not None:
+        if ref_tps:
+            delta = (tps - ref_tps) / ref_tps
+            add("decode TPS 对 a7c2 before 基线回归",
+                f"{tps:.3f} TPS vs ref {ref_tps:.3f}（{delta*100:+.1f}%）",
+                f"回落 >{cfg['tps_regress_fail_tol']*100:.0f}% FAIL（不设绝对 TPS 地板）",
+                "PASS" if delta >= -cfg["tps_regress_fail_tol"] else "FAIL",
+                ref=f"{ref_tps:.3f} TPS",
+                detail="2.5 TPS 是假异步/宿主阻塞链产物，不是 MI50 上限；阶段3 目标是消除阻塞链后实测提升")
+        else:
+            add("decode TPS（无 before ref，仅记录）", f"{tps:.3f} TPS",
+                "建议 --async-baseline a7c2f36_stage3_async_baseline.json", "PASS",
+                detail="明确不设绝对 TPS 地板；禁止把 2.5 TPS 当硬件上限接受")
+
+    # ---- 10. ids/text parity ---------------------------------------------
+    if cur_canon:
+        ids_list = [r.get("generated_ids") for r in cur_canon.get("runs", [])
+                    if r.get("generated_ids")]
+        ids_consistent = len({json.dumps(x) for x in ids_list}) <= 1
+        ids_match = True
+        if expected_ids and ids_list:
+            ids_match = all(x == expected_ids for x in ids_list)
+        add("ids 精确对拍（跨轮 + expected）",
+            f"runs={len(ids_list)}, cross-rep={'same' if ids_consistent else 'DIFF'}, "
+            f"expected={'match' if ids_match else ('MISMATCH' if expected_ids else 'n/a')}",
+            "必须逐 token 完全一致（异步预取不得影响正确性）",
+            "PASS" if ids_consistent and ids_match else "FAIL")
+        hashes = cm.get("stdout_hashes") or []
+        text_same = len(hashes) <= 1
+        text_match = True
+        text_detail = f"sha16={hashes}"
+        if expected_text:
+            norm_exp = _norm_ws(expected_text)
+            missing = []
+            for r in cur_canon.get("runs", []):
+                txt = ""
+                lf = r.get("log_files") or {}
+                sp = lf.get("stdout")
+                if sp and Path(sp).exists():
+                    txt = Path(sp).read_text(errors="replace")
+                elif r.get("stdout_text"):
+                    txt = r["stdout_text"]
+                if norm_exp not in _norm_ws(txt):
+                    missing.append(r.get("run_id"))
+            text_match = not missing
+            text_detail += f"; expected-text {'match' if text_match else 'MISSING in ' + ','.join(missing[:3])}"
+        add("text 精确对拍（stdout sha 跨轮" + (" + 期望片段" if expected_text else "") + "）",
+            f"cross-rep={'same' if text_same else 'DIFF'}; {text_detail}",
+            "stdout 文本必须与基线逐字一致；异步只允许改变时序",
+            "PASS" if text_same and text_match else "FAIL")
+
+    # ---- 11. physical VRAM + suite delta ----------------------------------
+    if vram_probe and vram_probe.get("vram_peak_bytes") is not None:
+        peak = int(vram_probe["vram_peak_bytes"])
+        limit = int(cfg["vram_peak_limit_gib"] * 2 ** 30)
+        add("物理 VRAM 峰值 (1Hz rocm-smi)", f"{peak/2**30:.3f} GiB",
+            f"≤ {cfg['vram_peak_limit_gib']:.0f} GiB",
+            "PASS" if peak <= limit else "FAIL",
+            detail=f"samples={vram_probe.get('samples')}")
+    else:
+        add("物理 VRAM 峰值 (1Hz rocm-smi)", "n/a",
+            f"≤ {cfg['vram_peak_limit_gib']:.0f} GiB", "WARN",
+            detail="未提供 vram_summary.json")
+    if vram_delta_bytes is not None:
+        limit = cfg["vram_delta_after_suite_mib"] * 2 ** 20
+        add("套件后 VRAM 回到基线 (before→after)",
+            f"delta={vram_delta_bytes} B ({vram_delta_bytes/2**20:.1f} MiB)",
+            f"|delta|≤{cfg['vram_delta_after_suite_mib']} MiB；历史空闲基线 88,506,368 B±驱动底噪",
+            "PASS" if abs(vram_delta_bytes) <= limit else "FAIL")
+
+    # ---- 12. predictor shape ---------------------------------------------
+    kind = astr.get("predictor.kind") or af.get("predictor.kind")
+    probs_d2h = af.get("predictor.probs_d2h_per_token")
+    params = af.get("predictor.params")
+    if kind:
+        k = str(kind).lower()
+        if "mlp" in k or "async_ring" in k or "ring" in k and "topk" not in k:
+            add("预测器形态（真 21M MLP / 异步 ring）",
+                f"kind={kind}, params={params}, probs_d2h/tok={probs_d2h}",
+                "阶段3 目标：21.04M int8≈21MB CPU sidecar MLP 或可验证更强模型；probs 走 token 边界异步 ring",
+                "PASS")
+        else:
+            add("预测器形态（仍是 host probs TopKArgmax）",
+                f"kind={kind}, params={params}, probs_d2h/tok={probs_d2h}",
+                "需替换为 21M MLP sidecar/更强可验证模型并去逐层 submitHostProbs",
+                "WARN")
+    else:
+        add("预测器形态", "未上报 async.predictor.kind",
+            "需上报 kind/params/probs_d2h_per_token；静态 ASYNC-004 同步检查", "WARN")
+
+    verdict = "FAIL" if hard_fail else ("WARN" if warnings else "PASS")
+    return {"schema": "shallow-infra-async-gate/v1", "verdict": verdict,
+            "rows": rows, "warnings": warnings,
+            "static_summary": static_summary, "breakdown_per_token": gate_breakdown,
+            "config": cfg}
+
+
 def _mdcell(x):
     return str("" if x is None else x).replace("|", "\\|").replace("\n", "<br>")
 
@@ -1323,6 +1948,11 @@ def main():
     ap.add_argument("--vram-limit-gib", type=float, default=None)
     ap.add_argument("--vram-delta-bytes", type=int, default=None, help="suite after-before VRAM delta")
     ap.add_argument("--expected-ids", default=None, help="space/comma separated canonical ids")
+    ap.add_argument("--async-check", default=None, help="Stage3 async gate reference baseline JSON")
+    ap.add_argument("--async-static-json", default=None, help="check_async_blocking.py JSON output")
+    ap.add_argument("--expected-text", default=None, help="expected stdout text fragment for text parity")
+    ap.add_argument("--async-vram-limit-gib", type=float, default=None)
+    ap.add_argument("--async-tps-regress-tol", type=float, default=None)
     ap.add_argument("--extract-gates", default=None, help="extract gate JSON/MD from an aggregate metrics.json")
     ap.add_argument("--out-dir", default=None, help="output dir for --extract-gates")
     ap.add_argument("--label", default=None, help="override group label (legacy mode)")
@@ -1335,6 +1965,7 @@ def main():
         outdir.mkdir(parents=True, exist_ok=True)
         old = agg.get("regression")
         cap = agg.get("capacity_gate")
+        asyn = agg.get("async_gate")
         written = []
         # Only emit artifacts for gates that actually ran; a pure MTP sweep
         # suite has neither and must not leave misleading "null" gate files.
@@ -1348,6 +1979,11 @@ def main():
             (outdir / "gate_capacity.md").write_text(
                 gate_to_md("容量感知门（capacity gate，102 槽口径）", cap))
             written.append("gate_capacity")
+        if asyn is not None:
+            (outdir / "gate_async.json").write_text(json.dumps(asyn, ensure_ascii=False, indent=2))
+            (outdir / "gate_async.md").write_text(
+                gate_to_md("阶段 3 异步门（true-async GPU fusion，ASYNC_DEFAULTS）", asyn))
+            written.append("gate_async")
         print(f"gates extracted to {outdir}: {', '.join(written) if written else '(none ran)'}")
         return 0
 
@@ -1400,8 +2036,30 @@ def main():
             agg, ref=cap_ref, vram_probe=vram_probe, expected_ids=expected_ids,
             vram_limit_gib=args.vram_limit_gib, vram_delta_bytes=args.vram_delta_bytes)
         agg["capacity_gate"] = cap_check
+    async_check = None
+    if args.async_check or args.async_static_json:
+        async_ref = None
+        if args.async_check:
+            async_ref = json.loads(Path(args.async_check).read_text())
+        static_json = None
+        if args.async_static_json and Path(args.async_static_json).exists():
+            static_json = json.loads(Path(args.async_static_json).read_text())
+        expected_ids_async = None
+        if args.expected_ids:
+            expected_ids_async = [int(x) for x in re.split(r"[\s,]+", args.expected_ids.strip()) if x]
+        vram_probe_async = None
+        if args.vram_probe_json and Path(args.vram_probe_json).exists():
+            vram_probe_async = json.loads(Path(args.vram_probe_json).read_text())
+        async_check = run_async_check(
+            agg, static=static_json, ref=async_ref,
+            expected_ids=expected_ids_async, expected_text=args.expected_text,
+            vram_probe=vram_probe_async, vram_delta_bytes=args.vram_delta_bytes,
+            vram_limit_gib=args.async_vram_limit_gib,
+            tps_regress_tol=args.async_tps_regress_tol)
+        agg["async_gate"] = async_check
     meta = json.loads(args.meta) if args.meta else None
-    md = render_markdown(agg, check=check, meta=meta, cap_check=cap_check)
+    md = render_markdown(agg, check=check, meta=meta, cap_check=cap_check,
+                         async_check=async_check)
 
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(agg, ensure_ascii=False, indent=2))
@@ -1409,7 +2067,9 @@ def main():
         Path(args.out_md).write_text(md)
     if not args.out_json and not args.out_md:
         print(md)
-    if (check and check["verdict"] == "FAIL") or (cap_check and cap_check["verdict"] == "FAIL"):
+    if ((check and check["verdict"] == "FAIL")
+            or (cap_check and cap_check["verdict"] == "FAIL")
+            or (async_check and async_check["verdict"] == "FAIL")):
         return 2
     return 0
 
