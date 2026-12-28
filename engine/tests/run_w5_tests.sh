@@ -143,7 +143,7 @@ if [[ "${SI_W5_SKIP_QWEN:-0}" != "1" ]]; then
       ./build/shallow-infra-engine \
         --model-dir "$QWEN_MODEL" \
         --prompt "The capital of France is" \
-        --max-tokens 16 --gpu --mtp --verbose \
+        --max-tokens 16 --gpu --mtp --mtp-gpu --verbose \
         --stats-out "$LOG_DIR/qwen_mtp_stats.json" \
         --mtp-stats-out "$LOG_DIR/qwen_mtp_stats_out.json" \
         >"$LOG_DIR/qwen_mtp.out" 2>"$LOG_DIR/qwen_mtp.err"
@@ -157,7 +157,7 @@ if [[ "${SI_W5_SKIP_QWEN:-0}" != "1" ]]; then
         grep -E "\[mtp\] ids:" "$LOG_DIR/qwen_mtp.err" || true
         exit 22
       fi
-      python3 "$ROOT/engine/tests/check_w5_stats.py" \
+      SI_W5_EXPECT_MTP_GPU=1 python3 "$ROOT/engine/tests/check_w5_stats.py" \
         "$LOG_DIR/qwen_gpu_stats.json" "$LOG_DIR/qwen_mtp_stats_out.json" "$EXPECTED_IDS"
       grep -E "\[mtp\] ids:|drafts_|acceptance" "$LOG_DIR/qwen_mtp.err" | tail -20 || true
     fi
