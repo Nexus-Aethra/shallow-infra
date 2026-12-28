@@ -1,5 +1,9 @@
 # W9-B ↔ A 线接口契约：异步 demand 加载、slot_map 代际 fence、设备侧规划过渡
 
+> **【SUPERSEDED，2026-12-28，main@a1625bc】本文是阶段 2（W9-B）过渡实现的接口契约历史记录，不是阶段 3 目标架构。**
+> 阶段 3 已废止“demand miss 异步加载 / CPU 补救 / 每层 host `planLayer` 规划”方向：目标为 GPU 只用当前活跃显存常驻专家连续完成本层计算，不向 CPU 发 miss 请求、不等临时专家 H2D；CPU 只做预测并通过 copy stream 提前异步预取下一组专家段到 inactive 槽位，token 边界经 event/fence 切换段表 generation；运行时状态（GDN/QSA KV/indexer）采用软件虚拟分页并由设备侧查页表。
+> 当前目标设计以 `docs/design/00_ARCH_PRINCIPLES_AND_CURRENT_GAP.md`、`02_EXPERT_SEGMENT_SWAP_AND_PREDICTOR.md`、`03_CONTINUOUS_GPU_EXECUTION_AND_DEVICE_ROUTING.md`、`04_SYNC_D2H_INVENTORY_AND_HARD_FENCES.md`、`05_STATE_PAGING_KV_GDN_INDEXER.md`、`06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md` 为准；本文中 A2 异步 demand / per-layer `planLayer` / `endStep` 过渡步骤仅保留为阶段 2 实现历史与 legacy 回归参考，不得再作为阶段 3 默认路径或验收依据。
+
 - 分支：`gpu/w4-expert`（worktree `/home/wpp/si-wt/w4-expert`），基点 `main@a7c2f36`
 - 日期：2026-12-28；状态：**契约已定，A2/ fenced-flush 随 W9-B 收尾提交落地（默认关闭，零行为变化）**
 - 对接：A 线 `gpu/sync-pipeline`（`/home/wpp/si-wt/sync-pipeline`，设计评审 `ca14216`，`docs/reports/W7_01_SYNC_PIPELINE_IMPL_DESIGN.md` §4/§9-P3）

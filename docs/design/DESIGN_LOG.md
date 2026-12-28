@@ -1,0 +1,100 @@
+# 阶段 3 设计决策与变更日志（DESIGN_LOG）
+
+- 状态：持续维护（2026-12-28 起）
+- 基线：`main@a1625bc`
+- 维护者：架构文档协调线（`o_000qvVYtl73`，worktree `/home/wpp/si-wt/arch-docs`，分支 `gpu/design-arch-docs`）
+- 规则：任何口径变化、旧文档替代、同步阈值调整、质量容忍、所有权变化，都必须在此追加记录（日期、决策、理由、证据、影响文档、审核/合并状态）。不得删除历史记录，只能追加 superseded 标记。
+
+---
+
+## D-001 阶段 3 目标架构定型（2026-12-28）
+
+- **决策**：阶段 3 采用“**GPU 连续执行 + 当前显存常驻专家 + CPU 预测异步段置换 + 运行时状态软件虚拟分页**”。
+- **理由**：用户多轮澄清：目标不是“GPU 发现 miss → CPU 请求 → CPU 补救”，而是 GPU 只用当前常驻专家在显存内连续算完一个 token；CPU 只做预测与提前异步置换下一组；显存按非专家常驻/专家粗粒度段/运行时状态虚拟页三层组织。
+- **影响**：`00_ARCH_PRINCIPLES_AND_CURRENT_GAP.md`、`01`–`06`；旧 P0-1 demand 异步化方向废止。
+- **状态**：已定稿（用户澄清，Main 下达）。
+
+## D-002 专家置换粒度：粗粒度 segment/slot，不做细粒度专家 VMM（2026-12-28）
+
+- **决策**：专家权重按层/专家 gate/up/down 连续段（或连续专家块三子段）作为 segment 粒度，与 GGUF quant block/tile、DMA 对齐；双缓冲 segment 表 + slot + generation；不使用细粒度专家虚拟页表，不依赖硬件 GPU VMM。
+- **理由**：专家权重体量大、访问成组；粗粒度段可保证 H2D 批量/带宽效率、简化映射与代际；硬件 VMM 在 MI50/gfx906 仅静态头文件可用、运行时不保证（已静态检查 ROCm 6.3.3 `hip_runtime_api.h` 声明，未实测）。
+- **影响**：`02_EXPERT_SEGMENT_SWAP_AND_PREDICTOR.md`；`01` 的物理页池/页表用于运行时状态，不套用到专家段。
+- **状态**：已定稿。
+
+## D-003 非专家参数固定常驻（2026-12-28）
+
+- **决策**：embedding、attention/GDN/QSA 投影、HC、PLE 小投影/门控/conv、router、shared expert、norm、lm_head、MTP 权重启动时一次性常驻 HBM，不参与分页/置换。
+- **理由**：这些参数访问频率高/体量可控，置换收益低且会引入额外同步与质量风险；目标将显存置换预算集中给稀疏专家与随上下文增长的运行时状态。
+- **影响**：`00`、`02`、`03`；预算由 `shallow-infra-memory/VramManager` 动态计算，禁止写死模型几何。
+- **状态**：已定稿。
+
+## D-004 CPU 不参与每层决策、不处理 miss（2026-12-28）
+
+- **决策**：CPU 仅做预测/预取/控制面；不得向 GPU 提供 per-layer demand 请求-响应、CPU 补专家、模糊专家兜底；GPU 当前 token 消费冻结 active generation 的段表/页表，缺失由设备侧按既定语义处理（具体质量语义见 D-008 待定）。
+- **理由**：用户明确目标；per-layer host 决策/同步是当前 283 边界/fwd 与 TPS 瓶颈根源。
+- **影响**：`02`、`03`、`04`；旧 `planLayer`/`issueExpertLoad(demand=true)` 路径降级 legacy/禁用。
+- **状态**：已定稿（miss 具体语义待 D-008 细化）。
+
+## D-005 运行时状态软件虚拟分页与代际隔离（2026-12-28）
+
+- **决策**：GDN state、QSA KV cache、QSA indexer（raw cache/pools/scores/cells）采用 per-session/layer 逻辑页→物理页映射；设备侧页表查询；双缓冲 generation + lease；KV 与关联 indexer 页协同生命周期/驱逐/重建；未映射页 fail-closed。
+- **理由**：这些状态随上下文/会话增长，必须软件分页以控制 HBM 并支持多会话；硬件 VMM 不作主路径。
+- **影响**：`01_MEMORY_TIERS_AND_VIRTUAL_PAGING.md`、`05_STATE_PAGING_KV_GDN_INDEXER.md`（均由 `o_000qyptXeLg` 负责）；`03` 定义 kernel 如何消费设备页表。
+- **状态**：接口/页池细节待 01/05 定稿；本决策方向已定。
+
+## D-006 旧 demand 兜底口径与契约标记为 superseded（2026-12-28）
+
+- **决策**：
+  - `docs/QWEN4_HIP_BACKEND_ANALYSIS.md §2.5(6)` 中“预测只是 hint，miss 仍由 demand 路径兜底”标注 **superseded**；
+  - `docs/reports/W4_EXPERT_DEVICEPLAN_CONTRACT.md` 全文（异步 demand 加载/per-layer planLayer 过渡路径）标注 **superseded**；
+  - 历史内容保留供追溯，不代表阶段 3 目标架构。
+- **理由**：阶段 2 过渡实现（W9-B async demand）完成历史使命；阶段 3 目标不使用 demand 兜底/CPU 补救。
+- **影响**：`docs/QWEN4_HIP_BACKEND_ANALYSIS.md`、`docs/reports/W4_EXPERT_DEVICEPLAN_CONTRACT.md`、`README.md`、`00`、`04`。
+- **状态**：已在旧文档加 superseded 标注（本批）。
+
+## D-007 验收采用双口径：legacy 回归保留 + 新 default 零层内同步硬门（2026-12-28）
+
+- **决策**：测试保留 legacy/demand 回归证据用于正确性对照，但阶段 3 验收以新 default 路径硬门为准：默认 decode 每层 downloadSync/host activation roundtrip = 0；`host_syncs/token` 收敛到 token 边界级别（目标 ~1/token 或 GPU sampling 更低）；无 demand/CPU 补救；无 per-layer planLayer/slot_map host sync；`wait_fallbacks=0`；VRAM/events 无泄漏；质量 ids/text 一致；预测命中口径统一后按实测分阶段汇报（97% 目标不虚报）。
+- **理由**：避免旧门/旧开关通过掩盖阶段 3 差距，也避免丢掉阶段 2 已验证的零漂移回归。
+- **影响**：`06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md`；各实现 PR 必须附 before/after 分桶与证据路径。
+- **状态**：方向已定；具体阈值/命令/静态扫描规则由 06 定稿并独立审核。
+
+## D-008 待决策：预测 miss 的设备侧语义与 97% 命中口径（OPEN）
+
+- **问题**：禁止 CPU demand 补救后，预测集合与实际 top-k 不完全重合时，GPU 当前 token 的具体处理语义（仅当前常驻专家计算下的质量界定、是否允许 token 边界异步补但不阻塞）需用户确认；97% 命中的统计口径（per-token 全局 / per-layer / top-k 交集 / lookahead 窗口）需统一后重测（当前 TopKArgmax 实测约 57.04%，prefetch yield 23.4%；97.10% 为 predictor-fix 离线 v2 缓存回放 `unified_pred80` 驻留命中率且含 demand 上传补齐，非 MLP recall/非在线实测）。
+- **影响**：`02`、`03`、`06`。
+- **状态**：开放，待用户/后续设计定稿；任何实现不得擅自宣称达到 97%。
+
+## D-009 待决策：token 边界最终形态与 MTP 归属（OPEN）
+
+- **问题**：保留 lm_head logits D2H + host sampling（1/token sync），还是 GPU sampling 仅回 token id？MTP 默认 CPU 是否保持、GPU opt-in 私有同步链如何迁入连续执行/设备快照？
+- **影响**：`03`、`04`、`06`。
+- **状态**：开放，待 03/06 方案与用户确认。
+
+## D-010 Clevis 可信直连动态库（Direct ABI）+ 显存独立共享库（2026-12-28）
+
+- **决策**：Clevis 引入加载/准入期一次性校验的 trusted-native direct 动态库体系：manifest 显式声明 `direct provide/import`、trust=trusted-native、ABI/接口版本与导出符号；加载器统一校验 artifact 哈希/Ed25519 签名/descriptor/ABI/interface hash/direct 函数表/依赖 asset 与 import/provide 配对后发布 `DirectServiceHandle`；热路径直接调用纯 C ABI vtable，绕过 `HostApi.invoke`/bincode/路由/per-call 授权；仅同进程 NativeBackend 可用，ProcessBackend/plugin-bridge/worker/Group 一律拒绝。HostServices 以 versioned 纯 C 表在创建时注入。
+- **显存库**：`shallow-infra-memory` 打包为版本化独立共享库（纯 C `memory_direct.h` + 可选 C++ API + CMake/pkg-config），外部模型/GPU 仓库只 include/link 安装产物，不 vendor 全仓；提供可选 Clevis direct wrapper 插件用于发现/校验/生命周期，热路径仍是直连 C 函数表而非 Clevis RPC。
+- **影响**：`07_CLEVIS_DIRECT_ABI_AND_MEMORY_SERVICE.md`；与 `08` 三插件布局交叉引用。
+- **状态**：设计稿已落盘；实现未开始，待 Clevis owner 评审 manifest 语法/签名策略/多资产校验等开放问题。
+
+## D-011 主 engine / 模型子插件 / 硬件子插件三分解（2026-12-28）
+
+- **决策**：插件形态演进为 `engine-primary`（单实例拥有 VramManager/物理页池/页表/ExpertSegmentTable/调度器/事件流策略/预测预取/连续执行）+ `model` 子插件（ModelSpec/层图/算子描述/状态布局/量化布局/预测器元数据/可选 CPU ref，不分配显存）+ `backend` 子插件（IMemoryBackend 原始分配/拷贝/event/stream/device ptr + 算子 kernel 函数表，不做全局显存策略）。三者同进程 NativeBackend + Clevis bundle/v-kernel + import/provide 逻辑分层（无正式父子插件），加载期校验后经 07 纯 C ABI 函数表直连；model/backend 禁止放 worker/Group 后走直连。新模型/新 GPU 只需替换对应子插件，不改 engine/内存库、不 vendor 全仓。
+- **影响**：`08_ENGINE_MODEL_BACKEND_PLUGIN_LAYOUT.md`、`07`；迁移 P0–P5。
+- **状态**：设计稿已落盘；实现未开始，开放问题（role 表达、primary group 载体、ModelPluginApi/BackendApiV1 粒度、多 GPU、重载）待定。
+
+---
+
+## 并行工作线留痕（2026-12-28 启动）
+
+| 线 | 负责范围 | worktree | 分支 | 起点 | 当前状态 |
+|---|---|---|---|---|---|
+| 协调线（本线） | `README.md`、`00`、`04`、`DESIGN_LOG.md`、旧文档 superseded 标注 | `/home/wpp/si-wt/arch-docs` | `gpu/design-arch-docs` | `a1625bc` | 编写/提交中 |
+| 并行线 A（`s_000qbvj2luX`） | `docs/design/02_EXPERT_SEGMENT_SWAP_AND_PREDICTOR.md` | `/home/wpp/si-wt/expert-segment-design` | `gpu/design-expert-segment` | `a1625bc` | 已提交并 push（`99ef457`，446 行） |
+| 并行线 B（`s_000qbvj2ACW`） | `docs/design/03_CONTINUOUS_GPU_EXECUTION_AND_DEVICE_ROUTING.md` | `/home/wpp/si-wt/continuous-exec-design` | `gpu/design-continuous-exec` | `a1625bc` | 已提交并 push（`91ac703`，438 行） |
+| 并行线 C（`s_000qvVYVupk`） | `docs/design/06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md` | `/home/wpp/si-wt/test-gates-design` | `gpu/design-test-gates` | `a1625bc` | 已提交并 push（`8ae23fb`，344 行） |
+| 并行 Organizer（`o_000qyptXeLg`） | `docs/design/01_MEMORY_TIERS_AND_VIRTUAL_PAGING.md`、`05_STATE_PAGING_KV_GDN_INDEXER.md`、VramPagePool POC | 由该线独立创建 | 由该线创建 | `a1625bc` | 独立推进中（不重复写 01/05） |
+
+- 旧分支 `gpu/stage3-p0-demand`（worktree `/home/wpp/si-wt/stage3-p0-demand`）已停止并忽略：干净停在 `a1625bc`，无改动、无 commit、无 push、无 PR。
+- 合并记录：PR #1 `a7c2f36`、PR #2 `c98d945`、PR #3 `ab51578`、PR #5 `48baab3`、PR #4 `a1625bc`（均 MERGED，阶段 2 完成）。
