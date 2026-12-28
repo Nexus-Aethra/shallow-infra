@@ -15,7 +15,59 @@
     "docs/reports/perf_runs/vram_probe_20261228_030629/ (1Hz physical VRAM peak 12,182,163,456 B)",
     "docs/reports/W9_BASELINE_AUDIT_20261228.md"
   ],
-  "fresh_sanity_suite": null,
+  "fresh_sanity_suite": "docs/reports/perf_runs/20261228_111957_a7c2f36_capgate/",
   "fresh_sanity_note": "Filled after the a7c2f36 --capacity-gate suite run (3 canonical + cap_n1/8/20/32/36 + once + n36 probe + MTP D1..4 sweep); see W10 report.",
-  "created": "2026-12-28"
+  "created": "2026-12-28",
+  "fresh_sanity_result": {
+    "ran_at": "2026-12-28T11:19:57+08:00/11:22:26+08:00",
+    "command": "run_perf.sh --capacity-gate --check baselines/04408ad_fresh_metrics.json --capacity-check baselines/a7c2f36_fresh_metrics.json --expected-ids <fixed16> --out <suite>",
+    "engine_runs": 10,
+    "engine_failures": 0,
+    "suite_exit": 0,
+    "suite_rc": 0,
+    "capacity_gate": "PASS (13 rows, 0 warnings; gate_capacity.exit=0)",
+    "legacy_w6_gate": "FAIL expected vs 04408ad reference: only memory_peak_bytes +154.6% and live_leases_cleanup +340.4% (102-slot capacity mismatch); other 7 rows PASS; gate_old_w6.exit=2; thresholds unchanged",
+    "canonical_median": {
+      "decode_ms": 400.0,
+      "decode_tps": 2.5,
+      "host_syncs": 42589,
+      "host_syncs_per_fwd": 2129.45,
+      "h2d_bytes": 10093243208,
+      "d2h_bytes": 1521224480,
+      "demand_hits": 4911,
+      "demand_loads": 1489,
+      "prefetch_hits": 472,
+      "prefetch_loads": 2016,
+      "prediction_hits": 6675,
+      "evictions": 11,
+      "memory_peak_bytes": 9798181836,
+      "pool_total_bytes": 11660644352,
+      "live_leases_stats": 11837,
+      "live_leases_cleanup": 11077,
+      "events_stats": 323,
+      "events_cleanup": 140,
+      "stdout_sha256_prefix": "264a18a0c0e4c3ef",
+      "ids_match": true
+    },
+    "capacity_series_n": "1,8,20,32,36",
+    "events_cleanup_flat": [
+      140,
+      140,
+      140,
+      140,
+      140
+    ],
+    "leases_cleanup": [
+      6012,
+      8820,
+      11680,
+      12737,
+      12764
+    ],
+    "physical_vram_peak_bytes_n36": 12182413312,
+    "physical_vram_peak_gib": 11.346,
+    "vram_delta_bytes_suite_and_probe": 0,
+    "mtp_sweep_suite": "docs/reports/perf_runs/20261228_111957_a7c2f36_mtp_sweep/ (D=1..4 rc0, ids match, no speedup; see W10)",
+    "note": "Fresh canonical counters reproduce the reused W9 aggregate byte-for-byte (same tree), validating the reuse."
+  }
 }
