@@ -1,0 +1,3 @@
+using gfx906 helper: /home/wpp/si-wt/gpu-audit/.review-a3/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906/libshallow_infra_hip_gfx906.so
+built: /home/wpp/si-wt/gpu-audit/.review-a3/build/memory/libshallow_infra_memory.a
+built: /home/wpp/si-wt/gpu-audit/.review-a3/build/shallow-infra-engine

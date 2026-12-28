@@ -1,0 +1,690 @@
+{
+  "schema": "shallow-infra-async-static/v1",
+  "generated_at": "2026-12-28T14:03:35.109698+08:00",
+  "repo": "/home/wpp/si-wt/gpu-audit/.review-a3",
+  "git_head": "0aa3b0b061778fb51883d55eec5f4eaa633088cb",
+  "git_dirty": false,
+  "untracked_count": 17,
+  "verdict": "BLOCKED",
+  "summary": {
+    "total": 38,
+    "active": 38,
+    "by_severity": {
+      "P0": 3,
+      "P1": 21,
+      "P2": 14
+    },
+    "active_by_severity": {
+      "P0": 3,
+      "P1": 21,
+      "P2": 14
+    }
+  },
+  "inventory": {
+    "layer_sync_callsites": 5,
+    "by_file": {
+      "qwen4_gdn.cpp": 4,
+      "qwen4_qsa.cpp": 1
+    },
+    "by_boundary": {
+      "gdn_h2d_sync": 4,
+      "qsa_h2d_sync": 1
+    },
+    "mtp_adapter_host_sync_hot": 14,
+    "mtp_adapter_host_sync_teardown": 6
+  },
+  "findings": [
+    {
+      "id": "ASYNC-001",
+      "severity": "P0",
+      "title": "demand 加载路径内 host eventSync + poll（每次 miss 阻塞宿主）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 311,
+      "end_line": 315,
+      "symbol": "ExpertCache::issueExpertLoad(demand=true)",
+      "boundary": "expert_demand_load",
+      "snippet": "311:             be_->eventSync(ev);\n312:             be_->eventRelease(ev);\n313:         }\n314:         s.events.clear();\n315:         broker_.poll(); // finish LOADING -> Ready transitions",
+      "evidence_lines": [
+        311,
+        315
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-002",
+      "severity": "P0",
+      "title": "evictSlot 宿主排空 compute fence（同槽复用阻塞）",
+      "file": "engine/expert_cache.cpp",
+      "line": 116,
+      "end_line": 129,
+      "symbol": "evictSlot",
+      "boundary": "expert_evict_slot_reuse",
+      "snippet": "116:                 if (!be_->eventSync(compute_fence))\n117:                     throw std::runtime_error(\n118:                         \"ExpertCache: eviction compute fence wait failed\");\n119:             }\n120:             broker_.deactivate(vs.lease_gate);\n121:             broker_.deactivate(vs.lease_up);",
+      "evidence_lines": [
+        116,
+        126,
+        128,
+        129
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-001",
+      "severity": "P0",
+      "title": "demand 加载路径内 host eventSync + poll（每次 miss 阻塞宿主）",
+      "file": "engine/expert_cache.cpp",
+      "line": 144,
+      "end_line": 148,
+      "symbol": "ExpertCache::planLayer demand-pin Loading drain",
+      "boundary": "expert_demand_load",
+      "snippet": "144:                     be_->eventSync(ev);\n145:                     be_->eventRelease(ev);\n146:                 }\n147:                 s.events.clear();\n148:                 broker_.poll();",
+      "evidence_lines": [
+        144,
+        148
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 96,
+      "end_line": 96,
+      "symbol": "ExpertCache::ExpertCache",
+      "boundary": "expert_subsystem_broker.poll",
+      "snippet": "96:         broker_.poll();",
+      "evidence_lines": [
+        96
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 332,
+      "end_line": 332,
+      "symbol": "ExpertCache::completeSlot",
+      "boundary": "expert_subsystem_broker.poll",
+      "snippet": "332:     if (broker_.vram()) broker_.poll(); // LOADING -> Ready",
+      "evidence_lines": [
+        332
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 338,
+      "end_line": 338,
+      "symbol": "ExpertCache::poll",
+      "boundary": "expert_subsystem_broker.poll",
+      "snippet": "338:     if (broker_.vram()) broker_.poll();",
+      "evidence_lines": [
+        338
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 373,
+      "end_line": 373,
+      "symbol": "ExpertCache::waitForCompute",
+      "boundary": "expert_subsystem_eventSync",
+      "snippet": "373:             if (!be_->eventSync(ev))",
+      "evidence_lines": [
+        373
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 407,
+      "end_line": 407,
+      "symbol": "ExpertCache::flushSlotMapAsync",
+      "boundary": "expert_subsystem_eventSync",
+      "snippet": "407:         if (!be_->eventReady(p->map_event[target])) be_->eventSync(p->map_event[target]);",
+      "evidence_lines": [
+        407
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 468,
+      "end_line": 468,
+      "symbol": "ExpertCache::ensureAssignmentCapacity",
+      "boundary": "expert_subsystem_eventSync",
+      "snippet": "468:         be_->eventSync(p.assign_event);",
+      "evidence_lines": [
+        468
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-007",
+      "severity": "P2",
+      "title": "expert pool/cache 内其余 eventSync/poll 宿主边界（需逐点确认热路径）",
+      "file": "engine/expert_slot_pool.cpp",
+      "line": 475,
+      "end_line": 475,
+      "symbol": "ExpertCache::ensureAssignmentCapacity",
+      "boundary": "expert_subsystem_broker.poll",
+      "snippet": "475:     broker_.poll(); // reap if the fence is already complete (CPU/fake events)",
+      "evidence_lines": [
+        475
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-003",
+      "severity": "P1",
+      "title": "逐层同步 GPU 边界（D2H/compute/H2D/event sync）",
+      "file": "engine/qwen4_gdn.cpp",
+      "line": 48,
+      "end_line": 48,
+      "symbol": "gpu_h2d_sync",
+      "boundary": "gdn_h2d_sync",
+      "snippet": "48:             if (!gpu_h2d_sync(gpu, state_dev, zeros.data(), state_bytes) ||",
+      "evidence_lines": [
+        48
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-003",
+      "severity": "P1",
+      "title": "逐层同步 GPU 边界（D2H/compute/H2D/event sync）",
+      "file": "engine/qwen4_gdn.cpp",
+      "line": 49,
+      "end_line": 49,
+      "symbol": "gpu_h2d_sync",
+      "boundary": "gdn_h2d_sync",
+      "snippet": "49:                 !gpu_h2d_sync(gpu, conv_dev, zeros.data(), conv_bytes))",
+      "evidence_lines": [
+        49
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-003",
+      "severity": "P1",
+      "title": "逐层同步 GPU 边界（D2H/compute/H2D/event sync）",
+      "file": "engine/qwen4_gdn.cpp",
+      "line": 142,
+      "end_line": 142,
+      "symbol": "gpu_h2d_sync",
+      "boundary": "gdn_h2d_sync",
+      "snippet": "142:             gpu_h2d_sync(gpu, state, st.ssm.data(), gdn_state_bytes(d));",
+      "evidence_lines": [
+        142
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-003",
+      "severity": "P1",
+      "title": "逐层同步 GPU 边界（D2H/compute/H2D/event sync）",
+      "file": "engine/qwen4_gdn.cpp",
+      "line": 145,
+      "end_line": 145,
+      "symbol": "gpu_h2d_sync",
+      "boundary": "gdn_h2d_sync",
+      "snippet": "145:             gpu_h2d_sync(gpu, conv, st.conv_hist.data(), gdn_conv_hist_bytes(d));",
+      "evidence_lines": [
+        145
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-003",
+      "severity": "P1",
+      "title": "逐层同步 GPU 边界（D2H/compute/H2D/event sync）",
+      "file": "engine/qwen4_qsa.cpp",
+      "line": 34,
+      "end_line": 34,
+      "symbol": "gpu_h2d_sync",
+      "boundary": "qsa_h2d_sync",
+      "snippet": "34:         if (!gpu_h2d_sync(gpu, qd.err, &zero_err, sizeof(int32_t)))",
+      "evidence_lines": [
+        34
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-009",
+      "severity": "P2",
+      "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 24,
+      "end_line": 24,
+      "symbol": "allocZero",
+      "boundary": "mtp_adapter_teardown_init_rollback",
+      "snippet": "24:     if (!gpu_h2d_sync(g_, p, zero.data(), nbytes)) {",
+      "evidence_lines": [
+        24
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-009",
+      "severity": "P2",
+      "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 278,
+      "end_line": 278,
+      "symbol": "release",
+      "boundary": "mtp_adapter_teardown_init_rollback",
+      "snippet": "278:         gpu_compute_sync(g);",
+      "evidence_lines": [
+        278
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-009",
+      "severity": "P2",
+      "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 279,
+      "end_line": 279,
+      "symbol": "release",
+      "boundary": "mtp_adapter_teardown_init_rollback",
+      "snippet": "279:         gpu_copy_sync(g);",
+      "evidence_lines": [
+        279
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-009",
+      "severity": "P2",
+      "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 282,
+      "end_line": 282,
+      "symbol": "release",
+      "boundary": "mtp_adapter_teardown_init_rollback",
+      "snippet": "282:         be->computeSync();",
+      "evidence_lines": [
+        282
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-009",
+      "severity": "P2",
+      "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 283,
+      "end_line": 283,
+      "symbol": "release",
+      "boundary": "mtp_adapter_teardown_init_rollback",
+      "snippet": "283:         be->copySync();",
+      "evidence_lines": [
+        283
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 392,
+      "end_line": 392,
+      "symbol": "memcpy",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "392:     if (!gpu_h2d_sync(g, moe_x, e.cur_.data(),",
+      "evidence_lines": [
+        392
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-009",
+      "severity": "P2",
+      "title": "MTP GPU adapter teardown/init/rollback 排空（非热路径，仅清点）",
+      "file": "engine/qwen4_mtp_gpu.cpp",
+      "line": 440,
+      "end_line": 440,
+      "symbol": "truncate_to",
+      "boundary": "mtp_adapter_teardown_init_rollback",
+      "snippet": "440:         pm->waitCopies();",
+      "evidence_lines": [
+        440
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_moe.cpp",
+      "line": 66,
+      "end_line": 66,
+      "symbol": "moe_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "66:     ec->waitForCompute(mtp_il);",
+      "evidence_lines": [
+        66
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_moe.cpp",
+      "line": 69,
+      "end_line": 69,
+      "symbol": "moe_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "69:     if (!gpu_h2d_sync(g, moe_x, e.cur_.data(), h_bytes))",
+      "evidence_lines": [
+        69
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_moe.cpp",
+      "line": 78,
+      "end_line": 78,
+      "symbol": "moe_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "78:     if (!gpu_compute_sync(g)) throw std::runtime_error(\"mtp W4 grouped MoE sync failed\");",
+      "evidence_lines": [
+        78
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_moe.cpp",
+      "line": 81,
+      "end_line": 81,
+      "symbol": "moe_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "81:     if (!gpu_d2h_sync(g, out.data(), moe_out, h_bytes))",
+      "evidence_lines": [
+        81
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 18,
+      "end_line": 18,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "18:     if (!page_mgr->waitCopies())",
+      "evidence_lines": [
+        18
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 57,
+      "end_line": 57,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "57:     if (!gpu_h2d_sync(g, qd.q, qpacked.data(), qpacked.size() * sizeof(float)) ||",
+      "evidence_lines": [
+        57
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 58,
+      "end_line": 58,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "58:         !gpu_h2d_sync(g, qd.k, kcur.data(), kcur.size() * sizeof(float)) ||",
+      "evidence_lines": [
+        58
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 59,
+      "end_line": 59,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "59:         !gpu_h2d_sync(g, qd.v, vcur.data(), vcur.size() * sizeof(float)))",
+      "evidence_lines": [
+        59
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 74,
+      "end_line": 74,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "74:         if (!gpu_h2d_sync(g, qd.idx_k, ik.data(), ik.size() * sizeof(float)) ||",
+      "evidence_lines": [
+        74
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 75,
+      "end_line": 75,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "75:             !gpu_h2d_sync(g, qd.idx_q, iq.data(), iq.size() * sizeof(float)))",
+      "evidence_lines": [
+        75
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 187,
+      "end_line": 187,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "187:     if (!gpu_compute_sync(g)) throw std::runtime_error(\"mtp W2 attention sync failed\");",
+      "evidence_lines": [
+        187
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 190,
+      "end_line": 190,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "190:     if (!gpu_d2h_sync(g, &err_code, qd.err, sizeof(int32_t)) || err_code != 0)",
+      "evidence_lines": [
+        190
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-008",
+      "severity": "P1",
+      "title": "MTP GPU adapter 逐 draft step 热路径宿主同步（阶段 3 待办，opt-in）",
+      "file": "engine/qwen4_mtp_gpu_qsa.cpp",
+      "line": 194,
+      "end_line": 194,
+      "symbol": "qsa_gpu",
+      "boundary": "mtp_adapter_draft_step_host_sync",
+      "snippet": "194:     if (!gpu_d2h_sync(g, attn.data(), qd.attn_out, attn.size() * sizeof(float)))",
+      "evidence_lines": [
+        194
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-004",
+      "severity": "P1",
+      "title": "host probs 预测器 / TopKArgmax 假异步预测器",
+      "file": "engine/qwen4_expert_cache.cpp",
+      "line": 18,
+      "end_line": 18,
+      "symbol": "TopKArgmaxPredictor",
+      "boundary": "predictor_fake_topk",
+      "snippet": "18:             std::make_unique<TopKArgmaxPredictor>(candidate_k));",
+      "evidence_lines": [
+        18
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-004",
+      "severity": "P1",
+      "title": "host probs 预测器 / TopKArgmax 假异步预测器",
+      "file": "engine/qwen4_moe.cpp",
+      "line": 123,
+      "end_line": 123,
+      "symbol": "PredictorBridge::submitHostProbs",
+      "boundary": "predictor_probs_d2h",
+      "snippet": "123:             predictor->submitHostProbs(static_cast<uint64_t>(pos), il,",
+      "evidence_lines": [
+        123
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    },
+    {
+      "id": "ASYNC-005",
+      "severity": "P2",
+      "title": "逐层 poll 宿主边界（应改为 token 边界批量 drain）",
+      "file": "engine/qwen4_moe.cpp",
+      "line": 141,
+      "end_line": 141,
+      "symbol": "ExpertCache::poll(layer)",
+      "boundary": "per_layer_cache_poll",
+      "snippet": "141:             cache->poll(il);",
+      "evidence_lines": [
+        141
+      ],
+      "allowlisted": false,
+      "allowlist_reason": null,
+      "allowlist_owner": null
+    }
+  ],
+  "allowlist": []
+}

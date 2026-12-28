@@ -1,0 +1,78 @@
+== build engine (incremental) ==
+using gfx906 helper: /home/wpp/si-wt/gpu-audit/.review-a3/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906/libshallow_infra_hip_gfx906.so
+built: /home/wpp/si-wt/gpu-audit/.review-a3/build/memory/libshallow_infra_memory.a
+built: /home/wpp/si-wt/gpu-audit/.review-a3/build/shallow-infra-engine
+== pre-run VRAM ==
+
+
+============================ ROCm System Management Interface ============================
+================================== Memory Usage (Bytes) ==================================
+GPU[0]		: VRAM Total Memory (B): 17163091968
+GPU[0]		: VRAM Total Used Memory (B): 90603520
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+pre-run VRAM used bytes: 90603520
+== run default + DEVICE_ACT under flock: /home/wpp/si-wt/.gpu_test.lock ==
+---- default (SI_W7_DEVICE_ACT=0) ----
+---- SI_W7_DEVICE_ACT=1 ----
+== parity / reduction checks ==
+DEVICE_ACT_OK
+{
+  "ids": "11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+  "text": "Paris. The capital of France is not London. Therefore, the capital of France",
+  "host_syncs": [
+    10629,
+    9029
+  ],
+  "host_syncs_per_fwd": [
+    531.45,
+    451.45
+  ],
+  "host_boundaries": [
+    5660,
+    4060
+  ],
+  "chain_reason": [
+    5640,
+    4040
+  ],
+  "token_reason": 20,
+  "demand_reason": [
+    4467,
+    4467
+  ],
+  "other_reason": [
+    502,
+    502
+  ],
+  "h2d_bytes": [
+    10011425608,
+    9907033928
+  ],
+  "d2h_bytes": [
+    1464034080,
+    1412234720
+  ],
+  "copy_ops": [
+    33060,
+    25060
+  ],
+  "expert_schedule_parity": true,
+  "events_live": [
+    323,
+    323
+  ]
+}
+
+== hygiene (poll up to ~40s for driver VRAM release) ==
+
+
+============================ ROCm System Management Interface ============================
+===================================== KFD Processes ======================================
+No KFD PIDs currently running
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+8080 not listening
+no shallow-infra-engine process
+VRAM before=90603520 after=90603520 (tolerance +256MiB over 88506368)
+DEVICE_ACT_RUNNER_OK

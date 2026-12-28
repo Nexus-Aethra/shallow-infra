@@ -1,0 +1,19 @@
+== compile engine objects ==
+== link test_w7_sync_pipeline ==
+== run under flock: /home/wpp/si-wt/.gpu_test.lock ==
+[test-vram-lane] pools=2 pool_total=1476395008 B usable=16367046623 B
+[vram] using initialised VramManager: pools=2 pool_total=1476395008 B used=0 B live_leases=0
+[w7-sync] compute wait + fallback sync failed: bogus event ev=999999
+W7_SYNC_PIPELINE PASS: checks=683 failures=0
+
+== hygiene ==
+
+
+============================ ROCm System Management Interface ============================
+===================================== KFD Processes ======================================
+No KFD PIDs currently running
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+8080 not listening
+no shallow-infra-engine process
+W7 sync pipeline test: ALL GREEN

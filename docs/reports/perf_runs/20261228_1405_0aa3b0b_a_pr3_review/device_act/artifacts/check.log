@@ -1,0 +1,47 @@
+DEVICE_ACT_OK
+{
+  "ids": "11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+  "text": "Paris. The capital of France is not London. Therefore, the capital of France",
+  "host_syncs": [
+    10629,
+    9029
+  ],
+  "host_syncs_per_fwd": [
+    531.45,
+    451.45
+  ],
+  "host_boundaries": [
+    5660,
+    4060
+  ],
+  "chain_reason": [
+    5640,
+    4040
+  ],
+  "token_reason": 20,
+  "demand_reason": [
+    4467,
+    4467
+  ],
+  "other_reason": [
+    502,
+    502
+  ],
+  "h2d_bytes": [
+    10011425608,
+    9907033928
+  ],
+  "d2h_bytes": [
+    1464034080,
+    1412234720
+  ],
+  "copy_ops": [
+    33060,
+    25060
+  ],
+  "expert_schedule_parity": true,
+  "events_live": [
+    323,
+    323
+  ]
+}

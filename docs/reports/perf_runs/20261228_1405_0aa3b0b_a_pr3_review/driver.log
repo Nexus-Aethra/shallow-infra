@@ -1,0 +1,16 @@
+=== w1 START 14:11:41 ===
+=== w1 rc=0 END 14:13:08 ===
+=== w2 START 14:13:08 ===
+=== w2 rc=0 END 14:14:42 ===
+=== w3 START 14:14:42 ===
+=== w3 rc=0 END 14:16:30 ===
+=== w4 START 14:16:30 ===
+=== w4 rc=0 END 14:19:16 ===
+=== w5 START 14:19:16 ===
+=== w5 rc=1 END 14:25:10 ===
+=== w7sync START 14:25:10 ===
+=== w7sync rc=0 END 14:25:17 ===
+=== device_act START 14:25:18 ===
+=== device_act rc=0 END 14:27:33 ===
+=== harness START 14:27:33 ===
+=== harness rc=2 END 14:30:04 ===

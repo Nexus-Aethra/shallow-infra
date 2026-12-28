@@ -1,0 +1,24 @@
+{
+  "label": "cap_n36",
+  "timestamp": "2026-12-28T14:29:28+08:00",
+  "git_commit": "0aa3b0b061778fb51883d55eec5f4eaa633088cb",
+  "git_dirty": 1,
+  "binary": "/home/wpp/si-wt/gpu-audit/.review-a3/build/shallow-infra-engine",
+  "model_dir": "/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL",
+  "spec": "/home/wpp/si-wt/gpu-audit/.review-a3/configs/qwen4-35b-a3b.json",
+  "command": "/home/wpp/si-wt/gpu-audit/.review-a3/build/shallow-infra-engine --model-dir /home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL --ids 760,6511,314,9338,369 --max-tokens 36 --temp 0 --verbose --gpu --stats-out /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_0aa3b0b_a_pr3_review/harness/cap_n36/stats.json",
+  "prompt_n": 5,
+  "max_tokens": 36,
+  "mode": "generate",
+  "exit_code": 0,
+  "mtp_d": 0,
+  "once": false,
+  "wall_shell_ms": 20315.6,
+  "vram_before_bytes": 90603520,
+  "vram_after_bytes": 90603520,
+  "residual_pids": [],
+  "env": {
+    "SI_W5_SPEC": "/home/wpp/si-wt/gpu-audit/.review-a3/configs/qwen4-35b-a3b.json",
+    "LD_LIBRARY_PATH": "/home/wpp/si-wt/gpu-audit/.review-a3/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906:/home/wpp/si-wt/gpu-audit/.review-a3/build/memory:/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3/lib:/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3/lib64:/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3/hip/lib:/home/wpp/shallow-infra-p0/syslibs/root/usr/lib/x86_64-linux-gnu"
+  }
+}

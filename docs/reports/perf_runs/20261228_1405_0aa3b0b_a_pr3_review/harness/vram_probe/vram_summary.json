@@ -1,0 +1,10 @@
+{
+  "exit_code": 0,
+  "samples": 17,
+  "vram_first_bytes": 90603520,
+  "vram_peak_bytes": 12184190976,
+  "vram_last_bytes": 12184190976,
+  "vram_peak_mib": 11619.8,
+  "vram_peak_over_first_mib": 11533.3,
+  "vram_last_over_first_mib": 11533.3
+}
