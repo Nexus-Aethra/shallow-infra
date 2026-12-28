@@ -24,9 +24,7 @@ namespace si {
         gd.ready = true;
     }
 
-    std::vector<float> Qwen4Engine::Impl::gdn_forward_w3(const LayerW & L, int il,
-                                       const std::vector<float> & qkvz_host,
-                                       const std::vector<float> & ba_host) {
+    std::vector<float> Qwen4Engine::Impl::gdn_forward_w3(const LayerW & L, int il) {
         if (!runtime_ || !chain || !runtime_->sessions())
             throw std::runtime_error("W4 SessionManager is unavailable");
         const GdnDims d = make_gdn_dims(runtime_->spec().recurrent);
@@ -54,9 +52,23 @@ namespace si {
             gd.conv_hist = conv_dev;
         }
 
-        if (!gpu_h2d_sync(gpu, gd.qkvz, qkvz_host.data(), qkvz_host.size() * sizeof(float)) ||
-            !gpu_h2d_sync(gpu, gd.ba, ba_host.data(), ba_host.size() * sizeof(float)))
-            throw std::runtime_error("W3 GDN input upload failed");
+        // Device-resident projections: the layer activation is uploaded ONCE and
+        // qkv_gate / beta_alpha are written straight into the W3 device inputs.
+        const Tensor & qw = *L.gdn.qkv_gate;
+        const Tensor & bw = *L.gdn.beta_alpha;
+        if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
+            throw std::runtime_error("W3 GDN activation upload failed");
+        const float * x_act = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                              (size_t)cfg.hidden);
+        if (!x_act || (size_t)qw.rows() > (size_t)gdn_qkvz_width(d) ||
+            (size_t)bw.rows() > (size_t)(2 * d.n_v_heads) ||
+            qw.ne0() != (uint64_t)cfg.hidden || bw.ne0() != (uint64_t)cfg.hidden)
+            throw std::runtime_error("W3 GDN projection shape mismatch");
+        if (!chain->matvecDev(device_tensor(qw), qw.type, qw.rows(), qw.ne0(), x_act,
+                              static_cast<float *>(gd.qkvz)) ||
+            !chain->matvecDev(device_tensor(bw), bw.type, bw.rows(), bw.ne0(), x_act,
+                              static_cast<float *>(gd.ba)))
+            throw std::runtime_error("W5 GDN projection matvec failed");
 
         const float * dt_bias = static_cast<const float *>(
             chain->constant(L.gdn.dt_bias, static_cast<size_t>(d.n_v_heads) * sizeof(float)));
@@ -75,13 +87,20 @@ namespace si {
             static_cast<float *>(gd.beta), static_cast<float *>(gd.decay),
             static_cast<float *>(gd.conv_out), static_cast<float *>(gd.delta_out),
             static_cast<float *>(gd.gated), d);
-        if (!ok || !gpu_compute_sync(gpu))
-            throw std::runtime_error("W3 gpu_gdn_step_f32 failed");
+        if (!ok) throw std::runtime_error("W3 gpu_gdn_step_f32 failed");
         ++chain->counters().w3_gdn_steps;
 
-        std::vector<float> gated(static_cast<size_t>(gdn_gated_width(d)));
-        if (!gpu_d2h_sync(gpu, gated.data(), gd.gated, gated.size() * sizeof(float)))
-            throw std::runtime_error("W3 GDN gated output download failed");
+        // Output projection consumes the device-resident gated output; the
+        // layer closes with ONE boundary sync (state mirror + layer output).
+        const Tensor & ow = *L.gdn.ssm_out;
+        float * out_dev = chain->resident(GpuChainRunner::kSlotOutputStaging,
+                                          (size_t)cfg.hidden);
+        if (!out_dev || (size_t)ow.rows() > (size_t)cfg.hidden ||
+            ow.ne0() != (uint64_t)gdn_gated_width(d))
+            throw std::runtime_error("W3 GDN output projection shape mismatch");
+        if (!chain->matvecDev(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
+                              static_cast<const float *>(gd.gated), out_dev))
+            throw std::runtime_error("W3 GDN output projection failed");
 
         // Keep the retained host snapshot/rollback mirror coherent.  The W4
         // device state remains canonical for the new chain; MTP rollback uploads
@@ -89,15 +108,25 @@ namespace si {
         GdnState & st = gdn_states[(size_t)L.gdn_idx];
         st.ssm.resize(gdn_state_elements(d));
         st.conv_hist.resize(static_cast<size_t>(::si::gdn_conv_channels(d)) * (d.conv_k - 1));
-        if (!gpu_d2h_sync(gpu, st.ssm.data(), state_dev, state_bytes) ||
-            !gpu_d2h_sync(gpu, st.conv_hist.data(), conv_dev, conv_bytes))
-            throw std::runtime_error("W3 GDN state mirror download failed");
-
-        const Tensor & ow = *L.gdn.ssm_out;
         std::vector<float> out((size_t)cfg.hidden, 0.0f);
-        if (!chain->matvec(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
-                            gated.data(), out.data()))
-            throw std::runtime_error("W3 GDN output projection failed");
+        std::vector<float> qkvz_host, ba_host;
+        std::vector<GpuDownload> reqs;
+        reqs.push_back(GpuDownload{st.ssm.data(), state_dev, state_bytes});
+        reqs.push_back(GpuDownload{st.conv_hist.data(), conv_dev, conv_bytes});
+        reqs.push_back(GpuDownload{out.data(), out_dev, (size_t)cfg.hidden * sizeof(float)});
+        if (dump_enabled) {
+            qkvz_host.resize((size_t)gdn_qkvz_width(d));
+            ba_host.resize((size_t)(2 * d.n_v_heads));
+            reqs.push_back(GpuDownload{qkvz_host.data(), gd.qkvz,
+                                       qkvz_host.size() * sizeof(float)});
+            reqs.push_back(GpuDownload{ba_host.data(), gd.ba, ba_host.size() * sizeof(float)});
+        }
+        if (!chain->downloadSync(reqs.data(), (int)reqs.size()))
+            throw std::runtime_error("W3 GDN boundary download failed");
+        if (dump_enabled) {
+            dump("beta_alpha", il, ba_host.data(), ba_host.size());
+            dump("qkvz", il, qkvz_host.data(), qkvz_host.size());
+        }
         ++chain->counters().w3_vec_ops;
         return out;
     }
@@ -125,20 +154,10 @@ namespace si {
         const int hd = cfg.ssm_head_dim;
         const int nv = cfg.n_ssm_v_heads;
 
+        if (runtime_ && chain) return gdn_forward_w3(L, il);
+
         std::vector<float> qkvz((size_t)(conv_channels + n_v));
         std::vector<float> ba((size_t)(nv * 2));
-        if (runtime_ && chain) {
-            const Tensor & qw = *L.gdn.qkv_gate;
-            const Tensor & bw = *L.gdn.beta_alpha;
-            if (!chain->matvec(device_tensor(qw), qw.type, qw.rows(), qw.ne0(),
-                                cur_.data(), qkvz.data()) ||
-                !chain->matvec(device_tensor(bw), bw.type, bw.rows(), bw.ne0(),
-                                cur_.data(), ba.data()))
-                throw std::runtime_error("W5 GDN projection matvec failed");
-            dump("beta_alpha", il, ba.data(), ba.size());
-            dump("qkvz", il, qkvz.data(), qkvz.size());
-            return gdn_forward_w3(L, il, qkvz, ba);
-        }
         matvec(*L.gdn.qkv_gate, cur_.data(), qkvz.data());
         matvec(*L.gdn.beta_alpha, cur_.data(), ba.data());
         dump("beta_alpha", il, ba.data(), ba.size());

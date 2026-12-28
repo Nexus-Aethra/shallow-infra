@@ -385,9 +385,24 @@ const std::vector<float> & MtpGpuState::run(int token_id, const std::vector<floa
 
     e.hc_mix(res_hc, e.mtp.layer.hc_ffn, inject, "mtp_ffn", mtp_il);
     e.cur_ = e.mixed_;
-    Qwen4Engine::Impl::W3Route route = e.moe_route_w3(e.mtp.layer);
+    // Merge with W7-01/P2 device-resident MoE chain: the trunk router/shared
+    // helpers now read activations and routed output from device pointers
+    // instead of staging host vectors internally.  Bridge through the
+    // adapter-private moe_x/moe_out scratch (the same buffers moe_gpu uses).
+    if (!gpu_h2d_sync(g, moe_x, e.cur_.data(),
+                      static_cast<size_t>(hidden) * sizeof(float)))
+        throw std::runtime_error("mtp W3 router activation H2D failed");
+    Qwen4Engine::Impl::W3Route route =
+        e.moe_route_w3(e.mtp.layer, static_cast<const float *>(moe_x));
+    // moe_gpu() runs the private routed experts and leaves their grouped result
+    // resident in moe_out (it also D2H-copies a host vector as its return).
     std::vector<float> routed = moe_gpu(route);
-    block = e.run_w3_shared_expert(e.mtp.layer, routed);
+    (void)routed;
+    // The shared-expert helper accumulates into moe_out (routed result) and
+    // performs the single D2H boundary, mirroring Impl::moe_forward trunk flow.
+    block = e.run_w3_shared_expert(
+        e.mtp.layer, static_cast<float *>(moe_out),
+        static_cast<const float *>(moe_x));
     e.hc_combine(res_hc, block, inject);
 
     h_next = res_hc;

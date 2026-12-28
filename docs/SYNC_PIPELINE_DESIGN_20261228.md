@@ -148,3 +148,22 @@ MTP/verify 同理：在 draft/verify 的 step 边界同步；tentative state 使
   - `predictor-fix` / `w7-expert-sync`：基于 `04408ad` 的未提交修改中，尚未形成可合并提交。
   - `w1/w2/w3/w4/w5` 历史 worktree 保持在各自阶段提交。
 - 该快照仅用于记录当时状态；合并/推送前需按 W6/W7 独立审核与回归门执行。
+
+---
+
+## 8. Stage 3 续篇（2026-12-28，P1 收尾后）
+
+> 完整设计、283 边界清单、内核融合审计、gfx906 优化清单与 B 契约接线见 **`docs/reports/STAGE3_TRUE_ASYNC_FUSION_20261228.md`**。本节只放结论与最新实测。
+
+P1（`SI_W7_SYNC` 管线 + event 池 + 原因分类 + MoE map/assignment 改 compute 流等待 + D2D assignment）W5 全绿（`W5_RC=0`，20 fwd=5 prefill+15 decode），ids/text 与 `0a41422` 逐字一致，专家调度计数零变化：
+
+- `host_syncs` **12229 → 10629（−1600，精确等于移除的 2 map/assign sync ×40 层 ×20 fwd）**，**531.45/fwd**；`compute_waits=1600`、`wait_fallbacks=0`、`boundary_syncs=tokens=20`。
+- 原因分桶（sum 精确等于总数）：`CHAIN_BOUNDARY 5640`（282/fwd）、`DEMAND_MISS 4467`（223/fwd，B 线）、`OTHER 502`（25/fwd，KV/会话 copy backend）、`TOKEN_BOUNDARY 20`（1/fwd，lm_head，终态唯一允许项）、`MOE_ASSIGN 0`。
+- event 池 `created/reused/free=15959/22006/2`，`events_live=323` 与基线同时刻一致；H2D 因 assignment D2D 减 51,200 B，D2H/copy/compute ops 持平。
+
+Stage 3 目标（用户纠偏：不接受停在 2.5 TPS）：
+
+1. **A/P2 DeviceActivation**：按 S0–S4 切片把 hc/gdn/qsa/ple/moe/shared 激活常驻 HBM，消除 CHAIN 282/fwd；token 边界才收口 logits（与 `trunk_res_hist`/MTP 采集合并为一次 D2H）。S4 的 GDN state mirror 逐层 D2H 属 MTP 回滚，与 C/W8 联合。
+2. **A/融合审计**：grouped MoE gate/up/SwiGLU/down/combine **已融合**（`moe_grouped_fused_kernel`）；增量为 router softmax+topk+renorm 融合、shared expert 并入 combine、HC/GDN/QSA 小核并入相邻 kernel；gfx906 wave64/LDS/packed-math 清单与微基准见 Stage3 报告 §5。
+3. **B 接线**：`SI_W5_EXPERT_ASYNC_DEMAND=1` 的 `drainDemandLoads(-1)`、`flushSlotMapAsyncFenced(layer, consumer_marker)`、`slotMapActive/BufferEvent` 与 `pollGlobal` 按 B 契约 §6 接入 `qwen4_moe.cpp`；这些 API 尚在 `gpu/w4-expert` 未合入 main，本分支不 cherry-pick、不 merge main，待 Main 合并后补“默认 vs 异步 demand”两套 `host_syncs` 数据。
+4. **验收**：普通 decode ≤1 host-visible sync/token、`demand_miss_wait` 稳态≈0、H2D/D2H per token 下降、prefetch yield 提升、3-run 中位 TPS 显著改善、ids/text 逐字一致、VRAM 回基线（W9 口径 88,506,368 B；空闲底噪约 90,603,520 B）、`:8080` 空闲、flock 串行、不启 llama-server；D 审核、Main 合并。
