@@ -329,8 +329,20 @@ def scan_repo(repo: Path, allowlist):
         covered.setdefault(relpath(repo, path), set()).update(lines)
 
     # ---- ASYNC-001a: issueExpertLoad demand branch ------------------------
-    pool = scan_root / "expert_slot_pool.cpp"
-    if pool.exists():
+    # C2 pure split (PR #4 head 2fbe23e) moved ExpertCache methods out of the
+    # monolithic expert_slot_pool.cpp into expert_slot_pool_load.cpp /
+    # expert_slot_map.cpp / expert_assignment.cpp / expert_slot_stats.cpp.
+    # Scan every pool module so a file split cannot silently drop findings;
+    # on pre-split trees glob yields only expert_slot_pool.cpp (same order).
+    pool_files = sorted(scan_root.glob("expert_slot_pool*.cpp"))
+    for _extra_name in ("expert_slot_map.cpp", "expert_assignment.cpp",
+                        "expert_slot_stats.cpp"):
+        _extra = scan_root / _extra_name
+        if _extra.exists() and _extra not in pool_files:
+            pool_files.append(_extra)
+    for pool in pool_files:
+        if not pool.exists():
+            continue
         raw = pool.read_text(errors="replace")
         clean_lines = strip_comments(raw).splitlines()
         hit = find_matching_block(clean_lines, r"\bExpertCache::issueExpertLoad\s*\(")
@@ -418,7 +430,7 @@ def scan_repo(repo: Path, allowlist):
                 return m.group(1)
         return ""
 
-    for p in (pool, cache):
+    for p in pool_files + [cache]:
         if not p.exists():
             continue
         rel = relpath(repo, p)
