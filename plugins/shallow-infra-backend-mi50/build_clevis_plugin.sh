@@ -43,7 +43,7 @@ if [[ ${#SRCS[@]} -eq 0 ]]; then
   echo "no gfx906 sources found" >&2; exit 1
 fi
 "$HIPCC" -O3 -std=c++17 -fPIC -fvisibility=default --offload-arch=gfx906 \
-  -I"$ROOT/cpp" -I"$REPO/memory/include" \
+  -I"$ROOT/cpp" -I"$REPO/memory/include" -I"$REPO/engine" \
   -shared -o "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" \
   "$TMP_OBJ/entry.o" "${SRCS[@]}"
 ls -lh "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so"
@@ -59,3 +59,9 @@ nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
   grep -q ' T si_backend_driver_api$'
 nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
   grep -q ' T si_backend_driver_contract_version$'
+
+# Backend automation contract: declarative op graph -> continuous script.
+nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
+  grep -q ' T si_mi50_backend_slot_plugin_create$'
+nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
+  grep -q ' T si_mi50_backend_slot_plugin_destroy$'

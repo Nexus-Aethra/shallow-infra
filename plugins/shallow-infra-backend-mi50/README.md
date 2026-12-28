@@ -19,6 +19,12 @@ backend 实例 + engine 插件/vkernel 进程（同一进程/DSO 再次配置不
 - 不拥有 `VramManager`/`MemoryInstance`/逻辑页/驱逐策略，不链接 `libshallow_infra_memory.so.0`；
   engine 通过 `needed` 链接本插件调用原始设备与算子接口，显存页面/状态账本仍由 engine 与 NexusDB
   `vram_engine` 管理。
+- **Backend 自动化层**：`cpp/gfx906_automation*.cpp` 通过 `engine/backend_automation.hpp`
+  的 `BackendOpRegistry` 把现有 raw ABI 包装为声明式 op，并由 `AutomatedBackendSlotPlugin`
+  按 model 插件提供的 `ModelMountPlan::tensors/operations` 自动生成连续执行脚本
+  （`Mi50BackendSlotPlugin` / C ABI `si_mi50_backend_slot_plugin_create/destroy`）。
+  当前注册 22 个 op：vec/gemm/moe/hc/gdn/ple/qsa；`runToken` 只做异步 kernel enqueue，
+  不做 allocation/host sync。详见 `docs/design/11_BACKEND_AUTOMATION_LAYER.md`。
 - 兼容旧 helper：`build_hip_gfx906.sh` 仍可单独产出 `libshallow_infra_hip_gfx906.so` 供 standalone
   engine/旧测试使用；新插件架构使用本目录 `build_clevis_plugin.sh` 产出的
   `libclevis_shallow_infra_backend_mi50.so`。
