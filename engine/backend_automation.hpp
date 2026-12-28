@@ -19,6 +19,7 @@
 
 #include "model_slot.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -91,6 +92,11 @@ struct BackendOpEntry {
     BackendOpDestroyFn destroy = nullptr;
 };
 
+// The registry is intended to be built once (e.g. a function-local static in the
+// backend plugin) and kept alive for the plugin lifetime.  generateScript()
+// snapshots the handler entry into each binding, so scripts remain valid even
+// if the registry is later cleared/destroyed; callers must still not call
+// registerOp()/clear() concurrently with generateScript() on the same registry.
 class BackendOpRegistry {
 public:
     bool registerOp(const std::string & op, void * ctx,
@@ -202,7 +208,7 @@ public:
         auto rollback = [&]() {
             for (size_t i = script->ops.size(); i > 0; --i) {
                 Binding & b = script->ops[i - 1];
-                if (b.entry->destroy && b.binding) b.entry->destroy(b.entry->ctx, b.binding);
+                if (b.entry.destroy && b.binding) b.entry.destroy(b.entry.ctx, b.binding);
             }
             delete script;
         };
@@ -210,7 +216,7 @@ public:
         for (const auto & op : plan.operations) {
             const BackendOpEntry * entry = registry_->find(op.op);
             if (!entry) {
-                stats_.prepare_failures++;
+                stats_.prepare_failures.fetch_add(1, std::memory_order_relaxed);
                 rollback();
                 setErr(err, "generateScript: unsupported backend op '" + op.op +
                                 "' at operation '" + op.name + "'");
@@ -230,7 +236,7 @@ public:
                 ins.push_back(it->second);
             }
             if (!ok) {
-                stats_.prepare_failures++;
+                stats_.prepare_failures.fetch_add(1, std::memory_order_relaxed);
                 rollback();
                 return false;
             }
@@ -247,7 +253,7 @@ public:
                 outs.push_back(it->second);
             }
             if (!ok) {
-                stats_.prepare_failures++;
+                stats_.prepare_failures.fetch_add(1, std::memory_order_relaxed);
                 rollback();
                 return false;
             }
@@ -270,7 +276,7 @@ public:
                 prepared = false;
             }
             if (!prepared) {
-                stats_.prepare_failures++;
+                stats_.prepare_failures.fetch_add(1, std::memory_order_relaxed);
                 setErr(err, err && !err->empty()
                                 ? *err
                                 : "generateScript: backend op '" + op.op + "' prepare failed");
@@ -279,13 +285,13 @@ public:
             }
             Binding b;
             b.op = op;
-            b.entry = entry;
+            b.entry = *entry;
             b.binding = binding;
             script->ops.push_back(std::move(b));
-            stats_.ops_prepared++;
+            stats_.ops_prepared.fetch_add(1, std::memory_order_relaxed);
         }
 
-        stats_.scripts_generated++;
+        stats_.scripts_generated.fetch_add(1, std::memory_order_relaxed);
         *out_script = script;
         if (err) err->clear();
         return true;
@@ -296,10 +302,10 @@ public:
         Script * script = static_cast<Script *>(script_ptr);
         for (size_t i = script->ops.size(); i > 0; --i) {
             Binding & b = script->ops[i - 1];
-            if (b.entry->destroy && b.binding) b.entry->destroy(b.entry->ctx, b.binding);
+            if (b.entry.destroy && b.binding) b.entry.destroy(b.entry.ctx, b.binding);
         }
         delete script;
-        stats_.scripts_destroyed++;
+        stats_.scripts_destroyed.fetch_add(1, std::memory_order_relaxed);
     }
 
     bool runToken(void * script_ptr, const BackendRunRequest & req,
@@ -315,7 +321,7 @@ public:
         Script * script = static_cast<Script *>(script_ptr);
         if (req.expected_generation != 0 &&
             req.expected_generation != script->generation) {
-            stats_.launch_failures++;
+            stats_.launch_failures.fetch_add(1, std::memory_order_relaxed);
             setErr(err, "runToken: stale slot generation");
             return false;
         }
@@ -326,26 +332,36 @@ public:
             lctx.op = &b.op;
             bool launched = false;
             try {
-                launched = b.entry->launch(b.entry->ctx, b.binding, lctx, err);
+                launched = b.entry.launch(b.entry.ctx, b.binding, lctx, err);
             } catch (...) {
                 setErr(err, "runToken: backend op '" + b.op.op + "' threw during launch");
                 launched = false;
             }
-            stats_.op_launches++;
+            stats_.op_launches.fetch_add(1, std::memory_order_relaxed);
             if (!launched) {
-                stats_.launch_failures++;
+                stats_.launch_failures.fetch_add(1, std::memory_order_relaxed);
                 setErr(err, err && !err->empty()
                                 ? *err
                                 : "runToken: backend op '" + b.op.op + "' launch failed");
                 return false;
             }
         }
-        stats_.tokens_launched++;
+        stats_.tokens_launched.fetch_add(1, std::memory_order_relaxed);
         if (err) err->clear();
         return true;
     }
 
-    BackendScriptStats stats() const { return stats_; }
+    BackendScriptStats stats() const {
+        BackendScriptStats out;
+        out.scripts_generated = stats_.scripts_generated.load(std::memory_order_relaxed);
+        out.scripts_destroyed = stats_.scripts_destroyed.load(std::memory_order_relaxed);
+        out.ops_prepared = stats_.ops_prepared.load(std::memory_order_relaxed);
+        out.tokens_launched = stats_.tokens_launched.load(std::memory_order_relaxed);
+        out.op_launches = stats_.op_launches.load(std::memory_order_relaxed);
+        out.prepare_failures = stats_.prepare_failures.load(std::memory_order_relaxed);
+        out.launch_failures = stats_.launch_failures.load(std::memory_order_relaxed);
+        return out;
+    }
     size_t opCount(const void * script_ptr) const {
         if (!script_ptr) return 0;
         return static_cast<const Script *>(script_ptr)->ops.size();
@@ -358,7 +374,7 @@ public:
 private:
     struct Binding {
         ModelOpDesc op;
-        const BackendOpEntry * entry = nullptr;
+        BackendOpEntry entry;
         void * binding = nullptr;
     };
     struct Script {
@@ -472,8 +488,18 @@ private:
         return false;
     }
 
+    struct AtomicStats {
+        std::atomic<uint64_t> scripts_generated{0};
+        std::atomic<uint64_t> scripts_destroyed{0};
+        std::atomic<uint64_t> ops_prepared{0};
+        std::atomic<uint64_t> tokens_launched{0};
+        std::atomic<uint64_t> op_launches{0};
+        std::atomic<uint64_t> prepare_failures{0};
+        std::atomic<uint64_t> launch_failures{0};
+    };
+
     BackendOpRegistry * registry_ = nullptr;
-    BackendScriptStats stats_{};
+    AtomicStats stats_;
 };
 
 } // namespace si

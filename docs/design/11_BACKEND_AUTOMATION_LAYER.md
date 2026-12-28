@@ -59,7 +59,13 @@ state tensor；待状态分页 API 暴露设备页表/句柄后扩展。
 ## 3. MI50/backend 算子覆盖（v1）
 
 `plugins/shallow-infra-backend-mi50/cpp/gfx906_automation*.cpp` 把现有 raw gfx906 C ABI
-包装为 backend op；所有 op 只使用 `stream` 异步提交，无同步/分配：
+包装为 backend op；所有 op 只使用 `stream` 异步提交，无同步/分配。prepare 阶段按 raw
+gfx906 kernel 的真实主机侧契约做严格校验（fail-closed）：QSA `page_stride_elems` 拒绝
+`0 < stride < page_tokens*kv_dim` 的页重叠/OOB；norm 校验权重字节数、`eps>0` 与 padding
+stride；`gdn.gated_rmsnorm` 要求 `norm_w` 输入并校验 shared/row stride 布局；`ple.gate`
+只要求共享 value `[hidden]`；`moe.topk` 要求 `renorm_floor>0`；`moe.grouped`/`gemm`
+校验量化 kind、行字节几何、block 对齐与 slot stride；`gdn.conv1d_silu`/`ple.conv_residual`
+校验 `hist_len`；中间字节数乘法溢出检查后再 `mulBytes`，避免 32-bit 包装：
 
 | 分组 | op key | 对应 raw kernel |
 |---|---|---|
@@ -91,8 +97,12 @@ void  si_mi50_backend_slot_plugin_destroy(void *);
   - `test_backend_automation`：tensor 解析（non_expert/workspace/expert bounds）、op 顺序
     分发、stream 透传、generation guard、prepare 失败逆序回滚、launch 失败中断、destroy
     逆序清理、`ModelSlotManager` mount/unmount 集成（自动从 plan ops 生成脚本）。
-  - `test_gfx906_automation`：CPU-only fake raw kernels 验证 MI50 适配器 10+ op 组装/启动、
-    属性校验错误 fail-closed、kernel 返回错误传播、C ABI factory 创建/执行/销毁。
+  - `test_gfx906_automation`：CPU-only fake raw kernels 验证 MI50 适配器脚本组装/启动
+    （fixture 覆盖 14 个代表 op，含 `qsa.qk_preprocess`/`qsa.kv_append`/`qsa.attn`、
+    `moe.grouped` 量化几何、`gdn.gated_rmsnorm` 3 输入与 `ple.gate` 共享 value）、
+    属性校验错误 fail-closed（page_stride 越界、renorm_floor<=0、norm 缺权重、量化
+    stride 不匹配、rmsnorm eps=0 等负向断言）、kernel 返回错误传播、C ABI factory
+    创建/执行/销毁。
 - `bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh`：hipcc 全量编译插件，
   `nm -D` 校验 driver contract 与 slot plugin factory 导出、无 memory 符号嵌入。
 - 真实 GPU E2E（Qwen4 model 插件 emit tensors/ops → engine ModelSlotManager 挂载 → MI50

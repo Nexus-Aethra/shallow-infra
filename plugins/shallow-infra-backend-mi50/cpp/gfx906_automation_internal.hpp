@@ -7,9 +7,9 @@ namespace si {
 namespace mi50 {
 namespace detail {
 
-void registerVecHcOps(BackendOpRegistry & reg);
-void registerGdnOps(BackendOpRegistry & reg);
-void registerQsaOps(BackendOpRegistry & reg);
+bool registerVecHcOps(BackendOpRegistry & reg, std::string * err);
+bool registerGdnOps(BackendOpRegistry & reg, std::string * err);
+bool registerQsaOps(BackendOpRegistry & reg, std::string * err);
 
 } // namespace detail
 } // namespace mi50

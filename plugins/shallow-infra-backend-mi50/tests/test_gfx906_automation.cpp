@@ -23,6 +23,7 @@ struct Calls {
     int add = 0, rmsnorm = 0, argmax = 0, qgemv = 0, qgemm = 0, fgemm = 0;
     int softmax = 0, topk = 0, grouped = 0;
     int swiglu = 0, hc_mix = 0, qsa_attn = 0, gdn_norm = 0, ple_gate = 0;
+    int qsa_append = 0, qsa_pre = 0;
     void * last_stream = nullptr;
     int last_qgemv_type = -1, last_qgemv_rows = 0, last_qgemv_cols = 0;
     size_t last_qgemv_row_bytes = 0;
@@ -126,12 +127,12 @@ int si_hip_gfx906_ple_conv_residual_f32(void * stream, const float *, const floa
 int si_hip_gfx906_qsa_attn_qk_preprocess(void * stream, float *, float *,
                                         const float *, const float *, int, int,
                                         int, int, int, int, int, float, float) {
-    g_calls.last_stream = stream; return g_calls.return_code;
+    g_calls.qsa_pre++; g_calls.last_stream = stream; return g_calls.return_code;
 }
 int si_hip_gfx906_qsa_attn_kv_append(void * stream, const float *, const float *,
                                     float *, float *, const int32_t *, int, int,
                                     int, int, int, int, int, int32_t *) {
-    g_calls.last_stream = stream; return g_calls.return_code;
+    g_calls.qsa_append++; g_calls.last_stream = stream; return g_calls.return_code;
 }
 int si_hip_gfx906_qsa_attn_f32(void * stream, const float *, const float *, const float *,
                               const int32_t *, const int32_t *, const int32_t *,
@@ -152,13 +153,13 @@ struct Fixture {
     std::vector<uint8_t> probs = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> ids = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> weights = std::vector<uint8_t>(64, 0);
-    std::vector<uint8_t> gate = std::vector<uint8_t>(1024, 0);
-    std::vector<uint8_t> up = std::vector<uint8_t>(1024, 0);
-    std::vector<uint8_t> down = std::vector<uint8_t>(1024, 0);
+    std::vector<uint8_t> gate = std::vector<uint8_t>(4096, 0);
+    std::vector<uint8_t> up = std::vector<uint8_t>(4096, 0);
+    std::vector<uint8_t> down = std::vector<uint8_t>(4096, 0);
     std::vector<uint8_t> slotmap = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> tokexp = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> tokw = std::vector<uint8_t>(64, 0);
-    std::vector<uint8_t> moe_out = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> moe_out = std::vector<uint8_t>(256, 0);
     std::vector<uint8_t> ws = std::vector<uint8_t>(128, 0);
     std::vector<uint8_t> arena = std::vector<uint8_t>(256, 0);
     std::vector<uint8_t> qbuf = std::vector<uint8_t>(512, 0);
@@ -233,13 +234,13 @@ struct Fixture {
         addTensor("probs", "non_expert:probs", 16);
         addTensor("ids", "non_expert:ids", 8);
         addTensor("weights", "non_expert:weights", 8);
-        addTensor("gate", "non_expert:gate", 512);
-        addTensor("up", "non_expert:up", 512);
-        addTensor("down", "non_expert:down", 512);
+        addTensor("gate", "non_expert:gate", 2176);
+        addTensor("up", "non_expert:up", 2176);
+        addTensor("down", "non_expert:down", 2176);
         addTensor("slotmap", "non_expert:slotmap", 16);
         addTensor("tokexp", "non_expert:tokexp", 8);
         addTensor("tokw", "non_expert:tokw", 8);
-        addTensor("moe_out", "non_expert:moe_out", 16);
+        addTensor("moe_out", "non_expert:moe_out", 128);
         addTensor("scratch", "workspace", 64);
         addTensor("arena", "expert:0", 16);
         addTensor("q", "non_expert:q", 64);
@@ -247,6 +248,7 @@ struct Fixture {
         addTensor("vpool", "non_expert:vpool", 512);
         addTensor("blocktable", "non_expert:blocktable", 16);
         addTensor("qout", "non_expert:qout", 64);
+        addTensor("pvalue", "non_expert:q", 16);
 
         plan.model_id = "mi50-test";
         auto addOp = [&](const std::string & name, const std::string & op,
@@ -267,22 +269,31 @@ struct Fixture {
               {{"tokens", "1"}, {"n_experts", "4"}});
         addOp("topk", "moe.topk", {"probs"}, {"ids", "weights"},
               {{"tokens", "1"}, {"n_experts", "4"}, {"top_k", "2"},
-               {"renorm_floor", "0"}, {"renorm", "1"}});
+               {"renorm_floor", "1e-6"}, {"renorm", "1"}});
         addOp("grouped", "moe.grouped",
               {"gate", "up", "down", "slotmap", "tokexp", "tokw", "x", "scratch"},
               {"moe_out"},
               {{"w_type", "8"}, {"down_w_type", "0"}, {"n_tokens", "1"},
                {"top_k", "2"}, {"n_slots", "2"}, {"n_experts", "4"},
-               {"hidden", "4"}, {"ff", "4"}, {"slot_stride_gate_up", "136"},
-               {"slot_stride_down", "136"}, {"scratch_bytes", "64"}});
+               {"hidden", "32"}, {"ff", "32"}, {"slot_stride_gate_up", "1088"},
+               {"slot_stride_down", "1088"}, {"scratch_bytes", "64"}});
         addOp("add", "vec.add", {"x", "y"}, {"y"}, {{"n", "8"}});
         addOp("swiglu", "vec.swiglu", {"x", "y"}, {"y"}, {{"n", "8"}});
         addOp("hcmix", "hc.mix", {"x", "y"}, {"y"}, {{"hc", "2"}, {"hidden", "4"}});
-        addOp("gdnnorm", "gdn.gated_rmsnorm", {"y", "x"}, {"y"},
+        addOp("gdnnorm", "gdn.gated_rmsnorm", {"y", "x", "q"}, {"y"},
               {{"n_v_heads", "1"}, {"v_dim", "4"}, {"eps", "1e-5"},
                {"w_row_stride", "0"}});
-        addOp("plegate", "ple.gate", {"x", "y", "q"}, {"qout"},
+        addOp("plegate", "ple.gate", {"x", "y", "pvalue"}, {"qout"},
               {{"hc", "2"}, {"hidden", "4"}});
+        addOp("qsapre", "qsa.qk_preprocess", {"q", "y"}, {},
+              {{"M", "1"}, {"pos0", "0"}, {"n_heads", "1"}, {"n_kv_heads", "1"},
+               {"head_dim", "4"}, {"has_gate", "0"}, {"rope_dim", "4"},
+               {"rope_base", "10000"}, {"eps", "1e-5"}});
+        addOp("qsaappend", "qsa.kv_append",
+              {"x", "y", "kpool", "vpool", "blocktable"}, {},
+              {{"M", "1"}, {"pos0", "0"}, {"page_tokens", "4"}, {"kv_dim", "4"},
+               {"n_phys_pages", "2"}, {"n_logical_pages", "2"},
+               {"page_stride_elems", "16"}});
         addOp("qsaattn", "qsa.attn", {"q", "kpool", "vpool", "blocktable"}, {"qout"},
               {{"M", "1"}, {"pos0", "0"}, {"n_heads", "1"}, {"n_kv_heads", "1"},
                {"head_dim", "4"}, {"page_tokens", "4"}, {"n_phys_pages", "2"},
@@ -302,7 +313,7 @@ void testAutomationFlow() {
     std::string err;
     check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
           "MI50 generateScript succeeds");
-    check(script != nullptr && plugin.opCount(script) == 12, "twelve MI50 ops compiled");
+    check(script != nullptr && plugin.opCount(script) == 14, "fourteen MI50 ops compiled");
     BackendRunRequest req;
     req.stream = reinterpret_cast<void *>(0xabc);
     req.expected_generation = 11;
@@ -320,13 +331,14 @@ void testAutomationFlow() {
               g_calls.last_softmax_experts == 4, "moe.softmax launched");
     check(g_calls.topk == 1 && g_calls.last_topk_k == 2, "moe.topk launched");
     check(g_calls.grouped == 1 && g_calls.last_grouped.n_tokens == 1 &&
-              g_calls.last_grouped.top_k == 2 && g_calls.last_grouped.hidden == 4 &&
-              g_calls.last_grouped.ff == 4 && g_calls.last_grouped.scratch != nullptr &&
+              g_calls.last_grouped.top_k == 2 && g_calls.last_grouped.hidden == 32 &&
+              g_calls.last_grouped.ff == 32 && g_calls.last_grouped.scratch != nullptr &&
               g_calls.last_grouped.scratch_bytes == 64,
           "moe.grouped args assembled");
     check(g_calls.add == 1, "vec.add launched");
     check(g_calls.swiglu == 1 && g_calls.hc_mix == 1 && g_calls.qsa_attn == 1 &&
-              g_calls.gdn_norm == 1 && g_calls.ple_gate == 1,
+              g_calls.gdn_norm == 1 && g_calls.ple_gate == 1 &&
+              g_calls.qsa_pre == 1 && g_calls.qsa_append == 1,
           "extended vec/hc/qsa/gdn/ple ops launched");
     plugin.destroyScript(script);
 }
@@ -351,8 +363,55 @@ void testErrors() {
 
     bad = f.plan;
     bad.operations[5].inputs.pop_back();
+    bad.operations[5].inputs.pop_back();
     check(!plugin.generateScript(f.view, bad, nullptr, 0, &script, &err),
-          "moe.grouped missing scratch rejected");
+          "moe.grouped missing x/scratch inputs rejected");
+
+    auto expectReject = [&](const ModelMountPlan & p, const char * what) {
+        void * s = nullptr;
+        check(!plugin.generateScript(f.view, p, nullptr, 0, &s, &err), what);
+    };
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.topk") op.attrs["renorm_floor"] = "0";
+    }
+    expectReject(bad, "moe.topk renorm_floor <= 0 rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "gdn.gated_rmsnorm") op.inputs.pop_back();
+    }
+    expectReject(bad, "gdn.gated_rmsnorm missing norm_w rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.attn") op.attrs["page_stride_elems"] = "8";
+    }
+    expectReject(bad, "qsa.attn page_stride below page_tokens*kv_dim rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.kv_append") op.attrs["page_stride_elems"] = "8";
+    }
+    expectReject(bad, "qsa.kv_append page_stride below page_tokens*kv_dim rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.grouped") op.attrs["slot_stride_gate_up"] = "100";
+    }
+    expectReject(bad, "moe.grouped stride mismatch rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "pvalue") t.bytes = 8;
+    }
+    expectReject(bad, "ple.gate value smaller than hidden rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "vec.rmsnorm") op.attrs["eps"] = "0";
+    }
+    expectReject(bad, "vec.rmsnorm eps == 0 rejected");
 
     resetCalls();
     g_calls.return_code = -7;

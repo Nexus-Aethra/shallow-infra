@@ -113,8 +113,8 @@ bool prepareRope(void *, const BackendOpPrepareContext & ctx,
         return false;
     }
     if (rows <= 0 || heads <= 0 || head_dim <= 0 || rope_dim <= 0 ||
-        rope_dim > head_dim) {
-        return fail(err, "vec.rope_partial invalid dimensions");
+        rope_dim > head_dim || (rope_dim & 1) != 0 || !(freq_base > 0.0f)) {
+        return fail(err, "vec.rope_partial invalid dimensions/freq_base");
     }
     uint64_t elems = static_cast<uint64_t>(rows) * static_cast<uint64_t>(heads);
     if (elems > UINT64_MAX / static_cast<uint64_t>(head_dim)) {
@@ -175,7 +175,9 @@ bool prepareHcPrepare(void *, const BackendOpPrepareContext & ctx,
         !getOptInt(op, "has_inject", &has_inject, 1, err)) {
         return false;
     }
-    if (low_rank <= 0 || hc <= 0) return fail(err, "hc.prepare requires low_rank/hc > 0");
+    if (low_rank <= 0 || hc <= 0 || !(inv_hc > 0.0f)) {
+        return fail(err, "hc.prepare requires low_rank/hc/inv_hc > 0");
+    }
     const uint64_t li_n = static_cast<uint64_t>(low_rank) +
                           (has_inject ? static_cast<uint64_t>(hc) : 0);
     uint64_t li_bytes = 0, lo_bytes = 0, inj_bytes = 0;
@@ -305,20 +307,20 @@ void destroyHcCombine(void *, void * binding) { delete static_cast<HcCombineBind
 
 } // namespace
 
-void registerVecHcOps(BackendOpRegistry & reg) {
-    std::string err;
-    (void)reg.registerOp("vec.swiglu", nullptr, &prepareSwiGLU, &launchSwiGLU,
-                         &destroySwiGLU, &err);
-    (void)reg.registerOp("vec.fill_zero", nullptr, &prepareFillZero, &launchFillZero,
-                         &destroyFillZero, &err);
-    (void)reg.registerOp("vec.rope_partial", nullptr, &prepareRope, &launchRope,
-                         &destroyRope, &err);
-    (void)reg.registerOp("hc.prepare", nullptr, &prepareHcPrepare, &launchHcPrepare,
-                         &destroyHcPrepare, &err);
-    (void)reg.registerOp("hc.mix", nullptr, &prepareHcMix, &launchHcMix,
-                         &destroyHcMix, &err);
-    (void)reg.registerOp("hc.combine", nullptr, &prepareHcCombine, &launchHcCombine,
-                         &destroyHcCombine, &err);
+bool registerVecHcOps(BackendOpRegistry & reg, std::string * err) {
+    if (!reg.registerOp("vec.swiglu", nullptr, &prepareSwiGLU, &launchSwiGLU,
+                         &destroySwiGLU, err)) return false;
+    if (!reg.registerOp("vec.fill_zero", nullptr, &prepareFillZero, &launchFillZero,
+                         &destroyFillZero, err)) return false;
+    if (!reg.registerOp("vec.rope_partial", nullptr, &prepareRope, &launchRope,
+                         &destroyRope, err)) return false;
+    if (!reg.registerOp("hc.prepare", nullptr, &prepareHcPrepare, &launchHcPrepare,
+                         &destroyHcPrepare, err)) return false;
+    if (!reg.registerOp("hc.mix", nullptr, &prepareHcMix, &launchHcMix,
+                         &destroyHcMix, err)) return false;
+    if (!reg.registerOp("hc.combine", nullptr, &prepareHcCombine, &launchHcCombine,
+                         &destroyHcCombine, err)) return false;
+    return true;
 }
 
 } // namespace detail

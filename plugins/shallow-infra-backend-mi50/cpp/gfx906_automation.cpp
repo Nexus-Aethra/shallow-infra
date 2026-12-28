@@ -86,7 +86,10 @@ bool prepareRmsNorm(void *, const BackendOpPrepareContext & ctx,
         return false;
     }
     if (rows <= 0 || n <= 0) return fail(err, "vec.rmsnorm requires rows>0 and n>0");
-    if (eps < 0.0f) return fail(err, "vec.rmsnorm requires eps >= 0");
+    if (!(eps > 0.0f)) return fail(err, "vec.rmsnorm requires eps > 0");
+    if (w_row_stride < 0 || (w_row_stride > 0 && w_row_stride < n)) {
+        return fail(err, "vec.rmsnorm requires w_row_stride == 0 or >= n");
+    }
     uint64_t elems = 0;
     if (static_cast<uint64_t>(rows) > UINT64_MAX / static_cast<uint64_t>(n)) {
         return fail(err, "vec.rmsnorm element count overflow");
@@ -103,6 +106,20 @@ bool prepareRmsNorm(void *, const BackendOpPrepareContext & ctx,
     const float * w = nullptr;
     if (ctx.input_count == 2) {
         if (!refNonZero(&ctx.inputs[1], "w", err)) return false;
+        uint64_t w_elems = 0;
+        if (w_row_stride == 0) {
+            w_elems = static_cast<uint64_t>(n);
+        } else {
+            if (static_cast<uint64_t>(rows) > UINT64_MAX / static_cast<uint64_t>(w_row_stride)) {
+                return fail(err, "vec.rmsnorm weight size overflow");
+            }
+            w_elems = static_cast<uint64_t>(rows) * static_cast<uint64_t>(w_row_stride);
+        }
+        uint64_t w_bytes = 0;
+        if (!mulBytes(w_elems, sizeof(float), &w_bytes) ||
+            !refMinBytes(&ctx.inputs[1], w_bytes, "w", err)) {
+            return false;
+        }
         w = static_cast<const float *>(ctx.inputs[1].device_ptr);
     }
     auto * b = new RmsNormBinding();
@@ -191,6 +208,36 @@ struct GemmBinding {
     size_t row_bytes = 0;
 };
 
+bool gemmRowBytes(int w_type, int cols, uint64_t * out) {
+    switch (w_type) {
+        case 0:
+            *out = static_cast<uint64_t>(cols) * 4ull;
+            return true;
+        case 1:
+        case 30:
+            *out = static_cast<uint64_t>(cols) * 2ull;
+            return true;
+        case 8:
+            if (cols <= 0 || cols % 32 != 0) return false;
+            *out = static_cast<uint64_t>(cols / 32) * 34ull;
+            return true;
+        case 12:
+            if (cols <= 0 || cols % 256 != 0) return false;
+            *out = static_cast<uint64_t>(cols / 256) * 144ull;
+            return true;
+        case 13:
+            if (cols <= 0 || cols % 256 != 0) return false;
+            *out = static_cast<uint64_t>(cols / 256) * 176ull;
+            return true;
+        case 14:
+            if (cols <= 0 || cols % 256 != 0) return false;
+            *out = static_cast<uint64_t>(cols / 256) * 210ull;
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool prepareGemm(void *, const BackendOpPrepareContext & ctx,
                  void ** out_binding, std::string * err) {
     const ModelOpDesc & op = *ctx.op;
@@ -205,6 +252,11 @@ bool prepareGemm(void *, const BackendOpPrepareContext & ctx,
     if (!validQuantType(w_type)) return fail(err, "gemm unsupported w_type");
     if (rows <= 0 || cols <= 0 || m <= 0 || row_bytes == 0) {
         return fail(err, "gemm requires rows/cols/m/row_bytes > 0");
+    }
+    uint64_t expected_row_bytes = 0;
+    if (!gemmRowBytes(w_type, cols, &expected_row_bytes) ||
+        row_bytes != expected_row_bytes) {
+        return fail(err, "gemm row_bytes/cols do not match w_type geometry");
     }
     if (row_bytes > std::numeric_limits<size_t>::max()) {
         return fail(err, "gemm row_bytes out of range");
@@ -239,6 +291,9 @@ bool launchGemm(void *, void * binding, const BackendOpLaunchContext & ctx,
                 std::string * err) {
     const auto * b = static_cast<const GemmBinding *>(binding);
     if (!b) return fail(err, "gemm binding null");
+    if (!ctx.run || !ctx.run->stream) {
+        return fail(err, "gemm requires a non-null stream");
+    }
     int rc = 0;
     const bool quant = (b->w_type == 8 || b->w_type == 12 || b->w_type == 13 ||
                         b->w_type == 14);
@@ -329,16 +384,19 @@ bool prepareTopk(void *, const BackendOpPrepareContext & ctx,
     const ModelOpDesc & op = *ctx.op;
     if (!expectedInputs(op, 1, 1, err) || !expectedOutputs(op, 2, err)) return false;
     int tokens = 0, n_experts = 0, top_k = 0, renorm = 1;
-    float renorm_floor = 0.0f;
+    float renorm_floor = 1e-6f;
     if (!getInt(op, "tokens", &tokens, err) ||
         !getInt(op, "n_experts", &n_experts, err) ||
         !getInt(op, "top_k", &top_k, err) ||
-        !getOptF32(op, "renorm_floor", &renorm_floor, 0.0f, err) ||
+        !getOptF32(op, "renorm_floor", &renorm_floor, 1e-6f, err) ||
         !getOptInt(op, "renorm", &renorm, 1, err)) {
         return false;
     }
     if (tokens <= 0 || n_experts <= 0 || top_k <= 0 || top_k > n_experts) {
         return fail(err, "moe.topk invalid dimensions");
+    }
+    if (!(renorm_floor > 0.0f)) {
+        return fail(err, "moe.topk requires renorm_floor > 0");
     }
     uint64_t prob_bytes = 0, sel_bytes = 0;
     if (!mulBytes(static_cast<uint64_t>(tokens) * static_cast<uint64_t>(n_experts),
@@ -385,6 +443,20 @@ struct GroupedBinding {
     SiGfxMoeGroupedArgs args{};
 };
 
+bool groupedRowBytes(int w_type, int cols, uint64_t * out) {
+    int block_elems = 0, block_bytes = 0;
+    switch (w_type) {
+        case 8: block_elems = 32; block_bytes = 34; break;
+        case 12: block_elems = 256; block_bytes = 144; break;
+        case 13: block_elems = 256; block_bytes = 176; break;
+        case 14: block_elems = 256; block_bytes = 210; break;
+        default: return false;
+    }
+    if (cols <= 0 || cols % block_elems != 0) return false;
+    *out = static_cast<uint64_t>(cols / block_elems) * static_cast<uint64_t>(block_bytes);
+    return true;
+}
+
 bool prepareGrouped(void *, const BackendOpPrepareContext & ctx,
                     void ** out_binding, std::string * err) {
     const ModelOpDesc & op = *ctx.op;
@@ -406,12 +478,26 @@ bool prepareGrouped(void *, const BackendOpPrepareContext & ctx,
         return false;
     }
     const int down_type = down_w_type == 0 ? w_type : down_w_type;
-    if (!validQuantType(w_type) || !validQuantType(down_type)) {
-        return fail(err, "moe.grouped unsupported quant type");
+    uint64_t row_bytes_gu = 0, row_bytes_down = 0;
+    if (!groupedRowBytes(w_type, hidden, &row_bytes_gu) ||
+        !groupedRowBytes(down_type, ff, &row_bytes_down)) {
+        return fail(err, "moe.grouped unsupported quant type or non-block-aligned dims");
     }
     if (n_tokens <= 0 || top_k <= 0 || n_slots <= 0 || n_experts <= 0 ||
         hidden <= 0 || ff <= 0 || stride_gu == 0 || stride_down == 0) {
         return fail(err, "moe.grouped invalid dimensions/strides");
+    }
+    if (static_cast<uint64_t>(n_tokens) >
+        static_cast<uint64_t>(std::numeric_limits<int>::max()) / static_cast<uint64_t>(top_k)) {
+        return fail(err, "moe.grouped assignment count overflow");
+    }
+    if (static_cast<uint64_t>(ff) > UINT64_MAX / row_bytes_gu ||
+        static_cast<uint64_t>(hidden) > UINT64_MAX / row_bytes_down) {
+        return fail(err, "moe.grouped expected stride overflow");
+    }
+    if (stride_gu != static_cast<uint64_t>(ff) * row_bytes_gu ||
+        stride_down != static_cast<uint64_t>(hidden) * row_bytes_down) {
+        return fail(err, "moe.grouped slot strides do not match quant geometry");
     }
     if (static_cast<uint64_t>(n_slots) > UINT64_MAX / stride_gu ||
         static_cast<uint64_t>(n_slots) > UINT64_MAX / stride_down) {
@@ -440,16 +526,27 @@ bool prepareGrouped(void *, const BackendOpPrepareContext & ctx,
         !refMinBytes(&ctx.outputs[0], out_bytes, "out", err)) {
         return false;
     }
-    void * scratch = nullptr;
-    if (ctx.input_count == 8) {
-        if (scratch_bytes != 0 &&
+    const uint64_t lds_bytes = static_cast<uint64_t>(ff) * sizeof(float);
+    const bool use_lds = lds_bytes <= 32u * 1024u;
+    if (use_lds) {
+        if (scratch_bytes != 0 && ctx.input_count == 8 &&
             !refMinBytes(&ctx.inputs[7], scratch_bytes, "scratch", err)) {
             return false;
         }
-        scratch = ctx.inputs[7].device_ptr;
-    } else if (scratch_bytes != 0) {
-        return fail(err, "moe.grouped scratch_bytes requires scratch tensor");
+    } else {
+        const uint64_t assignments = static_cast<uint64_t>(n_tokens) *
+                                     static_cast<uint64_t>(top_k);
+        if (assignments > UINT64_MAX / lds_bytes) {
+            return fail(err, "moe.grouped scratch requirement overflow");
+        }
+        const uint64_t need = assignments * lds_bytes;
+        if (ctx.input_count != 8 || scratch_bytes < need) {
+            return fail(err, "moe.grouped requires scratch_bytes >= n_tokens*top_k*ff*4");
+        }
+        if (!refMinBytes(&ctx.inputs[7], scratch_bytes, "scratch", err)) return false;
     }
+    void * scratch = nullptr;
+    if (ctx.input_count == 8) scratch = ctx.inputs[7].device_ptr;
 
     auto * b = new GroupedBinding();
     SiGfxMoeGroupedArgs & a = b->args;
@@ -481,6 +578,9 @@ bool launchGrouped(void *, void * binding, const BackendOpLaunchContext & ctx,
                    std::string * err) {
     const auto * b = static_cast<const GroupedBinding *>(binding);
     if (!b) return fail(err, "moe.grouped binding null");
+    if (!ctx.run || !ctx.run->stream) {
+        return fail(err, "moe.grouped requires a non-null stream");
+    }
     const int rc = si_hip_gfx906_moe_grouped_on_stream(ctx.run->stream, &b->args);
     return rc == 0 ? true : fail(err, "moe.grouped launch failed: " + std::to_string(rc));
 }
@@ -490,28 +590,29 @@ void destroyGrouped(void *, void * binding) {
 }
 
 BackendOpRegistry & registry() {
-    static BackendOpRegistry reg;
-    static bool initialized = false;
-    if (initialized) return reg;
-    initialized = true;
-    std::string err;
-    (void)reg.registerOp("vec.add", nullptr, &prepareVecAdd, &launchVecAdd,
-                         &destroyVecAdd, &err);
-    (void)reg.registerOp("vec.rmsnorm", nullptr, &prepareRmsNorm, &launchRmsNorm,
-                         &destroyRmsNorm, &err);
-    (void)reg.registerOp("vec.argmax", nullptr, &prepareArgmax, &launchArgmax,
-                         &destroyArgmax, &err);
-    (void)reg.registerOp("gemm", nullptr, &prepareGemm, &launchGemm,
-                         &destroyGemm, &err);
-    (void)reg.registerOp("moe.softmax", nullptr, &prepareSoftmax, &launchSoftmax,
-                         &destroySoftmax, &err);
-    (void)reg.registerOp("moe.topk", nullptr, &prepareTopk, &launchTopk,
-                         &destroyTopk, &err);
-    (void)reg.registerOp("moe.grouped", nullptr, &prepareGrouped, &launchGrouped,
-                         &destroyGrouped, &err);
-    detail::registerVecHcOps(reg);
-    detail::registerGdnOps(reg);
-    detail::registerQsaOps(reg);
+    static BackendOpRegistry reg = []() {
+        BackendOpRegistry r;
+        std::string err;
+        auto add = [&](const char * name, BackendOpPrepareFn prep,
+                       BackendOpLaunchFn launch, BackendOpDestroyFn destroy) {
+            if (!r.registerOp(name, nullptr, prep, launch, destroy, &err)) {
+                std::abort();
+            }
+        };
+        add("vec.add", &prepareVecAdd, &launchVecAdd, &destroyVecAdd);
+        add("vec.rmsnorm", &prepareRmsNorm, &launchRmsNorm, &destroyRmsNorm);
+        add("vec.argmax", &prepareArgmax, &launchArgmax, &destroyArgmax);
+        add("gemm", &prepareGemm, &launchGemm, &destroyGemm);
+        add("moe.softmax", &prepareSoftmax, &launchSoftmax, &destroySoftmax);
+        add("moe.topk", &prepareTopk, &launchTopk, &destroyTopk);
+        add("moe.grouped", &prepareGrouped, &launchGrouped, &destroyGrouped);
+        if (!detail::registerVecHcOps(r, &err) ||
+            !detail::registerGdnOps(r, &err) ||
+            !detail::registerQsaOps(r, &err)) {
+            std::abort();
+        }
+        return r;
+    }();
     return reg;
 }
 

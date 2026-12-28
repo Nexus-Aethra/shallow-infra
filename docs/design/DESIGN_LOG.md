@@ -148,6 +148,10 @@
   `Mi50BackendSlotPlugin` 在 `BackendOpRegistry` 注册 22 个基于现有 gfx906 raw ABI 的 op
   （vec/gemm/moe/hc/gdn/ple/qsa），导出 C ABI factory
   `si_mi50_backend_slot_plugin_create/destroy`；不分配显存、不同步、不嵌入 memory。
+  wrapper prepare 按 raw kernel 主机侧契约做严格校验（QSA page stride、norm 权重/eps/
+  stride、`gdn.gated_rmsnorm` norm_w、`ple.gate` shared value、`moe.topk` floor>0、
+  `moe.grouped`/`gemm` 量化几何与对齐、conv `hist_len`、乘法溢出保护）；registry 一次性
+  构建、失败 abort；Binding 按值持有 entry，统计使用原子计数。
 - 测试：`engine/tests/run_model_slot_tests.sh` 新增 `test_backend_automation` 与
   `test_gfx906_automation`（plain + ASan/UBSan）；插件构建门禁检查 factory 导出。
 - 范围边界：本 PR 只做 backend 自动化脚本与算子包装；Qwen4 model 插件 emit op/tensor、

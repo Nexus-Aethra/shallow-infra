@@ -11,6 +11,31 @@ namespace mi50 {
 namespace detail {
 namespace {
 
+bool mulU64(uint64_t a, uint64_t b, uint64_t * out) {
+    if (a != 0 && b > UINT64_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+bool validatePageStride(int page_stride_elems, int page_tokens, int kv_dim,
+                        std::string * err) {
+    if (page_stride_elems <= 0) return true;
+    const uint64_t min_stride = static_cast<uint64_t>(page_tokens) *
+                                static_cast<uint64_t>(kv_dim);
+    if (static_cast<uint64_t>(page_stride_elems) < min_stride) {
+        return fail(err, "QSA page_stride_elems must be 0 or >= page_tokens*kv_dim");
+    }
+    return true;
+}
+
+bool posRangeFits(int pos0, int M, std::string * err) {
+    if (static_cast<int64_t>(pos0) + static_cast<int64_t>(M) - 1 >
+        static_cast<int64_t>(std::numeric_limits<int>::max())) {
+        return fail(err, "QSA pos0 + M - 1 exceeds int range");
+    }
+    return true;
+}
+
 bool qsaPoolBytes(int n_phys_pages, int page_tokens, int kv_dim, int page_stride_elems,
                   uint64_t * out) {
     const uint64_t elems_per_page = page_stride_elems > 0
@@ -50,12 +75,22 @@ bool prepareQsaPreprocess(void *, const BackendOpPrepareContext & ctx,
         (rope_dim & 1) != 0 || rope_base <= 0.0f || eps <= 0.0f) {
         return fail(err, "qsa.qk_preprocess invalid dims/attrs");
     }
-    const uint64_t q_stride = static_cast<uint64_t>(n_heads) *
-        static_cast<uint64_t>(has_gate ? 2 * head_dim : head_dim);
-    const uint64_t k_stride = static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
-    uint64_t q_bytes = 0, k_bytes = 0, norm_bytes = 0;
-    if (!mulBytes(static_cast<uint64_t>(M) * q_stride, sizeof(float), &q_bytes) ||
-        !mulBytes(static_cast<uint64_t>(M) * k_stride, sizeof(float), &k_bytes) ||
+    if (!posRangeFits(pos0, M, err)) return false;
+    if (static_cast<uint64_t>(n_heads) + static_cast<uint64_t>(n_kv_heads) >
+            static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        static_cast<uint64_t>(M) >
+            static_cast<uint64_t>(std::numeric_limits<int>::max()) /
+                (static_cast<uint64_t>(n_heads) + static_cast<uint64_t>(n_kv_heads))) {
+        return fail(err, "qsa.qk_preprocess row count overflow");
+    }
+    const uint64_t head_eff = has_gate ? 2ull * static_cast<uint64_t>(head_dim)
+                                       : static_cast<uint64_t>(head_dim);
+    uint64_t q_elems = 0, k_elems = 0, q_bytes = 0, k_bytes = 0, norm_bytes = 0;
+    if (!mulU64(static_cast<uint64_t>(M) * static_cast<uint64_t>(n_heads), head_eff, &q_elems) ||
+        !mulU64(static_cast<uint64_t>(M) * static_cast<uint64_t>(n_kv_heads),
+                static_cast<uint64_t>(head_dim), &k_elems) ||
+        !mulBytes(q_elems, sizeof(float), &q_bytes) ||
+        !mulBytes(k_elems, sizeof(float), &k_bytes) ||
         !mulBytes(static_cast<uint64_t>(head_dim), sizeof(float), &norm_bytes)) {
         return fail(err, "qsa.qk_preprocess size overflow");
     }
@@ -126,11 +161,16 @@ bool prepareQsaAppend(void *, const BackendOpPrepareContext & ctx,
         n_phys_pages <= 0 || n_logical_pages <= 0 || page_stride_elems < 0) {
         return fail(err, "qsa.kv_append invalid dims");
     }
-    const int last_lp = (pos0 + M - 1) / page_tokens;
-    if (last_lp >= n_logical_pages) return fail(err, "qsa.kv_append position exceeds logical pages");
-    uint64_t row_bytes = 0, table_bytes = 0, pool_bytes = 0;
-    if (!mulBytes(static_cast<uint64_t>(M) * static_cast<uint64_t>(kv_dim),
-                  sizeof(float), &row_bytes) ||
+    if (!posRangeFits(pos0, M, err)) return false;
+    if (!validatePageStride(page_stride_elems, page_tokens, kv_dim, err)) return false;
+    const int64_t last_lp_wide =
+        (static_cast<int64_t>(pos0) + static_cast<int64_t>(M) - 1) / page_tokens;
+    if (last_lp_wide >= n_logical_pages) {
+        return fail(err, "qsa.kv_append position exceeds logical pages");
+    }
+    uint64_t row_elems = 0, row_bytes = 0, table_bytes = 0, pool_bytes = 0;
+    if (!mulU64(static_cast<uint64_t>(M), static_cast<uint64_t>(kv_dim), &row_elems) ||
+        !mulBytes(row_elems, sizeof(float), &row_bytes) ||
         !mulBytes(static_cast<uint64_t>(n_logical_pages), sizeof(int32_t), &table_bytes) ||
         !qsaPoolBytes(n_phys_pages, page_tokens, kv_dim, page_stride_elems, &pool_bytes)) {
         return fail(err, "qsa.kv_append size overflow");
@@ -211,22 +251,36 @@ bool prepareQsaAttn(void *, const BackendOpPrepareContext & ctx,
         scale <= 0.0f || n_kv_heads > std::numeric_limits<int>::max() / head_dim) {
         return fail(err, "qsa.attn invalid dims/attrs");
     }
+    if (!posRangeFits(pos0, M, err)) return false;
+    const int kv_dim = head_dim * n_kv_heads;
+    if (!validatePageStride(page_stride_elems, page_tokens, kv_dim, err)) return false;
+    if (static_cast<uint64_t>(M) >
+        static_cast<uint64_t>(std::numeric_limits<int>::max()) /
+            static_cast<uint64_t>(n_heads)) {
+        return fail(err, "qsa.attn grid size overflow");
+    }
+    const uint64_t kv_heads_per_token = static_cast<uint64_t>(n_kv_heads);
+    const uint64_t smem_floats = static_cast<uint64_t>(head_dim) * 17ull + 32ull;
+    if (kv_heads_per_token == 0 || smem_floats > 15360ull) {
+        return fail(err, "qsa.attn dynamic shared memory exceeds 60 KiB");
+    }
     const bool is_dense = dense != 0;
     if (!is_dense) {
         if (ctx.input_count < 6 || cells_stride <= 0) {
             return fail(err, "qsa.attn sparse mode requires cells, cells_count and cells_stride");
         }
     }
-    const uint64_t q_stride = static_cast<uint64_t>(n_heads) *
-        static_cast<uint64_t>(has_gate ? 2 * head_dim : head_dim);
-    uint64_t q_bytes = 0, out_bytes = 0, table_bytes = 0, pool_bytes = 0;
-    if (!mulBytes(static_cast<uint64_t>(M) * q_stride, sizeof(float), &q_bytes) ||
-        !mulBytes(static_cast<uint64_t>(M) * static_cast<uint64_t>(n_heads) *
-                      static_cast<uint64_t>(head_dim),
-                  sizeof(float), &out_bytes) ||
+    const uint64_t head_eff = has_gate ? 2ull * static_cast<uint64_t>(head_dim)
+                                       : static_cast<uint64_t>(head_dim);
+    uint64_t q_elems = 0, out_elems = 0, q_bytes = 0, out_bytes = 0, table_bytes = 0,
+             pool_bytes = 0;
+    if (!mulU64(static_cast<uint64_t>(M) * static_cast<uint64_t>(n_heads), head_eff, &q_elems) ||
+        !mulU64(static_cast<uint64_t>(M) * static_cast<uint64_t>(n_heads),
+                static_cast<uint64_t>(head_dim), &out_elems) ||
+        !mulBytes(q_elems, sizeof(float), &q_bytes) ||
+        !mulBytes(out_elems, sizeof(float), &out_bytes) ||
         !mulBytes(static_cast<uint64_t>(n_logical_pages), sizeof(int32_t), &table_bytes) ||
-        !qsaPoolBytes(n_phys_pages, page_tokens, head_dim * n_kv_heads,
-                      page_stride_elems, &pool_bytes)) {
+        !qsaPoolBytes(n_phys_pages, page_tokens, kv_dim, page_stride_elems, &pool_bytes)) {
         return fail(err, "qsa.attn size overflow");
     }
     if (!refMinBytes(&ctx.inputs[0], q_bytes, "q", err) ||
@@ -281,14 +335,14 @@ void destroyQsaAttn(void *, void * binding) { delete static_cast<QsaAttnBinding 
 
 } // namespace
 
-void registerQsaOps(BackendOpRegistry & reg) {
-    std::string err;
-    (void)reg.registerOp("qsa.qk_preprocess", nullptr, &prepareQsaPreprocess,
-                         &launchQsaPreprocess, &destroyQsaPreprocess, &err);
-    (void)reg.registerOp("qsa.kv_append", nullptr, &prepareQsaAppend,
-                         &launchQsaAppend, &destroyQsaAppend, &err);
-    (void)reg.registerOp("qsa.attn", nullptr, &prepareQsaAttn, &launchQsaAttn,
-                         &destroyQsaAttn, &err);
+bool registerQsaOps(BackendOpRegistry & reg, std::string * err) {
+    if (!reg.registerOp("qsa.qk_preprocess", nullptr, &prepareQsaPreprocess,
+                         &launchQsaPreprocess, &destroyQsaPreprocess, err)) return false;
+    if (!reg.registerOp("qsa.kv_append", nullptr, &prepareQsaAppend,
+                         &launchQsaAppend, &destroyQsaAppend, err)) return false;
+    if (!reg.registerOp("qsa.attn", nullptr, &prepareQsaAttn, &launchQsaAttn,
+                         &destroyQsaAttn, err)) return false;
+    return true;
 }
 
 } // namespace detail

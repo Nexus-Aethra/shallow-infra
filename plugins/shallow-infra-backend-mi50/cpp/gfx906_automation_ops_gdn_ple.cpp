@@ -27,7 +27,9 @@ bool prepareGdnGate(void *, const BackendOpPrepareContext & ctx,
         !getInt(op, "ba_row_stride", &ba_row_stride, err)) {
         return false;
     }
-    if (rows <= 0 || n_v_heads <= 0 || ba_row_stride < 2 * n_v_heads) {
+    if (rows <= 0 || n_v_heads <= 0 ||
+        n_v_heads > std::numeric_limits<int>::max() / 2 ||
+        ba_row_stride < 2 * n_v_heads) {
         return fail(err, "gdn.gate invalid dims");
     }
     uint64_t ba_bytes = 0, vec_bytes = 0, out_bytes = 0;
@@ -86,9 +88,9 @@ bool prepareGdnConv(void *, const BackendOpPrepareContext & ctx,
         !getInt(op, "conv_k", &conv_k, err) || !getInt(op, "hist_len", &hist_len, err)) {
         return false;
     }
-    if (T <= 0 || channels <= 0 || conv_k <= 0 || hist_len < 0 ||
+    if (T <= 0 || channels <= 0 || conv_k <= 1 || hist_len != conv_k - 1 ||
         x_row_stride < channels || out_row_stride < channels) {
-        return fail(err, "gdn.conv1d_silu invalid dims");
+        return fail(err, "gdn.conv1d_silu invalid dims (requires conv_k>1 and hist_len==conv_k-1)");
     }
     uint64_t x_bytes = 0, w_bytes = 0, hist_bytes = 0, out_bytes = 0;
     if (!mulBytes(static_cast<uint64_t>(T) * static_cast<uint64_t>(x_row_stride),
@@ -153,18 +155,27 @@ bool prepareGdnDelta(void *, const BackendOpPrepareContext & ctx,
         return false;
     }
     if (n_v_heads <= 0 || n_k_heads <= 0 || qk_dim <= 0 || v_dim <= 0 ||
-        state_rows <= 0 || state_cols <= 0) {
-        return fail(err, "gdn.delta invalid dims");
+        state_rows <= 0 || state_cols <= 0 ||
+        state_rows != v_dim || state_cols != qk_dim ||
+        n_v_heads % n_k_heads != 0 || !std::isfinite(attn_scale)) {
+        return fail(err, "gdn.delta invalid dims/state geometry/attn_scale");
     }
     uint64_t q_bytes = 0, v_bytes = 0, gate_bytes = 0, state_bytes = 0;
+    uint64_t state_elems = static_cast<uint64_t>(n_v_heads);
+    if (state_elems > UINT64_MAX / static_cast<uint64_t>(state_rows)) {
+        return fail(err, "gdn.delta state size overflow");
+    }
+    state_elems *= static_cast<uint64_t>(state_rows);
+    if (state_elems > UINT64_MAX / static_cast<uint64_t>(state_cols)) {
+        return fail(err, "gdn.delta state size overflow");
+    }
+    state_elems *= static_cast<uint64_t>(state_cols);
     if (!mulBytes(static_cast<uint64_t>(n_k_heads) * static_cast<uint64_t>(qk_dim),
                   sizeof(float), &q_bytes) ||
         !mulBytes(static_cast<uint64_t>(n_v_heads) * static_cast<uint64_t>(v_dim),
                   sizeof(float), &v_bytes) ||
         !mulBytes(static_cast<uint64_t>(n_v_heads), sizeof(float), &gate_bytes) ||
-        !mulBytes(static_cast<uint64_t>(n_v_heads) * static_cast<uint64_t>(state_rows) *
-                      static_cast<uint64_t>(state_cols),
-                  sizeof(float), &state_bytes)) {
+        !mulBytes(state_elems, sizeof(float), &state_bytes)) {
         return fail(err, "gdn.delta size overflow");
     }
     if (!refMinBytes(&ctx.inputs[0], q_bytes, "q", err) ||
@@ -214,7 +225,7 @@ struct GdnNormBinding {
 bool prepareGdnNorm(void *, const BackendOpPrepareContext & ctx,
                     void ** out_binding, std::string * err) {
     const ModelOpDesc & op = *ctx.op;
-    if (!expectedInputs(op, 2, 3, err) || !expectedOutputs(op, 1, err)) return false;
+    if (!expectedInputs(op, 3, 3, err) || !expectedOutputs(op, 1, err)) return false;
     int n_v_heads = 0, v_dim = 0, w_row_stride = 0;
     float eps = 0.0f;
     if (!getInt(op, "n_v_heads", &n_v_heads, err) || !getInt(op, "v_dim", &v_dim, err) ||
@@ -222,8 +233,9 @@ bool prepareGdnNorm(void *, const BackendOpPrepareContext & ctx,
         !getOptInt(op, "w_row_stride", &w_row_stride, 0, err)) {
         return false;
     }
-    if (n_v_heads <= 0 || v_dim <= 0 || eps < 0.0f) {
-        return fail(err, "gdn.gated_rmsnorm invalid dims");
+    if (n_v_heads <= 0 || v_dim <= 0 || !(eps > 0.0f) || w_row_stride < 0 ||
+        (w_row_stride > 0 && w_row_stride < v_dim)) {
+        return fail(err, "gdn.gated_rmsnorm invalid dims/eps/w_row_stride");
     }
     uint64_t bytes = 0;
     if (!mulBytes(static_cast<uint64_t>(n_v_heads) * static_cast<uint64_t>(v_dim),
@@ -235,11 +247,22 @@ bool prepareGdnNorm(void *, const BackendOpPrepareContext & ctx,
         !refMinBytes(&ctx.outputs[0], bytes, "y", err)) {
         return false;
     }
-    const float * w = nullptr;
-    if (ctx.input_count == 3) {
-        if (!refNonZero(&ctx.inputs[2], "norm_w", err)) return false;
-        w = static_cast<const float *>(ctx.inputs[2].device_ptr);
+    if (!refNonZero(&ctx.inputs[2], "norm_w", err)) return false;
+    uint64_t w_elems = 0;
+    if (w_row_stride == 0) {
+        w_elems = static_cast<uint64_t>(v_dim);
+    } else {
+        if (static_cast<uint64_t>(n_v_heads) > UINT64_MAX / static_cast<uint64_t>(w_row_stride)) {
+            return fail(err, "gdn.gated_rmsnorm norm_w size overflow");
+        }
+        w_elems = static_cast<uint64_t>(n_v_heads) * static_cast<uint64_t>(w_row_stride);
     }
+    uint64_t w_bytes = 0;
+    if (!mulBytes(w_elems, sizeof(float), &w_bytes) ||
+        !refMinBytes(&ctx.inputs[2], w_bytes, "norm_w", err)) {
+        return false;
+    }
+    const float * w = static_cast<const float *>(ctx.inputs[2].device_ptr);
     auto * b = new GdnNormBinding();
     b->delta = static_cast<const float *>(ctx.inputs[0].device_ptr);
     b->z = static_cast<const float *>(ctx.inputs[1].device_ptr);
@@ -278,15 +301,16 @@ bool preparePleGate(void *, const BackendOpPrepareContext & ctx,
     int hc = 0, hidden = 0;
     if (!getInt(op, "hc", &hc, err) || !getInt(op, "hidden", &hidden, err)) return false;
     if (hc <= 0 || hidden <= 0) return fail(err, "ple.gate requires hc/hidden > 0");
-    uint64_t bytes = 0, gate_bytes = 0;
+    uint64_t bytes = 0, gate_bytes = 0, value_bytes = 0;
     if (!mulBytes(static_cast<uint64_t>(hc) * static_cast<uint64_t>(hidden),
                   sizeof(float), &bytes) ||
-        !mulBytes(static_cast<uint64_t>(hc), sizeof(float), &gate_bytes)) {
+        !mulBytes(static_cast<uint64_t>(hc), sizeof(float), &gate_bytes) ||
+        !mulBytes(static_cast<uint64_t>(hidden), sizeof(float), &value_bytes)) {
         return fail(err, "ple.gate size overflow");
     }
     if (!refMinBytes(&ctx.inputs[0], bytes, "key", err) ||
         !refMinBytes(&ctx.inputs[1], bytes, "qnorm", err) ||
-        !refMinBytes(&ctx.inputs[2], bytes, "value", err) ||
+        !refMinBytes(&ctx.inputs[2], value_bytes, "value", err) ||
         !refMinBytes(&ctx.outputs[0], bytes, "gated", err)) {
         return false;
     }
@@ -332,8 +356,10 @@ bool preparePleConv(void *, const BackendOpPrepareContext & ctx,
         !getInt(op, "ngram", &ngram, err) || !getInt(op, "hist_len", &hist_len, err)) {
         return false;
     }
-    if (hc_dim <= 0 || conv_k <= 0 || ngram <= 0 || hist_len < 0) {
-        return fail(err, "ple.conv_residual invalid dims");
+    if (hc_dim <= 0 || conv_k <= 1 || ngram <= 0 ||
+        static_cast<uint64_t>(conv_k - 1) * static_cast<uint64_t>(ngram) !=
+            static_cast<uint64_t>(hist_len)) {
+        return fail(err, "ple.conv_residual requires conv_k>1 and hist_len==(conv_k-1)*ngram");
     }
     uint64_t vec_bytes = 0, w_bytes = 0, hist_bytes = 0;
     if (!mulBytes(static_cast<uint64_t>(hc_dim), sizeof(float), &vec_bytes) ||
@@ -380,20 +406,20 @@ void destroyPleConv(void *, void * binding) { delete static_cast<PleConvBinding 
 
 } // namespace
 
-void registerGdnOps(BackendOpRegistry & reg) {
-    std::string err;
-    (void)reg.registerOp("gdn.gate", nullptr, &prepareGdnGate, &launchGdnGate,
-                         &destroyGdnGate, &err);
-    (void)reg.registerOp("gdn.conv1d_silu", nullptr, &prepareGdnConv, &launchGdnConv,
-                         &destroyGdnConv, &err);
-    (void)reg.registerOp("gdn.delta", nullptr, &prepareGdnDelta, &launchGdnDelta,
-                         &destroyGdnDelta, &err);
-    (void)reg.registerOp("gdn.gated_rmsnorm", nullptr, &prepareGdnNorm, &launchGdnNorm,
-                         &destroyGdnNorm, &err);
-    (void)reg.registerOp("ple.gate", nullptr, &preparePleGate, &launchPleGate,
-                         &destroyPleGate, &err);
-    (void)reg.registerOp("ple.conv_residual", nullptr, &preparePleConv, &launchPleConv,
-                         &destroyPleConv, &err);
+bool registerGdnOps(BackendOpRegistry & reg, std::string * err) {
+    if (!reg.registerOp("gdn.gate", nullptr, &prepareGdnGate, &launchGdnGate,
+                         &destroyGdnGate, err)) return false;
+    if (!reg.registerOp("gdn.conv1d_silu", nullptr, &prepareGdnConv, &launchGdnConv,
+                         &destroyGdnConv, err)) return false;
+    if (!reg.registerOp("gdn.delta", nullptr, &prepareGdnDelta, &launchGdnDelta,
+                         &destroyGdnDelta, err)) return false;
+    if (!reg.registerOp("gdn.gated_rmsnorm", nullptr, &prepareGdnNorm, &launchGdnNorm,
+                         &destroyGdnNorm, err)) return false;
+    if (!reg.registerOp("ple.gate", nullptr, &preparePleGate, &launchPleGate,
+                         &destroyPleGate, err)) return false;
+    if (!reg.registerOp("ple.conv_residual", nullptr, &preparePleConv, &launchPleConv,
+                         &destroyPleConv, err)) return false;
+    return true;
 }
 
 } // namespace detail
