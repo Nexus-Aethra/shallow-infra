@@ -63,6 +63,17 @@ int main() {
               std::memcmp(msg, back, sizeof(msg)) == 0, "adapter read_slot round-trip");
         check(ops->deallocate(ops->user_data, SI_VRAM_TIER_HBM, slot) == 0,
               "adapter deallocate HBM");
+        // memsetDevice is synchronous fail-closed: enqueue + stream_sync.
+        void *raw = drv->hbm_alloc(svc.card(), 64, 256);
+        check(raw != nullptr, "raw alloc for memsetDevice sync test");
+        const uint32_t sync_before = fake_driver::state()->stream_sync_calls;
+        check(svc.memsetDevice(raw, 0x5A, 64), "memsetDevice succeeds");
+        check(fake_driver::state()->stream_sync_calls == sync_before + 1,
+              "memsetDevice waits on copy stream before returning");
+        fake_driver::state()->fail_stream_sync = true;
+        check(!svc.memsetDevice(raw, 0, 64), "memsetDevice fails closed when stream sync fails");
+        fake_driver::state()->fail_stream_sync = false;
+        (void)drv->hbm_free(svc.card(), raw, 64);
         svc.shutdown();
         check(!svc.initialized(), "shutdown clears service");
         check(fake_driver::state()->card.live_allocations == 0, "no HBM allocation leaked");

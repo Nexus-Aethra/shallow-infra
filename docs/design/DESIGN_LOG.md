@@ -122,3 +122,16 @@
 - 测试：`engine/tests/run_model_slot_tests.sh`（plain/ASan + 后端插件导出）、
   `memory/tests/test_driver_contract`、`test_driver_nexusdb_smoke`（真实 libnexusdb）、
   split contract 增加驱动导出检查。
+
+
+## D-014 NexusDB ModelSlotAuthority 实装（2026-12-29）
+
+- 新增 `engine/nexusdb_vram_api.hpp`（dlopen `libnexusdb.so` 的 si_vram_* 函数表）与
+  `engine/nexusdb_model_slot_authority.{hpp,cpp}`：`IModelSlotMemoryAuthority` 真实实现，
+  通过 `ModelMemoryService` 的单 `VramManager` 分配 HBM lease 并注册 NexusDB catalog 对象
+  （`MODEL_PARAM_RESIDENT`/`EXPERT_PARAM`/`RUNTIME_STATE`），prefill 发布 HBM placement，
+  release 删除对象并归还 lease；失败路径完整回滚；`SlotReservationLedger` 增加 `lease_ids`。
+- `ModelMemoryService` 增加 engine-owned `memsetDevice` 供 prefill/代际表清零。
+- 测试：`test_nexusdb_model_slot_authority`（真实 `libnexusdb.so` + fake driver）验证
+  mount/metadata/lease 数量/对象数/HBM bytes/卸载后 catalog=0 与 VramManager used=0，以及
+  HBM 池耗尽时 reserve 失败回滚无对象/lease 残留；已纳入 `engine/tests/run_model_slot_tests.sh`。

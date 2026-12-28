@@ -64,6 +64,26 @@ backend 插件不创建 `VramManager`/`MemoryInstance`，也不接触 NexusDB �
 `VramBackendAdapter::init(mgr, driver, card, stream, err)` 是驱动契约到 NexusDB `si_vram_*`
 ops 的唯一桥；model/backend 插件看不到 NexusDB handle。
 
+### 1.3 实装 `NexusDbModelSlotAuthority`
+
+`engine/nexusdb_model_slot_authority.{hpp,cpp}` + `engine/nexusdb_vram_api.hpp` 实现真实的
+`IModelSlotMemoryAuthority`：
+
+- `init`：dlopen `libnexusdb.so`（`NEXUSDB_LIB`），用 `memory->adapter()->ops()` 创建
+  `si_vram_engine_t`；
+- `reserve`：单 `VramManager` pool0 分配 HBM leases（非专家参数 region、专家预留段 arena、
+  generation 表），在 NexusDB catalog 注册 `OBJECT_MODEL_PARAM_RESIDENT`（`EXTENT_MAP`）/
+  `OBJECT_EXPERT_PARAM`（`SEGMENT_TABLE`）/`OBJECT_RUNTIME_STATE`（`PAGE_TABLE` 占位）；
+  object_id 按 slot 命名空间分配；任何中途失败逆序释放 lease + 删除 catalog 对象；
+- `prefillNonExpert`：对预留 region 做 device memset 并 `si_vram_update_object` 发布 HBM
+  placement/generation（真实权重拷贝由 loader 后续接入）。`ModelMemoryService::memsetDevice`
+  是同步 fail-closed：在非阻塞 `copy_stream_` 上 enqueue 后必须 `stream_sync` 成功才返回，
+  保证 catalog HBM placement/`resident=1` 发布前写入已完成；generation table 的 256B 对齐
+  lease 属于内部辅助租约（不进 catalog stats，但计入 `ledger.hbm_bytes_reserved` 并在 release
+  归还）；
+- `commit`：校验所有 region resident；`release`：删除 catalog 对象 + `release_now` 归还
+  `VramManager` leases，确保 catalog/lease 零残留。
+
 ## 2. ModelSlot 抽象
 
 `engine/model_slot.{hpp,cpp}` 实现 engine 内部的模型挂载账本：
@@ -95,6 +115,8 @@ commit → mount 引用 `ParameterSetId`），不解析模型语义；model 插�
   - `test_driver_contract`: 驱动契约必选 ops/ABI、fake driver、`VramBackendAdapter` driver path；
   - `test_model_memory_service`: driver -> VramManager -> adapter -> NexusDB ops 全链路；
   - `test_model_slots`: mount/unmount、参数导入、失败回滚、generation/refcount、多 slot first-fit；
+  - `test_nexusdb_model_slot_authority`: 真实 `libnexusdb.so` catalog + VramManager lease
+    的 ModelSlot mount/unmount/rollback（catalog 对象数/HBM placement/lease 零残留）；
   - `test_backend_driver_export`: 真实 MI50 backend `.so` 导出 `si_backend_driver_api` 并 probe/open card。
 - `memory/tests/run_tests.sh` 新增 `test_driver_contract` 与 `test_driver_nexusdb_smoke`
   （真实 `libnexusdb.so` + fake driver + adapter：ensure_page/write/read/drop）。
@@ -105,7 +127,7 @@ commit → mount 引用 `ParameterSetId`），不解析模型语义；model 插�
 
 - 真实 GPU 16-token E2E 仍未在本轮运行；backend driver 的 `mem_info/alloc/copy` 在真实 MI50
   上需 GPU 门禁复测后再接入生产 `ModelSlot`。
-- `ModelSlotMemoryAuthority` 的 NexusDB 实际对象注册/预留实现（`OBJECT_MODEL_PARAM_RESIDENT`
-  / `OBJECT_EXPERT_PARAM`）与 Qwen4 model 插件 `resolveMountPlan` 的接线属于下一步；当前 slot
-  已用完整接口与 fake authority 验证生命周期/回滚/账本。
+- Qwen4 model 插件 `resolveMountPlan` / `bindMountedSlot`、backend 插件 `generateScript` 的
+  真实接线与 EngineRuntime/engine plugin 挂载流程属于下一步；当前真实 NexusDB authority 已用
+  fake model/backend 完成 mount/unmount/rollback 验证，真实权重 loader 仍只做 zero-fill 占位。
 - 多 model 置换策略仍为 first-fit/no-evict；后续可替换策略接口。

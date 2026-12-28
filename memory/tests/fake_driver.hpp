@@ -39,6 +39,9 @@ struct State {
     uint32_t open_calls = 0;
     uint32_t close_calls = 0;
     bool fail_stream_sync = false;
+    bool fail_memset = false;
+    uint32_t stream_sync_calls = 0;
+    uint32_t memset_calls = 0;
 };
 
 inline State *state() {
@@ -119,7 +122,8 @@ inline int copy_d2d(si_backend_card_t *, void *dst, const void *src, uint64_t by
     return 0;
 }
 inline int memset_hbm(si_backend_card_t *, void *dst, uint32_t value, uint64_t bytes, void *) {
-    if (!dst) return -1;
+    if (!dst || state()->fail_memset) return -1;
+    state()->memset_calls++;
     std::memset(dst, static_cast<int>(value), static_cast<size_t>(bytes));
     return 0;
 }
@@ -138,6 +142,7 @@ inline int stream_destroy(si_backend_card_t *, void *s) {
     return 0;
 }
 inline int stream_sync(si_backend_card_t *, void *) {
+    state()->stream_sync_calls++;
     return state()->fail_stream_sync ? -1 : 0;
 }
 inline int stream_wait_event(si_backend_card_t *, void *, void *) { return 0; }
