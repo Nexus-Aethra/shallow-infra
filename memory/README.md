@@ -152,6 +152,11 @@ symbols are hidden in the `.so` (exports `si_*` only); `si_*` is the cross-DSO s
 
 Backends: `plugins/shallow-infra-backend-mi50/cpp/gfx906_memory.cpp` implements
 `IMemoryBackend` and exports `si_hip_gfx906_memory_backend()` (`gfx906_memory_abi.h`).
+The kernel/driver contract is `backend_driver_api.h` (`si_backend_driver_api_t`); the
+MI50 plugin exports `si_backend_driver_api()` from `gfx906_backend_driver.cpp`, and
+`VramBackendAdapter::init(mgr, driver, card, stream, err)` wraps that driver table into
+NexusDB's `si_vram_backend_ops_t`.  `DriverMemoryBackend` is the header-only
+`IMemoryBackend` adapter over the driver contract.
 
 Design: `docs/design/09_MEMORY_CORE_ABI_V0.md` (layering diagram, ABI 0.1.0, lifecycle/handle/
 event contracts, P0/P1 closure, residual risks), `docs/design/01_MEMORY_TIERS_AND_VIRTUAL_PAGING.md`

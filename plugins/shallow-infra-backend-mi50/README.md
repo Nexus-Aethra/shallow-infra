@@ -12,6 +12,10 @@ backend 实例 + engine 插件/vkernel 进程（同一进程/DSO 再次配置不
   （`si_hip_gfx906_*`，83 个导出）与每卡身份/设备选择 C ABI（`cpp/mi50_card_api.h`：
   `si_mi50_card_configure`、`si_mi50_card_device_index`、`si_mi50_card_identity_json`）。
   `smoke/info` 使用绑定的 `card_index` 而不是写死 device 0。
+- 导出纯 C 驱动契约 `si_backend_driver_api()` / `si_backend_driver_contract_version()`
+  （`memory/include/shallow_infra/memory/backend_driver_api.h`，必选 ops 见
+  `cpp/gfx906_backend_driver.cpp`）；engine `ModelMemoryService` 校验后通过
+  `VramBackendAdapter` 注入 NexusDB `si_vram_backend_ops_t`。
 - 不拥有 `VramManager`/`MemoryInstance`/逻辑页/驱逐策略，不链接 `libshallow_infra_memory.so.0`；
   engine 通过 `needed` 链接本插件调用原始设备与算子接口，显存页面/状态账本仍由 engine 与 NexusDB
   `vram_engine` 管理。

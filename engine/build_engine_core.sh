@@ -33,6 +33,8 @@ MEM_LIB_DIR="$WT_ROOT/build/memory"
 
 g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
   -c "$WT_ROOT/memory/src/vram_manager.cpp" -o "$OBJ/mem_legacy_vram_manager.o"
+g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
+  -c "$WT_ROOT/memory/src/nexusdb_adapter.cpp" -o "$OBJ/mem_vram_adapter.o"
 
 OBJS=()
 for src in *.cpp; do
@@ -49,7 +51,7 @@ for src in *.cpp; do
   OBJS+=("$obj")
 done
 g++ -shared -O3 -fopenmp -o "$OUT_DIR/libshallow_infra_engine_core.so" \
-  "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" \
+  "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" "$OBJ/mem_vram_adapter.o" \
   -Wl,--no-as-needed -L"$MEM_LIB_DIR" -lshallow_infra_memory \
   -L"$BACKEND_DIR" -l:libclevis_shallow_infra_backend_mi50.so \
   -L"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" -lamdhip64 \

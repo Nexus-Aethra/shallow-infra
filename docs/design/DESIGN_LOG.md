@@ -106,3 +106,19 @@
 - 通用 engine core 独立为 `libshallow_infra_engine_core.so`；model 插件只 NEEDED engine core，
   backend 不链接 memory；engine 插件通过 `dlopen` 加载 model 插件并通过 pure C ABI 调用热路径。
 - 验收：`plugins/shallow-infra-engine/tests/run_split_contract.sh`（CPU-only 合同门禁）。
+
+
+## D-013 Backend driver contract 与 ModelSlot（2026-12-29）
+
+- 新增纯 C 驱动契约 `memory/include/shallow_infra/memory/backend_driver_api.h`
+  （ABI v1，必选 probe/open_card/mem_info/HBM/host/copy/stream/event/fence ops）；
+  `shallow-infra-backend-mi50` 导出 `si_backend_driver_api()` 实现该表。
+- `MemoryService`（`engine/model_memory_service.*`）作为 engine 组合根校验驱动并
+  创建唯一 `VramManager`/`VramBackendAdapter`，通过 `si_vram_backend_ops_t` 注入 NexusDB；
+  `VramBackendAdapter::init(driver, card)` + `DriverMemoryBackend` 打通 driver→NexusDB。
+- 新增 `engine/model_slot.*`：ModelSlot 状态机、单 slot 默认、多 slot first-fit、
+  `ModelMountPlan` 校验、参数导入 staging/commit、NexusDB authority ledger 接口、
+  model 绑定与 backend 连续推理脚本 generation 绑定、失败回滚、session/run 引用保护。
+- 测试：`engine/tests/run_model_slot_tests.sh`（plain/ASan + 后端插件导出）、
+  `memory/tests/test_driver_contract`、`test_driver_nexusdb_smoke`（真实 libnexusdb）、
+  split contract 增加驱动导出检查。
