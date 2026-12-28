@@ -70,10 +70,11 @@ int argmax_logits(const std::vector<float> & v) {
 
 struct ModelCtx {
   std::vector<std::string> shards;
-  // Destruction order: engine first, then tokenizer/model.
-  std::unique_ptr<si::Qwen4Engine> engine;
-  std::unique_ptr<si::Tokenizer> tok;
+  // Member destruction is reverse declaration order: engine (declared last)
+  // is destroyed first, while model/tokenizer are still alive.
   std::unique_ptr<si::GgufModel> model;
+  std::unique_ptr<si::Tokenizer> tok;
+  std::unique_ptr<si::Qwen4Engine> engine;
   std::string model_dir;
   double load_ms = 0.0;
 };

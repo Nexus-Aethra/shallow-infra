@@ -8,6 +8,8 @@
 #include "model_qwen4_api.h"
 
 #include <cstdint>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,10 +36,12 @@ class ModelQwen4Handler final : public clevis::plugin::Plugin {
       throw rpc_fail("NOT_FOUND", "unknown service path");
     }
     if (method == "info") {
+      std::ostringstream hash;
+      hash << "0x" << std::hex << sdk::INTERFACE_HASH;
       const std::string out =
           std::string("{\"ok\":true,\"plugin\":\"") + sdk::PLUGIN_ID +
           "\",\"version\":\"" + sdk::PLUGIN_VERSION +
-          "\",\"interface_hash\":\"0x" + std::to_string(sdk::INTERFACE_HASH) +
+          "\",\"interface_hash\":\"" + hash.str() +
           "\",\"role\":\"model-executor\",\"abi_version\":1,"
           "\"memory_owner\":false}";
       return std::vector<uint8_t>(out.begin(), out.end());
