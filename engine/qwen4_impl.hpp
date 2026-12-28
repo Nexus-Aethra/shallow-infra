@@ -98,7 +98,8 @@ struct Qwen4Engine::Impl {
         const Tensor * idx_k = nullptr;
         const float * idx_q_norm = nullptr;
         const float * idx_k_norm = nullptr;
-        int kpool = 4;
+        // Set from the ModelSpec/GGUF compress ratio during parse_config().
+        int kpool = 0;
     };
 
     struct HcW {
@@ -242,7 +243,8 @@ struct Qwen4Engine::Impl {
 
     bool verbose = false;
 
-    int hc_dim = 8192;
+    // Assigned in parse_config() from hc.count * hidden.
+    int hc_dim = 0;
 
 
 int gdn_conv_channels () const ;
@@ -274,6 +276,9 @@ bool qsa_dump_on () const ;
     bool owns_gpu = true;
 
     EngineRuntime * runtime_ = nullptr;
+
+    // Lazily resolved ModelSpec when no runtime was injected (CPU/legacy).
+    std::unique_ptr<ModelSpec> loaded_spec_;
 
     std::unique_ptr<GpuChainRunner> chain;
 
@@ -364,7 +369,9 @@ bool qsa_dump_on () const ;
 
     bool async_prefetch = true;
 
-    int slots_per_layer_cfg = kQwen4DefaultSlotsPerLayer;
+    // 0 = not configured on the retained legacy path; the production runtime
+    // path reports the EngineRuntime ExpertCache geometry instead.
+    int slots_per_layer_cfg = 0;
 
     // Recency fallback predictor (only used when no sidecar/RPC prediction).
     //
@@ -375,8 +382,10 @@ bool qsa_dump_on () const ;
     // one-token-ahead CPU sidecar replaces this via set_expert_prediction().
     struct RecencyPredictor {
         int pred_k = 16; // forecast candidate count (may exceed topk=8)
+        int max_experts = 256; // model expert count cap for the MRU deque
         std::map<int, std::deque<uint16_t>> recent;
-        explicit RecencyPredictor(int k) : pred_k(k) {}
+        explicit RecencyPredictor(int k, int experts = 256)
+            : pred_k(k), max_experts(experts) {}
         void observe(int layer, const std::vector<uint16_t> & cur) {
             auto & dq = recent[layer];
             std::deque<uint16_t> nd;
@@ -385,7 +394,7 @@ bool qsa_dump_on () const ;
             };
             for (uint16_t e : cur) add(e);
             for (uint16_t e : dq) add(e);
-            while (nd.size() > (size_t)kQwen4NumExperts) nd.pop_back();
+            while (nd.size() > (size_t)max_experts) nd.pop_back();
             dq.swap(nd);
         }
         // Update MRU with the just-revealed current set and forecast t+1.
@@ -429,7 +438,12 @@ bool qsa_dump_on () const ;
 
 // Parse the simple sidecar prediction text format:
     //   <layer>[:]<e1>,<e2>,...   (one line per layer; '#' comments)
-static ExpertPredictionMap parse_prediction_file (const std::string & path) ;
+ExpertPredictionMap parse_prediction_file (const std::string & path) ;
+
+// Resolve the explicit ModelConfig (ModelSpec JSON): the injected runtime
+// spec when available, otherwise the spec resolved next to the GGUF shards
+// / configs directory.  Returns nullptr when no spec can be loaded.
+const ModelSpec * model_spec () ;
 
 
 void dump_i32 (const std::string & name, int il, const int * data, size_t n) ;

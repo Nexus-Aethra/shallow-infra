@@ -5,9 +5,11 @@
 // VramManager::init() and the named-pool lease lookups in PageManager /
 // ExpertCache / SessionManager.  All geometry (page bytes, GDN state, indexer
 // cache, expert strides, MTP buffers) is derived from the spec via
-// buildModelLayout(); the only hardware constant is the MI50 16GB planning
-// ceiling (15.493 GiB usable, measured with rocm-smi --showmeminfo vram /
-// hipMemGetInfo).  No Qwen4 layer/hidden/expert constants are hard-coded.
+// buildModelLayout(); the planning envelope is derived at runtime from the
+// live hipMemGetInfo free/total query with a measured MI50 headroom ratio
+// (see planningUsableBytes); the measured MI50 16GB ceiling is only a
+// fallback when the backend cannot report total bytes.  No Qwen4
+// layer/hidden/expert constants are hard-coded.
 //
 // The builder is pure CPU and never allocates device memory; W5 calls it once
 // at startup, passes the result to VramManager::init(), and hands the same
@@ -26,22 +28,11 @@ namespace si {
 
 namespace mem = ::si::memory;
 
-// MI50 16GB card: rocm-smi --showmeminfo vram reported
-//   VRAM Total Memory (B): 17163091968  (= 15.984 GiB)
-//   baseline used:         97353728 B  (~92.8 MiB)
-// Planning ceiling after baseline + driver reserve: 15.493 GiB
-// (= 16,635,482,079 B).  W5 should pass the live hipMemGetInfo free value to
-// planningUsableBytes() and let it cap to this ceiling.
 constexpr size_t kMiB = 1024ULL * 1024ULL;
 constexpr size_t kGiB = 1024ULL * kMiB;
-// rocm-smi --showmeminfo vram measured 17,163,091,968 B total (15.984 GiB)
-// with a 97,353,728 B baseline used; the conservative planning ceiling after
-// driver/reserve is 15.493 GiB = 16,635,482,079 B (exact literal; do not
-// recompute as 15 GiB + 493 MiB, which is ~12.4 MB smaller).
-constexpr size_t kMi50PlanningUsableBytes = 16635482079ULL;
 
 struct VramPlanParams {
-    // 0 -> kMi50PlanningUsableBytes.  W5: planningUsableBytes(free,total).
+    // 0 -> planningUsableBytes(0, 0) measured fallback envelope.
     size_t usable_bytes = 0;
     // Reserved inside usable_bytes for driver/context and fragmentation.
     size_t reserve_bytes = 512ULL * kMiB;
@@ -129,9 +120,12 @@ struct VramPlanResult {
     std::vector<std::string> warnings;
 };
 
-// Cap a live hipMemGetInfo/free query to the conservative MI50 planning
-// ceiling.  total_bytes is accepted for sanity/future use; the 32GB SKU string
-// from rocm-smi --showproductname is never used.
+// Derive the planning envelope from a live hipMemGetInfo query: free bytes
+// are the hard upper bound, and when total_bytes is known the ceiling is
+// scaled from the SKU total with the calibrated driver/context headroom
+// ratio (so 16GB/32GB parts are handled without a fixed byte literal).  When
+// total_bytes == 0 (CPU/fake backends) the measured MI50 fallback envelope
+// from the .cpp calibration is used.
 size_t planningUsableBytes(size_t hip_free_bytes, size_t hip_total_bytes = 0);
 
 // Build the plan.  Returns false (and fills err) when geometry is invalid or

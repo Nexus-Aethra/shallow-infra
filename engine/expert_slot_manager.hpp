@@ -19,7 +19,8 @@
 //     fallback baseline, never the primary policy;
 //   * an in-flight prefetch demanded by compute is waited on via its event
 //     without issuing a duplicate copy;
-//   * layer 40 (MTP) is static GPU resident and uses no dynamic slots.
+//   * the configured MTP draft layer is static GPU resident and uses no
+//     dynamic slots.
 //
 // The class emits copy ops and event ids but performs no HIP calls; a backend
 // (the engine's gpu_hip.cpp or a Clevis plugin) executes them.
@@ -39,12 +40,10 @@
 
 namespace si {
 
-inline constexpr int kQwen4NumLayers = 41;
-inline constexpr int kQwen4MainLayers = 40;
-inline constexpr int kQwen4MtpLayer = 40;
-inline constexpr int kQwen4NumExperts = 256;
-inline constexpr int kQwen4DefaultSlotsPerLayer = 138;
-inline constexpr uint64_t kQwen4DefaultCacheMib = 11000;
+// Model geometry (trunk/MTP layer counts, expert count, slot/cache sizing) is
+// injected explicitly by the caller from the parsed Qwen4Config or the runtime
+// ModelSpec; this policy header deliberately defines no Qwen4-specific
+// constants.  The MTP draft layer is passed as `mtp_layer` (or -1 when absent).
 
 enum class SlotState { Free, Loading, Ready, InUse };
 enum class CopyReason { Demand, Prefetch };
@@ -168,8 +167,8 @@ struct ExpertEndReport {
 };
 
 struct ParamManagerState {
-    int dynamic_layers = kQwen4MainLayers;
-    int slots_per_layer = kQwen4DefaultSlotsPerLayer;
+    int dynamic_layers = 0;
+    int slots_per_layer = 0;
     size_t total_slots = 0;
     size_t free_slots = 0, loading_slots = 0, ready_slots = 0, in_use_slots = 0;
     size_t resident_experts = 0;
@@ -183,7 +182,7 @@ struct ParamManagerState {
     uint64_t inflight_prefetch_bytes = 0;
     std::vector<uint64_t> inflight_upload_events;
     uint64_t completed_uploads_total = 0;
-    uint64_t gpu_expert_cache_mib = kQwen4DefaultCacheMib;
+    uint64_t gpu_expert_cache_mib = 0;
     uint64_t slot_bytes_approx = 0;
     uint64_t active_slot_map_generation = 1;
     uint64_t next_slot_map_generation = 2;
@@ -227,16 +226,23 @@ inline std::vector<uint16_t> normalized(const std::vector<uint16_t> * in) {
 
 class ExpertSlotManager {
 public:
-    ExpertSlotManager(int slots_per_layer = kQwen4DefaultSlotsPerLayer,
-                      int dynamic_layers = kQwen4MainLayers,
-                      int num_layers = kQwen4NumLayers,
-                      int num_experts = kQwen4NumExperts,
-                      uint64_t cache_mib = kQwen4DefaultCacheMib)
+    // All geometry is explicit: slots_per_layer/dynamic_layers/num_layers/
+    // num_experts come from the model config, cache_mib is the host-tier budget
+    // for the slot_bytes_approx estimate, and mtp_layer is the static-resident
+    // draft block index (-1 when the model has no MTP block).
+    ExpertSlotManager(int slots_per_layer,
+                      int dynamic_layers,
+                      int num_layers,
+                      int num_experts,
+                      uint64_t cache_mib = 0,
+                      int mtp_layer = -1)
         : slots_per_layer_(std::max(1, slots_per_layer)),
           dynamic_layers_(dynamic_layers), num_layers_(num_layers),
-          num_experts_(num_experts), cache_mib_(cache_mib),
+          num_experts_(num_experts), mtp_layer_(mtp_layer),
+          cache_mib_(cache_mib),
           slot_bytes_approx_((cache_mib * 1024ULL * 1024ULL) /
-                             (uint64_t(dynamic_layers) * uint64_t(std::max(1, slots_per_layer)))) {
+                             (uint64_t(std::max(1, dynamic_layers)) *
+                              uint64_t(std::max(1, slots_per_layer)))) {
         for (int l = 0; l < dynamic_layers_; ++l)
             layers_.emplace_back(slots_per_layer_);
         host_experts_ = size_t(dynamic_layers_) * num_experts_;
@@ -331,8 +337,8 @@ public:
 
         LayerPlanResult out;
 
-        if (layer == kQwen4MtpLayer) {
-            // MTP layer is static GPU resident; no dynamic slots / copies.
+        if (mtp_layer_ >= 0 && layer == mtp_layer_) {
+            // MTP draft layer is static GPU resident; no dynamic slots / copies.
             ls.static_gpu_resident = true;
             ls.pinned = current;
             std::set<uint16_t> union_set;
@@ -666,6 +672,7 @@ public:
 
 private:
     int slots_per_layer_, dynamic_layers_, num_layers_, num_experts_;
+    int mtp_layer_ = -1;
     uint64_t cache_mib_, slot_bytes_approx_;
     size_t host_experts_ = 0;
     bool host_mapped_ = false;
