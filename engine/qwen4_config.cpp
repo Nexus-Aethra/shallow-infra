@@ -24,12 +24,27 @@ ExpertPredictionMap Qwen4Engine::Impl::parse_prediction_file(const std::string &
             const int layer = nums[0];
             std::vector<uint16_t> exps;
             for (size_t i = 1; i < nums.size(); ++i)
-                if (nums[i] >= 0 && nums[i] < kQwen4NumExperts)
+                if (nums[i] >= 0 && nums[i] < cfg.n_experts)
                     exps.push_back((uint16_t)nums[i]);
-            if (layer >= 0 && layer < kQwen4MainLayers && !exps.empty())
+            if (layer >= 0 && layer < cfg.n_layer && !exps.empty())
                 out[layer] = std::move(exps);
         }
         return out;
+    }
+
+const ModelSpec * Qwen4Engine::Impl::model_spec() {
+        if (runtime_ && runtime_->initialized()) return &runtime_->spec();
+        if (!loaded_spec_) {
+            const std::string dir = model.shard_dir();
+            const std::string path = EngineRuntime::resolveSpecPath(dir, "");
+            if (!path.empty()) {
+                auto sp = std::make_unique<ModelSpec>();
+                std::string err;
+                if (EngineRuntime::loadSpecFile(path, *sp, &err))
+                    loaded_spec_ = std::move(sp);
+            }
+        }
+        return loaded_spec_.get();
     }
 
 const Tensor & Qwen4Engine::Impl::need(const GgufModel & m, const std::string & name) {
@@ -61,7 +76,15 @@ const Tensor & Qwen4Engine::Impl::need(const GgufModel & m, const std::string & 
         cfg.ple_eos_id = (int)model.meta_u64("qwen4exp.ple.eos_token_id", tok.ple_eos_id());
         const int heads_per_ngram = (int)model.meta_u64("qwen4exp.ple.heads_per_ngram", 8);
         cfg.ple_heads = (cfg.ple_ngram - 1) * heads_per_ngram;
-        cfg.compress_ratio = 4;
+        // Global block-compression ratio: explicit GGUF scalar first, then the
+        // ModelSpec JSON (attention.compress_ratio); the Qwen4Config struct
+        // default is only a last-resort preset value.
+        const ModelSpec * mspec = model_spec();
+        int compress_default =
+            (int)model.meta_u64("qwen4exp.attention.compress_ratio", 0);
+        if (compress_default <= 0 && mspec && mspec->attention.compress_ratio > 0)
+            compress_default = mspec->attention.compress_ratio;
+        if (compress_default > 0) cfg.compress_ratio = compress_default;
         cfg.indexer_top_k = (int)model.meta_u64("qwen4exp.attention.indexer.top_k", 2048);
         cfg.indexer_heads = (int)model.meta_u64("qwen4exp.attention.indexer.head_count", 4);
         cfg.indexer_head_dim = (int)model.meta_u64("qwen4exp.attention.indexer.key_length", 128);
@@ -93,13 +116,26 @@ const Tensor & Qwen4Engine::Impl::need(const GgufModel & m, const std::string & 
             throw std::runtime_error("unexpected PLE metadata sizes");
         }
 
-        // Recurrent layer mask from metadata if present.
+        // Recurrent (GDN) vs attention (QSA) layer mask.  Explicit sources,
+        // in priority order:
+        //   1. GGUF qwen4exp.attention.recurrent_layers byte mask (authoritative
+        //      for the shipped weights);
+        //   2. the ModelSpec JSON per-layer "kind" array (runtime spec or the
+        //      spec resolved next to the shards/configs).
+        // There is no modulo-pattern inference: a missing mask must be supplied
+        // explicitly rather than guessed from a Qwen4-specific 3+1 cadence.
         std::vector<bool> recr(cfg.n_layer, false);
         auto it = model.meta().find("qwen4exp.attention.recurrent_layers");
         if (it != model.meta().end() && (int)it->second.ab.size() >= cfg.n_layer) {
             for (int i = 0; i < cfg.n_layer; ++i) recr[i] = it->second.ab[i] != 0;
+        } else if (mspec && (int)mspec->layers.size() == cfg.n_layer) {
+            for (int i = 0; i < cfg.n_layer; ++i)
+                recr[i] = mspec->layers[(size_t)i].kind == LayerKind::Recurrent;
         } else {
-            for (int i = 0; i < cfg.n_layer; ++i) recr[i] = (i % 4 != 3);
+            throw std::runtime_error(
+                "cannot determine per-layer recurrent/attention kinds: GGUF "
+                "qwen4exp.attention.recurrent_layers missing and no ModelSpec "
+                "with a matching layers[] array was resolved");
         }
 
         int gi = 0, qi = 0;
@@ -180,10 +216,11 @@ const Tensor & Qwen4Engine::Impl::need(const GgufModel & m, const std::string & 
         output_weight = &need(model, "output.weight");
     }
 
-    // Bind the single MTP block (blk.40) and its nextn.* projection/head.
+    // Bind the single MTP draft block (blk.<n_layer> for Qwen4) and its
+    // nextn.* projection/head.
     // Structural mirror of the trunk non-recurrent (QSA) layer binding.
     void Qwen4Engine::Impl::bind_mtp() {
-        const int il = cfg.n_layer; // 40
+        const int il = cfg.n_layer; // first draft block index (trunk count + 0)
         const std::string p = "blk." + std::to_string(il) + ".";
         if (!model.find_tensor(p + "attn_q.weight") ||
             !model.find_tensor(p + "nextn.eh_proj.weight")) {
@@ -211,7 +248,7 @@ const Tensor & Qwen4Engine::Impl::need(const GgufModel & m, const std::string & 
         L.qsa.wo = &need(model, p + "attn_output.weight");
         L.qsa.q_norm = (const float *)need(model, p + "attn_q_norm.weight").data;
         L.qsa.k_norm = (const float *)need(model, p + "attn_k_norm.weight").data;
-        L.qsa.kpool = cfg.compress_ratio; // compress_ratios[40] = 4
+        L.qsa.kpool = cfg.compress_ratio; // MTP block inherits the global ratio
         {
             const std::string iq = p + "indexer.q_proj.weight";
             const std::string ik = p + "indexer.k_proj.weight";

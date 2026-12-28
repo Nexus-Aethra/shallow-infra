@@ -237,7 +237,7 @@ namespace si {
         // ops and wait on any in-flight prefetch that compute now needs.
         if (!routed_done) {
         bool use_slots = expert_cache_enabled && expert_gpu_ok && expert_mgr &&
-                         il < kQwen4MainLayers;
+                         il < cfg.n_layer;
         std::unordered_map<uint16_t, int> slot_of;
         if (use_slots) {
             std::vector<uint16_t> current;

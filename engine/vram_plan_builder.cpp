@@ -28,10 +28,31 @@ void addPool(mem::BudgetPlan & plan, const char * name, mem::Purpose purpose,
 
 size_t roundUp(size_t v, size_t a) { return (v + a - 1) / a * a; }
 
+// MI50 16GB calibration from rocm-smi --showmeminfo vram / hipMemGetInfo:
+//   total 17,163,091,968 B (15.984 GiB), idle baseline used 97,353,728 B;
+//   validated conservative planning ceiling 16,635,482,079 B (15.493 GiB).
+// The headroom ratio (baseline + driver/context reserve) scales the ceiling
+// to other SKU totals; the exact ceiling is the fallback when total is 0.
+constexpr size_t kMi50TotalBytes = 17163091968ULL;
+constexpr size_t kMi50CeilingBytes = 16635482079ULL;
+constexpr double kMi50HeadroomFraction =
+    double(kMi50TotalBytes - kMi50CeilingBytes) / double(kMi50TotalBytes);
+
 } // namespace
 
-size_t planningUsableBytes(size_t hip_free_bytes, size_t /*hip_total_bytes*/) {
-    size_t usable = kMi50PlanningUsableBytes;
+size_t planningUsableBytes(size_t hip_free_bytes, size_t hip_total_bytes) {
+    size_t ceiling = kMi50CeilingBytes;
+    if (hip_total_bytes > 0) {
+        // SKU-aware ceiling: total minus the calibrated headroom fraction.
+        const double reserve_f =
+            double(hip_total_bytes) * kMi50HeadroomFraction + 0.5;
+        const size_t reserve = static_cast<size_t>(std::min(
+            reserve_f, double(hip_total_bytes) / 2.0));
+        ceiling = hip_total_bytes - reserve;
+    }
+    size_t usable = ceiling;
+    // hipMemGetInfo free already reflects baseline/other-process usage and is
+    // always the hard upper bound.
     if (hip_free_bytes != 0 && hip_free_bytes < usable) usable = hip_free_bytes;
     return usable;
 }
@@ -55,8 +76,9 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
     const int ple_slots = params.ple_slots > 0 ? params.ple_slots : sessions;
     const int mtp_slots = params.mtp_slots > 0 ? params.mtp_slots : sessions;
 
-    const size_t usable = params.usable_bytes > 0 ? params.usable_bytes
-                                                  : kMi50PlanningUsableBytes;
+    const size_t usable = params.usable_bytes > 0
+                              ? params.usable_bytes
+                              : planningUsableBytes(0, 0);
     const size_t reserve = params.reserve_bytes;
     if (usable <= reserve) return fail("usable_bytes <= reserve_bytes");
 

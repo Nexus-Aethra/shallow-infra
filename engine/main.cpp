@@ -4,6 +4,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -11,12 +12,85 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <system_error>
 #include <string>
 #include <vector>
 
 using namespace si;
+namespace fs = std::filesystem;
+
+// Discover GGUF shards in a model directory.  Supports the standard
+// `<prefix>-00001-of-00002.gguf` split naming (any zero padding) and falls
+// back to every *.gguf file for single-file models.  Non-weight GGUFs such as
+// mmproj-*.gguf do not match the split pattern and are excluded once a split
+// group is present.
+static std::vector<std::string> discover_gguf_shards(
+        const std::vector<std::string> & files, const std::string & model_dir) {
+    struct ShardGroup {
+        std::string prefix;
+        int total = 0;
+        std::map<int, std::string> shards;
+    };
+    std::map<std::string, ShardGroup> groups;
+    const std::string kSuffix = ".gguf";
+    for (const std::string & path : files) {
+        const std::string base = fs::path(path).filename().string();
+        if (base.size() <= kSuffix.size() ||
+            base.compare(base.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0)
+            continue;
+        const size_t of_pos = base.rfind("-of-");
+        if (of_pos == std::string::npos || of_pos < 1) continue;
+        const size_t dash_pos = base.rfind('-', of_pos - 1);
+        if (dash_pos == std::string::npos) continue;
+        const std::string idx_s = base.substr(dash_pos + 1, of_pos - dash_pos - 1);
+        const std::string tot_s = base.substr(
+            of_pos + 4, base.size() - kSuffix.size() - (of_pos + 4));
+        if (idx_s.empty() || tot_s.empty()) continue;
+        bool digits = true;
+        for (char c : idx_s)
+            if (!std::isdigit(static_cast<unsigned char>(c))) digits = false;
+        for (char c : tot_s)
+            if (!std::isdigit(static_cast<unsigned char>(c))) digits = false;
+        if (!digits) continue;
+        const int idx = std::stoi(idx_s);
+        const int total = std::stoi(tot_s);
+        if (total <= 0 || idx < 1 || idx > total) continue;
+        ShardGroup & g = groups[base.substr(0, dash_pos)];
+        g.prefix = base.substr(0, dash_pos);
+        g.total = total;
+        g.shards[idx] = path;
+    }
+
+    if (!groups.empty()) {
+        const ShardGroup * best = nullptr;
+        for (const auto & kv : groups) {
+            const ShardGroup & g = kv.second;
+            if (!best || g.total > best->total ||
+                (g.total == best->total && g.prefix < best->prefix))
+                best = &g;
+        }
+        std::vector<std::string> out;
+        out.reserve(static_cast<size_t>(best->total));
+        for (int i = 1; i <= best->total; ++i) {
+            auto it = best->shards.find(i);
+            if (it == best->shards.end())
+                throw std::runtime_error("missing GGUF shard " + std::to_string(i) +
+                                         " of " + std::to_string(best->total) +
+                                         " in " + model_dir);
+            out.push_back(it->second);
+        }
+        return out;
+    }
+
+    std::vector<std::string> out;
+    for (const std::string & path : files)
+        if (fs::path(path).extension() == ".gguf") out.push_back(path);
+    if (out.empty())
+        throw std::runtime_error("no .gguf shards found in " + model_dir);
+    return out;
+}
 
 static void usage() {
     std::fprintf(stderr,
@@ -109,22 +183,7 @@ int main(int argc, char ** argv) {
     }
     if (ec) throw std::runtime_error("cannot list model-dir: " + model_dir + ": " + ec.message());
     std::sort(files.begin(), files.end());
-    std::vector<std::string> shards;
-    for (int i = 1; i <= 2; ++i) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "-0000%d-of-00002.gguf", i);
-        const std::string suffix(buf);
-        bool found = false;
-        for (const std::string & path : files) {
-            if (path.size() >= suffix.size() &&
-                path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                shards.push_back(path);
-                found = true;
-                break;
-            }
-        }
-        if (!found) throw std::runtime_error("missing GGUF shard *" + suffix + " in " + model_dir);
-    }
+    std::vector<std::string> shards = discover_gguf_shards(files, model_dir);
 
     const auto t0 = std::chrono::steady_clock::now();
     GgufModel model(shards);

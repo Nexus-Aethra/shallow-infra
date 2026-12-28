@@ -29,7 +29,10 @@ void Qwen4Engine::Impl::init_expert_cache() {
             "SI_GPU_EXPERT_CACHE_MB); ignoring '%s'.\n", old_layers);
     }
     int per_layer = 0;
-    uint64_t budget_mib = 8192;
+    // Legacy host-tier budget policy (MiB); the production W5 path sizes the
+    // pool from the EngineRuntime VRAM plan instead.
+    constexpr uint64_t kLegacyDefaultBudgetMib = 8192;
+    uint64_t budget_mib = kLegacyDefaultBudgetMib;
     if (const char * b = std::getenv("SI_GPU_EXPERT_CACHE_MB")) {
         uint64_t v = std::strtoull(b, nullptr, 10);
         if (v > 0) budget_mib = v;
@@ -38,9 +41,15 @@ void Qwen4Engine::Impl::init_expert_cache() {
         int v = std::atoi(s);
         if (v > 0) per_layer = v;
     }
+    // MTP draft block index (static resident, outside the dynamic layers).
+    int mtp_layer = cfg.n_layer;
+    if (const ModelSpec * mspec = model_spec();
+        mspec && mspec->mtp.enabled && mspec->mtp.n_blocks > 0)
+        mtp_layer = mspec->mtp.first_block;
+    const int num_layers = std::max(cfg.n_layer + 1, mtp_layer + 1);
     if (per_layer <= 0) {
-        // MI50 16GB default: size the pool from the real per-expert bytes,
-        // keeping ~8 GiB for experts (non-expert weights occupy ~2.2 GiB).
+        // Size the pool from the real per-expert bytes, keeping ~8 GiB for
+        // experts (non-expert weights occupy ~2.2 GiB on the MI50).
         uint64_t slot_bytes = 2ULL * 1024 * 1024;
         if (layers.size() > 0 && layers[0].moe.gate_exps && layers[0].moe.up_exps &&
             layers[0].moe.down_exps) {
@@ -49,20 +58,24 @@ void Qwen4Engine::Impl::init_expert_cache() {
                          expert_slice_bytes(*layers[0].moe.down_exps);
         }
         const uint64_t budget_bytes = budget_mib * 1024ULL * 1024ULL;
-        per_layer = int(budget_bytes / (uint64_t(kQwen4MainLayers) * slot_bytes));
-        per_layer = std::max(8, std::min(per_layer, kQwen4DefaultSlotsPerLayer));
+        per_layer = int(budget_bytes /
+                        (uint64_t(cfg.n_layer) * slot_bytes));
+        // The resident map can never hold more distinct experts than exist.
+        const int min_slots = std::max(1, cfg.n_experts_used);
+        per_layer = std::max(min_slots, std::min(per_layer, cfg.n_experts));
     }
     slots_per_layer_cfg = per_layer;
     expert_mgr = std::make_unique<ExpertSlotManager>(
-        per_layer, kQwen4MainLayers, kQwen4NumLayers, kQwen4NumExperts, budget_mib);
-    slot_dev.assign(static_cast<size_t>(kQwen4MainLayers),
+        per_layer, cfg.n_layer, num_layers, cfg.n_experts, budget_mib, mtp_layer);
+    slot_dev.assign(static_cast<size_t>(cfg.n_layer),
                     std::vector<SlotDev>(static_cast<size_t>(per_layer)));
-    int prefetch_k = 16;
+    int prefetch_k = std::min(cfg.n_experts,
+                              std::max(1, cfg.n_experts_used * 2));
     if (const char * k = std::getenv("SI_EXPERT_PREFETCH_K")) {
         int v = std::atoi(k);
         if (v > 0) prefetch_k = v;
     }
-    predictor = std::make_unique<RecencyPredictor>(prefetch_k);
+    predictor = std::make_unique<RecencyPredictor>(prefetch_k, cfg.n_experts);
     if (const char * p = std::getenv("SI_EXPERT_PREDICTOR")) {
         if (std::string(p) == "none") predictor->pred_k = 0; // no forecast: demand + LRU fallback
     }
