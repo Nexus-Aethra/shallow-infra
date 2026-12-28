@@ -1,0 +1,5 @@
+2026-12-28 14:44:07
+GPU[0]		: VRAM Total Used Memory (B): 472543232
+KFD: []
+:8080 free
+604009 ./build/shallow-infra-engine --model-dir /home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL --prompt The capital of France is --max-tokens 16 --gpu --verbose --stats-out /home/wpp/si-wt/gpu-audit/.review-b2/build/w5-logs/qwen_gpu_stats.json

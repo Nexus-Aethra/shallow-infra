@@ -1,0 +1,11 @@
+--- engine/tests/run_w5_tests.sh	2026-12-28 13:57:43.065308756 +0800
++++ engine/tests/_run_w5_outer.sh	2026-12-28 15:05:36.651691748 +0800
+@@ -96,7 +96,7 @@
+ 
+ RUN_RC=0
+ export ROOT LOG_DIR BIN_DIR QWEN_MODEL QWEN_PLUGIN_SO BASELINE_OUT EXPECTED_IDS
+-flock -w 3600 "$LOCK" bash -c '
++bash -c '
+ set -euo pipefail
+ cd "$ROOT"
+ echo "== [gpu] pre-run VRAM =="

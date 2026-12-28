@@ -1,0 +1,9 @@
+=== E4EED driver start 2026-12-28 15:05:22 ===
+remote PR5 head=4eed164c2f3fc20d192ea052430fc13390ca0308
+checked out: 4eed164c2f3fc20d192ea052430fc13390ca0308
+wrapper written
+wrapper diff lines: 11
+gpu idle preflight ok: vram=90603520 15:05:36
+=== outer flock acquire+run START 15:05:37 ===
+=== outer flock returned rc=0 15:11:58 ===
+=== E4EED driver done 2026-12-28 15:11:59 w5.exit=0 ===

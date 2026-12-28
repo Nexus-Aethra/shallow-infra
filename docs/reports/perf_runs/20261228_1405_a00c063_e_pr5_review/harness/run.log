@@ -1,0 +1,35 @@
+[perf] acquiring flock /home/wpp/si-wt/.gpu_test.lock (wait up to 1800s) ...
+[perf] lock acquired
+[perf] output: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/harness
+[perf] commit=a00c0633d57d9cd3e002086e52332d9546f6c2b5 dirty_files=1 host=wpp-To-be-filled-by-O-E-M
+[perf] VRAM used before suite: 90603520 B
+[perf] === canonical_t16_r1 (max_tokens=16 mtpD=0) ===
+[perf] done canonical_t16_r1 wall=10863.1ms vram_after=90603520B residual=[]
+[perf] === canonical_t16_r2 (max_tokens=16 mtpD=0) ===
+[perf] done canonical_t16_r2 wall=10814.8ms vram_after=90603520B residual=[]
+[perf] === canonical_t16_r3 (max_tokens=16 mtpD=0) ===
+[perf] done canonical_t16_r3 wall=10854.7ms vram_after=90603520B residual=[]
+[perf] === cap_n1 (max_tokens=1 mtpD=0) ===
+[perf] done cap_n1 wall=4600.0ms vram_after=90603520B residual=[]
+[perf] === cap_n8 (max_tokens=8 mtpD=0) ===
+[perf] done cap_n8 wall=7725.2ms vram_after=90603520B residual=[]
+[perf] === cap_n20 (max_tokens=20 mtpD=0) ===
+[perf] done cap_n20 wall=12257.6ms vram_after=90603520B residual=[]
+[perf] === cap_n32 (max_tokens=32 mtpD=0) ===
+[perf] done cap_n32 wall=18608.3ms vram_after=90603520B residual=[]
+[perf] === cap_n36 (max_tokens=36 mtpD=0) ===
+[perf] done cap_n36 wall=20689.0ms vram_after=90603520B residual=[]
+[perf] === once_prefill (max_tokens=16 once mtpD=0) ===
+[perf] done once_prefill wall=4445.4ms vram_after=6251417600B residual=[]
+[perf] no residual engine process
+[perf] VRAM used after runs: 90603520 B (before 90603520 B)
+[perf] VRAM delta after runs: 0 B (0.0 MiB)
+[perf] physical VRAM peak probe (n=36, 1Hz) ...
+[perf] probe rc=0 (see /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/harness/vram_probe_console.log)
+[perf] VRAM delta after probe: 0 B
+[perf] async static scan reused: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/e_static.json
+[perf] report: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/harness/report.md
+[perf] metrics: /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/harness/metrics.json
+gates extracted to /home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1405_a00c063_e_pr5_review/harness: gate_old_w6, gate_capacity, gate_async
+[perf] gate status: old_w6=FAIL(exit=2) capacity=PASS(exit=0) async=FAIL(exit=2)
+[perf] capacity-gate mode: suite rc=2; capacity.exit=0  async.exit=2 legacy gate_old_w6.exit=2 (independent)

@@ -1,0 +1,264 @@
+{
+  "verdict": "PASS",
+  "rows": [
+    {
+      "name": "物理 VRAM 峰值 (1Hz rocm-smi)",
+      "ref": "",
+      "cur": "11.347 GiB",
+      "threshold": "≤ 14 GiB",
+      "verdict": "PASS",
+      "detail": "samples=17 peak_mib=11618.9"
+    },
+    {
+      "name": "cleanup events_live 斜率≈0 (W7-03)",
+      "ref": "",
+      "cur": "range=0, slope=+0.0000/tok, values=[140, 140, 140, 140, 140]",
+      "threshold": "range≤2, abs(slope)≤0.1",
+      "verdict": "PASS",
+      "detail": "恒定 140 = 池化/事件基线；随 N 线性增长即 event 泄漏回归"
+    },
+    {
+      "name": "专家池槽位硬顶 (每池 ≤ slots_per_layer)",
+      "ref": "",
+      "cur": "expert_pools=120, slots=102, max_total=12764@n36",
+      "threshold": "每池 ≤ 102；cleanup≤stats 逐池归还",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "cleanup lease 结构性容量上限",
+      "ref": "",
+      "cur": "max=12764@n36",
+      "threshold": "≤ 13224 (expert 12240 + 非专家余量)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "末段 lease 斜率观察（专家槽位填充期，不判 FAIL）",
+      "ref": "",
+      "cur": "n32->n36 slope=+6.75/tok, proj@64=12953, expert=12132->12159/12240 (prev_at_cap=False, last_at_cap=False)",
+      "threshold": "填充期允许增长；硬顶/逐池 cap/归还口径始终生效",
+      "verdict": "PASS",
+      "detail": "末段仍在填充 expert 槽位或仅末端到顶，斜率不构成泄漏证据；若下一台阶两端点均满后仍增长再判 FAIL。硬顶与归还口径已单独校验。"
+    },
+    {
+      "name": "decode 时延中位",
+      "ref": "399.3",
+      "cur": "398.9",
+      "threshold": "ref 399.3 (-0.1%, 阈 ≤+10%)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "每 forward host_syncs",
+      "ref": "2129",
+      "cur": "2129",
+      "threshold": "ref 2129 (+0.0%, 阈 ≤+5%)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "每 forward H2D",
+      "ref": "5.047e+08",
+      "cur": "5.047e+08",
+      "threshold": "ref 5.047e+08 (+0.0%, 阈 ≤+5%)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "每 forward D2H",
+      "ref": "7.606e+07",
+      "cur": "7.606e+07",
+      "threshold": "ref 7.606e+07 (+0.0%, 阈 ≤+5%)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "每 forward demand load",
+      "ref": "74.45",
+      "cur": "74.45",
+      "threshold": "ref 74.45 (+0.0%, 阈 ≤+15%)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "每 forward eviction",
+      "ref": "0.55",
+      "cur": "0.55",
+      "threshold": "ref 0.55 (+0.0%, 阈 ≤+20%)",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "canonical ids 确定性/一致性",
+      "ref": "",
+      "cur": "runs=3, cross-rep=same, vs expected=match",
+      "threshold": "跨轮一致且等于固定 expected ids",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "套件后 VRAM 回到基线 (before→after)",
+      "ref": "",
+      "cur": "delta=0 B (0.0 MiB)",
+      "threshold": "≤ 256 MiB",
+      "verdict": "PASS",
+      "detail": ""
+    }
+  ],
+  "warnings": [],
+  "series": [
+    {
+      "n": 1,
+      "group": "cap_n1",
+      "events_live_cleanup": 140,
+      "events_live_stats": 578,
+      "live_leases_cleanup": 6012,
+      "live_leases_stats": 6772,
+      "memory_used_cleanup": 3864013224,
+      "memory_used_stats": 6302483404,
+      "host_syncs": 12781,
+      "h2d_bytes": 6415762152,
+      "d2h_bytes": 380306120,
+      "expert_evictions": 0,
+      "expert_demand_loads": 958,
+      "cow_pages": 0,
+      "tentative_rollbacks": 0
+    },
+    {
+      "n": 8,
+      "group": "cap_n8",
+      "events_live_cleanup": 140,
+      "events_live_stats": 323,
+      "live_leases_cleanup": 8820,
+      "live_leases_stats": 9580,
+      "memory_used_cleanup": 5802584488,
+      "memory_used_stats": 8241054668,
+      "host_syncs": 26869,
+      "h2d_bytes": 8429715016,
+      "d2h_bytes": 912734688,
+      "expert_evictions": 0,
+      "expert_demand_loads": 1265,
+      "cow_pages": 0,
+      "tentative_rollbacks": 0
+    },
+    {
+      "n": 20,
+      "group": "cap_n20",
+      "events_live_cleanup": 140,
+      "events_live_stats": 272,
+      "live_leases_cleanup": 11680,
+      "live_leases_stats": 12440,
+      "memory_used_cleanup": 7780813224,
+      "memory_used_stats": 10219283404,
+      "host_syncs": 50272,
+      "h2d_bytes": 10574926280,
+      "d2h_bytes": 1825469376,
+      "expert_evictions": 20,
+      "expert_demand_loads": 1542,
+      "cow_pages": 0,
+      "tentative_rollbacks": 0
+    },
+    {
+      "n": 32,
+      "group": "cap_n32",
+      "events_live_cleanup": 140,
+      "events_live_stats": 314,
+      "live_leases_cleanup": 12737,
+      "live_leases_stats": 13497,
+      "memory_used_cleanup": 8520018344,
+      "memory_used_stats": 10958488524,
+      "host_syncs": 74176,
+      "h2d_bytes": 13052642632,
+      "d2h_bytes": 2738204064,
+      "expert_evictions": 794,
+      "expert_demand_loads": 1986,
+      "cow_pages": 0,
+      "tentative_rollbacks": 0
+    },
+    {
+      "n": 36,
+      "group": "cap_n36",
+      "events_live_cleanup": 140,
+      "events_live_stats": 272,
+      "live_leases_cleanup": 12764,
+      "live_leases_stats": 13524,
+      "memory_used_cleanup": 8538745256,
+      "memory_used_stats": 10977215436,
+      "host_syncs": 82114,
+      "h2d_bytes": 13753396168,
+      "d2h_bytes": 3042448960,
+      "expert_evictions": 1107,
+      "expert_demand_loads": 2124,
+      "cow_pages": 0,
+      "tentative_rollbacks": 0
+    }
+  ],
+  "ceiling": {
+    "expert_pools": 120,
+    "slots_per_layer": 102,
+    "expert_ceiling_leases": 12240,
+    "nonexpert_pools": 59,
+    "ceiling_leases": 13224,
+    "max_cleanup_leases": 12764,
+    "max_at_n": 36,
+    "by_n": {
+      "1": {
+        "total": 6012,
+        "expert": 5427,
+        "slots": 102,
+        "expert_pools": 120
+      },
+      "8": {
+        "total": 8820,
+        "expert": 8235,
+        "slots": 102,
+        "expert_pools": 120
+      },
+      "20": {
+        "total": 11680,
+        "expert": 11085,
+        "slots": 102,
+        "expert_pools": 120
+      },
+      "32": {
+        "total": 12737,
+        "expert": 12132,
+        "slots": 102,
+        "expert_pools": 120
+      },
+      "36": {
+        "total": 12764,
+        "expert": 12159,
+        "slots": 102,
+        "expert_pools": 120
+      }
+    }
+  },
+  "vram_probe": {
+    "exit_code": 0,
+    "samples": 17,
+    "vram_first_bytes": 90603520,
+    "vram_peak_bytes": 12183293952,
+    "vram_last_bytes": 12183293952,
+    "vram_peak_mib": 11618.9,
+    "vram_peak_over_first_mib": 11532.5,
+    "vram_last_over_first_mib": 11532.5
+  },
+  "config": {
+    "vram_peak_limit_gib": 14.0,
+    "events_slope_abs_per_token": 0.1,
+    "events_range_tol": 2,
+    "high_n_slope_per_token": 2.0,
+    "project_n": 64,
+    "nonexpert_lease_per_pool": 8,
+    "nonexpert_lease_fixed": 512,
+    "decode_regress_tol": 0.1,
+    "host_syncs_regress_tol": 0.05,
+    "h2d_regress_tol": 0.05,
+    "d2h_regress_tol": 0.05,
+    "demand_loads_regress_tol": 0.15,
+    "evictions_regress_tol": 0.2,
+    "vram_delta_after_suite_mib": 256
+  }
+}

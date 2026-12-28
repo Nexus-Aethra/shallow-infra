@@ -1,0 +1,8 @@
+magic b'GGUF' ver 3 tensors 911 kv 70
+[qwen4exp.block_count] u32 = 41
+[qwen4exp.expert_count] u32 = 256
+[qwen4exp.expert_used_count] u32 = 8
+[qwen4exp.nextn_predict_layers] u32 = 1
+[qwen4exp.attention.recurrent_layers] array(elem=bool,n=41) = [True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, True, True, True, False, False]
+[qwen4exp.attention.compress_ratios] array(elem=i32,n=41) = [0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 4]
+missing: ['qwen4exp.attention.compress_ratio']
