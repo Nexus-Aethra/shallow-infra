@@ -165,6 +165,8 @@ if [ "${SI_MEM_SKIP_BUILD:-0}" != "1" ]; then
     "$DIR/test_cross_dso_host.c" -L"$LIB_DIR" -lshallow_infra_memory \
     -Wl,-rpath,"$LIB_DIR" -ldl -o "$BASE_OUT/test_cross_dso_host"
   "$BASE_OUT/test_cross_dso_host" "$PLUGIN"
+  # Architecture: only the engine/host owns MemoryInstance; executor plugins
+  # never embed a duplicate singleton and never instantiate/destroy the service.
   if nm -D --defined-only "$PLUGIN" | c++filt | \
        grep -qE 'si_memory_|MemoryInstance|VramManager|CBackend|g_c_backend'; then
     echo "ERROR: plugin exports memory singleton/C ABI symbols (embedded duplicate)" >&2
@@ -179,15 +181,27 @@ if [ "${SI_MEM_SKIP_BUILD:-0}" != "1" ]; then
     echo "ERROR: plugin is not dynamically linked to libshallow_infra_memory.so.0" >&2
     exit 1
   fi
-  if ! nm -D --undefined-only "$PLUGIN" | grep -q 'si_memory_instance_create'; then
-    echo "ERROR: plugin does not import si_memory_* from the shared library" >&2
+  if ! nm -D --undefined-only "$PLUGIN" | grep -q 'si_memory_instance_get'; then
+    echo "ERROR: plugin does not resolve consumer si_memory_instance_get from the shared library" >&2
+    exit 1
+  fi
+  if nm -D --undefined-only "$PLUGIN" | grep -qE 'si_memory_instance_(create|destroy)'; then
+    echo "ERROR: executor plugin imports si_memory_instance_create/destroy (must not instantiate the memory service)" >&2
     exit 1
   fi
   if nm --defined-only "$PLUGIN" | c++filt | grep -q 'si_memory_instance_create'; then
     echo "ERROR: plugin defines/embeds si_memory_instance_create" >&2
     exit 1
   fi
-  echo "cross-DSO gate: OK (single libshallow_infra_memory.so.0; plugin has no embedded singleton)"
+  # backend/operator plugin build must never link/embed the memory library.
+  if grep -nE 'memory/src|vram_manager|libshallow_infra_memory|-lshallow_infra_memory|shallow_infra_memory\.so|memory/build_memory' \
+       plugins/shallow-infra-backend-hip-gfx906/build_clevis_plugin.sh \
+       plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh 2>/dev/null | \
+       grep -vE '^[0-9]+:[[:space:]]*#' >/dev/null; then
+    echo "ERROR: backend/operator plugin build embeds or links the memory library" >&2
+    exit 1
+  fi
+  echo "cross-DSO gate: OK (engine/host-owned single libshallow_infra_memory.so.0; executor plugins consume only, no embedded singleton/create)"
   echo "==== P1-1 TSan concurrent lifecycle gate ===="
   mkdir -p "$BASE_OUT/tsan"
   "$CXX" -std=c++17 -O1 -g -fsanitize=thread -Wall -Wextra -Werror \

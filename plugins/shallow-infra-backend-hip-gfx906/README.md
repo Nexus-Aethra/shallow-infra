@@ -4,6 +4,8 @@ Shallow Infra 的 gfx906 专用 HIP 强化适配后端（Clevis 插件入口）�
 
 ## 当前阶段
 
+> **架构约束**：本插件是硬件算子/后端执行方，不是内存管理主体；构建与运行期**禁止**链接或嵌入 `shallow-infra-memory` 库、编译 `memory/src/*`、实例化 `MemoryInstance`/`VramManager` 或调用 `si_memory_instance_create/destroy`。唯一 memory 服务由 engine 插件（或宿主）持有并只加载一次，本插件只使用 engine 注入的句柄/函数表或共享库 C ABI 消费者符号。
+
 这是一个可加载到 Clevis 的 **gfx906 HIP 适配/验证插件**：
 
 - 插件 ID：`shallow-infra-backend-hip-gfx906`

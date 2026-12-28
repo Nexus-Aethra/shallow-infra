@@ -3,6 +3,20 @@
 HBM / device backend adapter library — **one shared object `libshallow_infra_memory.so.0`**
 (model-agnostic, backend-agnostic, storage-agnostic).
 
+**Architecture hard rule (engine-owned single memory service, 2026-12-28):** a process has
+exactly ONE engine plugin; model sub-plugins and backend/operator sub-plugins are executors loaded
+by the engine, NOT memory owners.  The process-wide unique memory service/instance MUST be held and
+created exactly once by the engine plugin (or host) (`si_memory_instance_create`); model/backend/
+operator plugins MUST NOT statically or dynamically embed a memory library implementation, compile
+`memory/src/*`, define/contain `MemoryInstance`/`VramManager`/`CBackend`/`g_c_backend`, or import/
+call `si_memory_instance_create` / `si_memory_instance_destroy`.  They may only consume the
+engine-injected handle/function table or resolve consumer C ABI symbols (`si_memory_instance_get`
+yielding the host's same token, and `si_*` operations) against the one shared object.  In this
+repo `plugins/shallow-infra-qwen4-core` is the single engine plugin (embeds `engine/`);
+`plugins/shallow-infra-backend-hip-gfx906` is a hardware/operator executor plugin whose build must
+not reference the memory library.  The cross-DSO gate models host/engine as creator/owner and the
+plugin as a consume-only executor.
+
 **Scope boundary (2026-12-28 clarification):** this library only provides the explicit device↔host
 swap interfaces for UlaCache/virtual-VRAM control: page `promote`/`demote`
 (`si_page_pool_promote`/`si_page_pool_demote`, == `begin_load`/`begin_spill`: async H2D promote,

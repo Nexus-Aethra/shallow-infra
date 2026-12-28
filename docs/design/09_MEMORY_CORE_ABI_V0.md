@@ -1,4 +1,20 @@
 # 09 · shallow-infra-memory 核心库与 C ABI v0（d56ef93 NO-GO 整改版 · ABI 0.1.0）
+> **进程架构硬约束（2026-12-28 再次确认）：engine-owned single memory service**
+> - 一个进程里**只有一个 engine 插件**；model 子插件、硬件后端/算子子插件只是被 engine 载入的执行方
+>   （executor），不是内存管理主体。
+> - 进程级唯一 memory 服务/实例必须由 **engine 插件（或宿主）持有并只创建/加载一次**
+>   （`si_memory_instance_create` 一次；C ABI 进程级单例由唯一 `libshallow_infra_memory.so.0` 承载）。
+> - model/backend/算子插件**绝不能**：静态/动态嵌入一份 memory 库实现、编译 `memory/src/*`、
+>   定义/内嵌 `MemoryInstance`/`VramManager`/`CBackend`/`g_c_backend` 符号、导入或调用
+>   `si_memory_instance_create` / `si_memory_instance_destroy`。
+> - 它们只能使用 engine **注入的句柄/函数表**，或直连共享库 C ABI 消费者符号（`si_memory_instance_get`
+>   解析到宿主同一 token 以及 `si_*` 操作）；生命周期（create/destroy）始终归 engine/宿主。
+> - 本仓库当前 `plugins/shallow-infra-qwen4-core` 是唯一静态内嵌 `engine/` 的 engine 插件；
+>   `plugins/shallow-infra-backend-hip-gfx906` 是硬件算子后端插件，构建脚本不得链接/嵌入 memory 库实现或编译 `memory/src/*`（仅允许包含纯接口头如 `backend.hpp`）。
+>   跨 DSO 门禁 `test_cross_dso_host.c`（host/engine 角色）+ `test_cross_dso_plugin.c`（executor 角色）
+>   验证 host 第二次 create → `ALREADY_EXISTS`、插件 `get` 返回同一 token、插件只消费句柄、
+>   插件无 create/destroy 导入、无嵌入单例/全局注册表，且 backend/算子插件构建脚本不引用 memory。
+
 > **PR #6 范围边界（2026-12-28 用户澄清，最高优先）**
 > - **在范围内**：建立显式“显存↔内存互换接口”供 UlaCache/虚拟显存控制器调用：
 >   - 页 HBM↔Host RAM：`VramPagePool::promote/demote`（C ABI `si_page_pool_promote/demote`，

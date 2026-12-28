@@ -51,12 +51,17 @@ MEMORY_LIB="$REPO/memory"
 CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$MEMORY_LIB/include" -I"$KERNEL_INC" -I"$ROCM_PATH/include")
 
 # --- shallow-infra-memory (P0-1 cross-DSO singleton) ------------------------
-# NEVER embed libshallow_infra_memory.a / MemoryInstance / C ABI registry in a
-# plugin.  Build and dynamic-link the unique shared library
-# build/memory/libshallow_infra_memory.so.0 instead; its si_* C ABI is the only
-# cross-DSO surface.  Legacy EngineRuntime still uses the deprecated C++
-# VramManager compatibility boundary, so only memory/src/vram_manager.cpp is
-# compiled as a hidden compat object (no instance.cpp / c_api_*.cpp / adapters).
+# Architecture: this is the ONE engine plugin that embeds the engine
+# composition root; the engine/host is the only memory-service owner.  Model
+# sub-plugins and backend/operator plugins are executors and MUST NEVER embed a
+# memory library, instantiate MemoryInstance/VramManager or call create/destroy.
+# NEVER embed libshallow_infra_memory.a / MemoryInstance / C ABI registry here:
+# build and dynamic-link the unique shared library
+# build/memory/libshallow_infra_memory.so.0; its si_* C ABI / injected handles
+# are the cross-DSO surface.  Legacy EngineRuntime still uses the deprecated
+# C++ VramManager compatibility boundary, so only memory/src/vram_manager.cpp
+# is compiled as a hidden compat object (no instance.cpp / c_api_*.cpp /
+# adapters); full conversion to si_* C ABI is stage 4.
 MEM_OBJS=()
 echo "[1/3] building unique shared memory lib + legacy VramManager compat object"
 bash "$REPO/memory/build_memory.sh" "$REPO/build/memory"

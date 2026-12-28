@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# Hardware/operator executor plugin: NEVER links/embeds shallow-infra-memory
+# implementation/src or creates MemoryInstance/VramManager (pure interface
+# headers such as backend.hpp are allowed).  The single engine plugin (or host) owns
+# the process-wide memory service; this plugin only consumes engine-injected
+# handles/function tables (or direct shared-library C ABI consumer symbols).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

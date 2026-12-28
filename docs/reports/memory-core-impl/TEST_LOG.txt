@@ -1,7 +1,6 @@
-=== shallow-infra-memory PR #6 d56ef93 NO-GO remediation + explicit swap scope test log (2026-12-28T21:30:30+08:00) ===
+=== shallow-infra-memory PR #6 architecture clarification test log (2026-12-28T21:53:59+08:00) ===
 worktree: /home/wpp/si-wt/memory-core-impl
-branch: gpu/memory-core-impl (previous head d56ef935b85140f23e34261c0fb3eddf40903e62)
-NexusDB vendored header: main@ea40744837ca7702bcfa9ea48f8bb66dc90587ff / a6e085f
+branch: gpu/memory-core-impl (parent head 1726d5687c2a03727cec2297e16a1b7cf71b99ce)
 real libnexusdb.so: /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/debug/libnexusdb.so
 command: NEXUSDB_LIB=... bash memory/tests/run_tests.sh
 
@@ -538,10 +537,10 @@ test_c_host: OK (61 checks, pure C11)
 built: /tmp/si-memory-tests/lib/libshallow_infra_memory.so.0.1.0 (soname libshallow_infra_memory.so.0)
 symbols: exported=82 si_*=82 non-si=0
 ==== P0-1 cross-DSO host+dlopen plugin singleton gate ====
-test_cross_dso_host: OK (21 checks)
-cross-DSO gate: OK (single libshallow_infra_memory.so.0; plugin has no embedded singleton)
+test_cross_dso_host: OK (18 checks)
+cross-DSO gate: OK (engine/host-owned single libshallow_infra_memory.so.0; executor plugins consume only, no embedded singleton/create)
 ==== P1-1 TSan concurrent lifecycle gate ====
-test_instance_concurrent: OK (created=799 already=1 destroyed=798 noinst=1 same_token=799)
+test_instance_concurrent: OK (created=799 already=1 destroyed=799 noinst=1 same_token=799)
 ==== POC tests ====
 test_state_paging: OK (191 checks)
 ALL memory test suites passed (plain + asan_ubsan + throwing + concurrent + TSan + export + cross-DSO + smoke + POC)

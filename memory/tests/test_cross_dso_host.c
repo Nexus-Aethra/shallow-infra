@@ -1,7 +1,12 @@
-/* P0-1 cross-DSO gate host: links the unique shared library AND dlopens a
- * plugin that also links it.  Proves one process-wide singleton across DSOs:
- * plugin create -> ALREADY_EXISTS, get -> same token, destroy in plugin
- * resets the host view, plugin create -> host sees the same token. */
+/* P0-1 cross-DSO gate host (engine/host role): links the unique shared
+ * library AND dlopens an executor plugin that also links it.  Architecture:
+ * host/engine owns the ONLY memory service and creates it once; the plugin
+ * only consumes the injected/resolved handle (get + live_handles) and never
+ * instantiates or destroys MemoryInstance.  Proves:
+ *   - host second create -> ALREADY_EXISTS;
+ *   - plugin si_memory_instance_get -> exactly the host token;
+ *   - plugin handle use works on the host-owned instance;
+ *   - plugin has no create/destroy imports and no embedded singleton (nm gate). */
 #include "shallow_infra/memory/c_api.h"
 
 #include <dlfcn.h>
@@ -118,11 +123,8 @@ static int failures = 0;
 #define CK(cond) do { ++checks; if (!(cond)) { ++failures; \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
-typedef int (*fn_create_t)(const si_memory_backend_ops_t *, si_memory_instance_t **);
-typedef int (*fn_attempt_t)(const si_memory_backend_ops_t *, si_memory_instance_t **,
-                            int *, int *, uint32_t *, int *);
 typedef int (*fn_get_t)(si_memory_instance_t **);
-typedef int (*fn_destroy_t)(si_memory_instance_t *);
+typedef int (*fn_use_t)(si_memory_instance_t *, uint32_t *, int *);
 
 int main(int argc, char ** argv) {
     const char * plugin_path = (argc > 1) ? argv[1] : "./libtest_cross_dso_plugin.so";
@@ -138,13 +140,13 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "dlopen(%s) failed: %s\n", plugin_path, dlerror());
         return 1;
     }
-    fn_create_t p_create = (fn_create_t)dlsym(h, "crossdso_plugin_create");
-    fn_attempt_t p_attempt = (fn_attempt_t)dlsym(h, "crossdso_plugin_attempt");
     fn_get_t p_get = (fn_get_t)dlsym(h, "crossdso_plugin_get");
-    fn_destroy_t p_destroy = (fn_destroy_t)dlsym(h, "crossdso_plugin_destroy");
-    CK(p_create && p_attempt && p_get && p_destroy);
+    fn_use_t p_use = (fn_use_t)dlsym(h, "crossdso_plugin_use");
+    CK(p_get && p_use);
+    CK(dlsym(h, "crossdso_plugin_create") == NULL);
+    CK(dlsym(h, "crossdso_plugin_destroy") == NULL);
 
-    /* host creates the one process-wide instance */
+    /* host/engine creates the ONE process-wide memory service */
     si_memory_instance_desc_t d;
     si_memory_fill_header(&d.header, (uint32_t)sizeof(d));
     d.backend_ops = &b.ops;
@@ -153,37 +155,32 @@ int main(int argc, char ** argv) {
     CK(si_memory_instance_create(&d, &host_tok) == SI_MEMORY_OK);
     CK(host_tok != NULL);
 
-    /* plugin second create => ALREADY_EXISTS; get => same token; live=0 */
+    /* host second create -> ALREADY_EXISTS (single instance) */
+    si_memory_instance_t * dup = NULL;
+    CK(si_memory_instance_create(&d, &dup) == SI_MEMORY_ERR_ALREADY_EXISTS);
+
+    /* plugin resolves the same service via ABI and gets the exact host token */
     si_memory_instance_t * pget = NULL;
-    int crc = 0, grc = 0, lrc = 0;
-    uint32_t live = 999;
-    CK(p_attempt(&b.ops, &pget, &crc, &grc, &live, &lrc) == 0);
-    CK(crc == SI_MEMORY_ERR_ALREADY_EXISTS);
-    CK(grc == SI_MEMORY_OK);
+    CK(p_get(&pget) == SI_MEMORY_OK);
     CK(pget == host_tok);
+
+    /* plugin consumes the engine-injected handle (live_handles == 0) */
+    uint32_t live = 999;
+    int lrc = -1;
+    CK(p_use(host_tok, &live, &lrc) == 0);
+    CK(lrc == SI_MEMORY_OK && live == 0);
+    live = 999;
+    CK(p_use(pget, &live, &lrc) == 0);
     CK(lrc == SI_MEMORY_OK && live == 0);
 
-    si_memory_instance_t * pget2 = NULL;
-    CK(p_get(&pget2) == SI_MEMORY_OK && pget2 == host_tok);
-
-    /* plugin destroys the shared instance -> host view resets */
-    CK(p_destroy(host_tok) == SI_MEMORY_OK);
+    /* lifecycle stays host/engine-owned: only host destroys the instance */
+    CK(si_memory_instance_destroy(host_tok) == SI_MEMORY_OK);
     si_memory_instance_t * gone = NULL;
     CK(si_memory_instance_get(&gone) == SI_MEMORY_ERR_NO_INSTANCE);
     uint32_t lv = 0;
     CK(si_memory_instance_live_handles(host_tok, &lv) == SI_MEMORY_ERR_NO_INSTANCE);
 
-    /* plugin creates fresh -> host sees the same token and can destroy it */
-    si_memory_instance_t * ptok = NULL;
-    CK(p_create(&b.ops, &ptok) == SI_MEMORY_OK);
-    CK(ptok != NULL);
-    si_memory_instance_t * hgot = NULL;
-    CK(si_memory_instance_get(&hgot) == SI_MEMORY_OK && hgot == ptok);
-    CK(si_memory_instance_create(&d, &hgot) == SI_MEMORY_ERR_ALREADY_EXISTS);
-    CK(si_memory_instance_destroy(ptok) == SI_MEMORY_OK);
-    CK(p_get(&hgot) == SI_MEMORY_ERR_NO_INSTANCE);
-
-    CK(b.alloc_calls >= 2);
+    CK(b.alloc_calls >= 1);
     CK(b.live_bytes == 0);
     dlclose(h);
     if (failures == 0) {
