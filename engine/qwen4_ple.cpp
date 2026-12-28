@@ -49,24 +49,22 @@ namespace si {
         if (!hist) throw std::runtime_error("W4 PLE history device state is not allocated");
 
         const size_t hc_bytes = static_cast<size_t>(hc_dim) * sizeof(float);
-        const size_t hidden_bytes = static_cast<size_t>(cfg.hidden) * sizeof(float);
-        const size_t emb_bytes = emb.size() * sizeof(float);
         const size_t hist_bytes = ple_hist_bytes(pd);
-        void * emb_dev = gpu_alloc(gpu, emb_bytes);
-        void * res_dev = gpu_alloc(gpu, hc_bytes);
-        void * key = gpu_alloc(gpu, hc_bytes);
-        void * value = gpu_alloc(gpu, hidden_bytes);
-        void * qnorm = gpu_alloc(gpu, hc_bytes);
-        void * gated = gpu_alloc(gpu, hc_bytes);
-        void * xnorm = gpu_alloc(gpu, hc_bytes);
-        void * conv_out = gpu_alloc(gpu, hc_bytes);
-        void * gate_vals = gpu_alloc(gpu, static_cast<size_t>(cfg.hc) * sizeof(float));
+        float * emb_dev = chain->resident(kSlotPleEmb, emb.size());
+        float * res_dev = chain->resident(kSlotPleRes, (size_t)hc_dim);
+        float * key = chain->resident(kSlotPleKey, (size_t)hc_dim);
+        float * value = chain->resident(kSlotPleValue, (size_t)cfg.hidden);
+        float * qnorm = chain->resident(kSlotPleQnorm, (size_t)hc_dim);
+        float * gated = chain->resident(kSlotPleGated, (size_t)hc_dim);
+        float * xnorm = chain->resident(kSlotPleXnorm, (size_t)hc_dim);
+        float * conv_out = chain->resident(kSlotPleConvOut, (size_t)hc_dim);
+        float * gate_vals = chain->resident(kSlotPleGateVals, (size_t)cfg.hc);
         if (!emb_dev || !res_dev || !key || !value || !qnorm || !gated || !xnorm ||
             !conv_out || !gate_vals)
             throw std::runtime_error("W3 PLE scratch allocation failed");
 
-        bool ok = gpu_h2d_sync(gpu, emb_dev, emb.data(), emb_bytes);
-        if (ok) ok = gpu_h2d_sync(gpu, res_dev, res.data(), hc_bytes);
+        bool ok = chain->uploadAsync(emb.data(), emb.size(), emb_dev) &&
+                  chain->uploadAsync(res.data(), (size_t)hc_dim, res_dev);
         const float * nk = static_cast<const float *>(
             chain->constant(ple_norm_key, hc_bytes));
         const float * nq = static_cast<const float *>(
@@ -80,33 +78,21 @@ namespace si {
         if (ok) ok = nk && nq && nc && conv_w;
         if (ok) {
             ok = gpu_ple_apply_f32(
-                gpu, static_cast<const float *>(emb_dev),
+                gpu, emb_dev,
                 device_tensor(kw), static_cast<int>(kw.type),
                 device_tensor(vw), static_cast<int>(vw.type),
                 nk, nq, nc, conv_w,
-                static_cast<float *>(hist), static_cast<float *>(res_dev),
-                static_cast<float *>(key), static_cast<float *>(value),
-                static_cast<float *>(qnorm), static_cast<float *>(gated),
-                static_cast<float *>(xnorm), static_cast<float *>(conv_out),
-                static_cast<float *>(gate_vals), pd);
+                static_cast<float *>(hist), res_dev, key, value,
+                qnorm, gated, xnorm, conv_out, gate_vals, pd);
         }
-        if (ok) ok = gpu_compute_sync(gpu);
-        if (ok) ok = gpu_d2h_sync(gpu, res.data(), res_dev, hc_bytes);
-        if (ok) {
-            ple_hist.resize(ple_hist_elements(pd));
-            ok = gpu_d2h_sync(gpu, ple_hist.data(), hist, hist_bytes);
-        }
-
-        gpu_free(gpu, emb_dev, emb_bytes);
-        gpu_free(gpu, res_dev, hc_bytes);
-        gpu_free(gpu, key, hc_bytes);
-        gpu_free(gpu, value, hidden_bytes);
-        gpu_free(gpu, qnorm, hc_bytes);
-        gpu_free(gpu, gated, hc_bytes);
-        gpu_free(gpu, xnorm, hc_bytes);
-        gpu_free(gpu, conv_out, hc_bytes);
-        gpu_free(gpu, gate_vals, static_cast<size_t>(cfg.hc) * sizeof(float));
         if (!ok) throw std::runtime_error("W3 PLE apply failed");
+        ple_hist.resize(ple_hist_elements(pd));
+        const GpuDownload reqs[2] = {
+            {res.data(), res_dev, hc_bytes},
+            {ple_hist.data(), hist, hist_bytes},
+        };
+        if (!chain->downloadSync(reqs, 2))
+            throw std::runtime_error("W3 PLE boundary failed");
         ++chain->counters().w3_vec_ops;
     }
 

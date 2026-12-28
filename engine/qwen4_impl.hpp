@@ -36,6 +36,45 @@
 
 namespace si {
 
+// Resident device slot ids for the Qwen4 GPU chain (>= kUserSlotBase; slots 0
+// and 1 are the runner's shared activation input / output staging).  Each slot
+// is a grow-only persistent device buffer, so the hot path never allocates or
+// frees device memory per layer.
+enum Qwen4ChainSlot : int {
+    kSlotHcXn = GpuChainRunner::kUserSlotBase,
+    kSlotHcLi,
+    kSlotHcLo,
+    kSlotHcGate,
+    kSlotHcInj,
+    kSlotHcMixed,
+    kSlotHcRes,
+    kSlotHcBlock,
+    kSlotHcCInj,
+    kSlotPleEmb,
+    kSlotPleRes,
+    kSlotPleKey,
+    kSlotPleValue,
+    kSlotPleQnorm,
+    kSlotPleGated,
+    kSlotPleXnorm,
+    kSlotPleConvOut,
+    kSlotPleGateVals,
+    kSlotMoeLogits,
+    kSlotMoeProbs,
+    kSlotMoeIds,
+    kSlotMoeWeights,
+    kSlotMoeGate,
+    kSlotMoeUp,
+    kSlotMoeFfH,
+    kSlotMoeDown,
+    kSlotMoeSharedGate,
+    // W7-01 Stage-3 P2: lm_head output staging when the head HC mix stays
+    // device-resident (single TOKEN-boundary D2H for logits + final res).
+    kSlotHeadLogits,
+};
+
+class MtpGpuAdapter;  // qwen4_mtp_gpu.hpp (GPU migration of the MTP draft block)
+
 struct Qwen4Engine::Impl {
     struct GdnW {
         const Tensor * qkv_gate = nullptr;
@@ -91,9 +130,11 @@ struct Qwen4Engine::Impl {
         MoeW moe;
     };
 
-    // blk.40 MTP block + nextn.* projection/head weights. The MTP block is a
-    // single non-recurrent QSA layer (recurrent_layers[40]=false, kpool=4) with
-    // its own private KV/indexer state; it is never part of the trunk loop.
+    // blk.<n_layer> MTP block + nextn.* projection/head weights (blk.40 on the
+    // 40-trunk-layer Qwen4 model; the index is cfg.n_layer, never hard-coded).
+    // The MTP block is a single non-recurrent QSA layer (recurrent_layers[40]
+    // =false for this model, kpool=4) with its own private KV/indexer state; it
+    // is never part of the trunk loop.
     struct MtpW {
         bool ok = false;
         LayerW layer;
@@ -135,16 +176,23 @@ struct Qwen4Engine::Impl {
 
     std::vector<QsaState> qsa_states;
 
-    // ---- MTP (blk.40) draft state ----
+    // ---- MTP (blk.<n_layer>) draft state ----
     MtpW mtp;
 
-    QsaState mtp_qsa;                 // private QSA KV + indexer cache for blk.40
+    QsaState mtp_qsa;                 // private QSA KV + indexer cache for the MTP block
 
     int mtp_pos = 0;                  // number of MTP KV cells / next position
 
     std::vector<float> mtp_h;         // last MTP h_next residual (hc_dim)
 
     std::vector<float> mtp_logits;    // latest draft logits (vocab)
+
+    // Optional GPU adapter for the blk.<n_layer> private QSA/MoE draft compute.
+    // Owned via raw pointer so this header stays light; deleted in ~Impl.
+    MtpGpuAdapter * mtp_gpu = nullptr;
+    // Set permanently after an auto-mode init/step failure so later MTP calls
+    // stay on the CPU reference instead of retrying a broken adapter.
+    bool mtp_gpu_disabled = false;
 
     // Trunk post-layer residual (pre output-HC-head) for every processed token,
     // used to seed the MTP cache and as the boundary h input. Index == position.
@@ -277,6 +325,17 @@ bool qsa_dump_on () const ;
     mutable uint64_t gpu_calls = 0;
 
     mutable uint64_t cpu_calls = 0;
+
+    // Optional stage breakdown (SI_PERF_BREAKDOWN=1): wall ms per chain stage,
+    // printed once at engine teardown.  Each stage ends at a host boundary, so
+    // the sums reflect serialized device time per forward.
+    bool perf_on = false;
+
+    double perf_hc_mix_ms = 0, perf_hc_combine_ms = 0, perf_qsa_ms = 0, perf_gdn_ms = 0;
+
+    double perf_moe_route_ms = 0, perf_moe_routed_ms = 0, perf_moe_shared_ms = 0;
+
+    double perf_ple_ms = 0, perf_head_ms = 0;
 
     mutable uint64_t gpu_calls_total = 0;
 
@@ -457,7 +516,8 @@ void parse_config () ;
 
 void bind_weights () ;
 
-// Bind the single MTP block (blk.40) and its nextn.* projection/head.
+// Bind the single MTP block (blk.<n_layer>, blk.40 on this model) and its
+// nextn.* projection/head.
     // Structural mirror of the trunk non-recurrent (QSA) layer binding.
 void bind_mtp () ;
 
@@ -475,17 +535,39 @@ void matvec (const Tensor & t, const float * x, float * y) const ;
 const uint8_t * expert_ptr (const Tensor & t, int e) const ;
 
 
+// W7-01 Stage-3 P2: launch the device HC-mix kernels and return the resident
+// mixed buffer.  When res_device is true the wide residual is read from
+// kSlotHcRes (device-resident chain) instead of uploading host `res`.  No host
+// download is performed; callers choose the boundary.
+const float * hc_mix_launch (const std::vector<float> & res, const HcW & w,
+                             bool res_device) ;
+
+// keep_inject_device=true leaves the inject vector in kSlotHcInj (no D2H);
+// the device-resident combine consumes it directly.
 void hc_mix_w3 (const std::vector<float> & res, const HcW & w,
-                   std::vector<float> & inject) ;
+                   std::vector<float> & inject,
+                   bool res_device = false, bool keep_inject_device = false) ;
 
 // Hyper-connection mix. If down_inject is provided, its last hc rows yield inject[hc];
     // otherwise down is the plain [hc*hidden, hc_lr] matrix and inject is left at zero.
 void hc_mix (const std::vector<float> & res, const HcW & w, std::vector<float> & inject,
-                const char * tag, int il) ;
+                const char * tag, int il,
+                bool res_device = false, bool keep_inject_device = false) ;
 
 
 void hc_combine_w3 (std::vector<float> & res, const std::vector<float> & block,
                        const std::vector<float> & inject) ;
+
+// W7-01 Stage-3 P2: enqueue the HC combine with res/inject taken from their
+// resident device slots and NO host sync.  Exactly one of block_host /
+// block_dev is set: block_host is uploaded async (attention block from GDN/QSA),
+// block_dev is an already-resident MoE output.  The next hc_mix/head boundary
+// drains the copy stream before any host block buffer is reused.
+void hc_combine_device (const std::vector<float> * block_host,
+                        const float * block_dev) ;
+
+// Async upload the wide residual into kSlotHcRes (one-time init / PLE refresh).
+void hc_res_upload (const std::vector<float> & res) ;
 
 
 void hc_combine (std::vector<float> & res, const std::vector<float> & block,
@@ -504,9 +586,7 @@ void apply_ple (std::vector<float> & res, const std::vector<float> & emb) ;
 void ensure_gdn_device_temps (const GdnDims & d, GdnDeviceState & gd) ;
 
 
-std::vector<float> gdn_forward_w3 (const LayerW & L, int il,
-                                       const std::vector<float> & qkvz_host,
-                                       const std::vector<float> & ba_host) ;
+std::vector<float> gdn_forward_w3 (const LayerW & L, int il) ;
 
 
 void sync_gdn_device_from_host (int il) ;
@@ -519,10 +599,7 @@ void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int ca
                                   int idx_dim, int idx_heads, QsaDeviceState & qd) ;
 
 
-std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il,
-                                       const std::vector<float> & qpacked,
-                                       const std::vector<float> & kcur,
-                                       const std::vector<float> & vcur) ;
+std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il) ;
 
 
 std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il) ;
@@ -534,16 +611,19 @@ std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, i
     };
 
 
-W3Route moe_route_w3 (const LayerW & L) ;
+W3Route moe_route_w3 (const LayerW & L, const float * x_dev) ;
 
 
 std::vector<float> run_w3_shared_expert (const LayerW & L,
-                                            const std::vector<float> & routed) ;
+                                            float * routed_out_dev,
+                                            const float * x_dev) ;
 
 
-std::vector<float> run_w4_routed_experts (
+// Returns the device-resident grouped-MoE output (the shared expert consumes
+// it on the compute stream; the single host boundary happens afterwards).
+float * run_w4_routed_experts (
             const LayerW & L, int il, const std::vector<int> & experts,
-            const std::vector<float> & weights, const std::vector<float> & probs) ;
+            const std::vector<float> & probs, const float * x_dev) ;
 
 
 std::vector<float> moe_forward (const LayerW & L, int il) ;
@@ -571,10 +651,14 @@ TargetSnapshot snapshot_target () const ;
 
 void restore_target (const TargetSnapshot & s) ;
 
-// One blk.40 MTP step. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
-    // the trunk post-layer residual for the boundary call, or the previous MTP
-    // h_next residual for autoregressive draft calls. Returns draft logits.
+// One MTP draft step, dispatched to the GPU adapter (when enabled/available)
+// or the CPU reference. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
+// the trunk post-layer residual for the boundary call, or the previous MTP
+// h_next residual for autoregressive draft calls. Returns draft logits.
 const std::vector<float> & mtp_run (int token_id, const std::vector<float> & h_in) ;
+
+// CPU reference implementation (private host QSA cache + CPU experts).
+const std::vector<float> & mtp_run_cpu (int token_id, const std::vector<float> & h_in) ;
 
 // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
     // speculative suffix on rollback; replays missing prefix positions using the

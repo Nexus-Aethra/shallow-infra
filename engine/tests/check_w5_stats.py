@@ -21,6 +21,7 @@ aliases forwarded by EngineRuntime from the same ExpertCache global stats and
 must equal ``runtime.expert_cache.*``.
 """
 import json
+import os
 import sys
 
 
@@ -192,6 +193,60 @@ def check_normal(stats_path, expected_ids=None):
     assert isinstance(runtime.get("memory"), dict)
     assert isinstance(runtime.get("page_cache"), dict)
 
+    # ---- W7-01 unified async sync pipeline (additive; absent on old bins) --
+    # Union merge (PR #3 + W9-B): A's W7 sync-pipeline assertions are kept
+    # verbatim alongside B's W9/async/v1 assertions above.  The W5_STATS_OK
+    # block below uses epred (defined once at the top of check_normal).
+    gc = d.get("gpu_chain", {}) if isinstance(d.get("gpu_chain"), dict) else {}
+    sp = gc.get("sync_pipeline") if isinstance(gc, dict) else None
+    if isinstance(sp, dict):
+        assert sp.get("enabled") is True, sp
+        tokens = _u(sp, "tokens")
+        generation = _u(sp, "generation")
+        assert tokens > 0 and generation == tokens, (tokens, generation)
+        # MoE slot-map / assignment fences must be non-blocking stream waits.
+        assert _u(sp, "compute_waits") > 0, "expected compute-stream fence waits"
+        assert _u(sp, "wait_fallbacks") == 0, sp
+        # Exactly one TOKEN-boundary host sync (lm_head logits) per forward.
+        assert _u(sp, "boundary_syncs") == tokens, (
+            "boundary_syncs must equal forwards (one lm_head sync each)",
+            _u(sp, "boundary_syncs"), tokens)
+        reasons = sp.get("host_sync_reasons")
+        assert isinstance(reasons, list) and len(reasons) == 8, reasons
+        gpu = runtime.get("gpu", {}) if isinstance(runtime.get("gpu"), dict) else {}
+        total_host_syncs = _u(gpu, "host_syncs")
+        assert sum(int(x) for x in reasons) == total_host_syncs, (
+            "host_sync_reasons buckets must partition runtime.gpu.host_syncs",
+            reasons, total_host_syncs)
+        # Event pool is bounded and reused; live lease map must not grow huge.
+        assert _u(sp, "event_pool_free") <= 4096, sp
+        assert _u(sp, "event_pool_reused") > 0, sp
+        assert _u(gpu, "events_live") < 5000, _u(gpu, "events_live")
+        # Normal decode/forward path must not fall back to CPU matvec.
+        assert _u(gc, "cpu_matvec_calls") == 0, gc
+        per_fwd = total_host_syncs / tokens if tokens else 0.0
+        # P1 no-regression ceiling vs the W9 main baseline 12229/20 = 611.5
+        # host_syncs/forward; the two per-MoE-layer map/assign event syncs
+        # were replaced by stream waits.  Stage-3 target is <=1 host-visible
+        # sync per decode token (device-resident activation chain).
+        assert per_fwd <= 700.0, (per_fwd, total_host_syncs, tokens)
+        print("W7_SYNC_OK", json.dumps({
+            "tokens": tokens,
+            "compute_waits": _u(sp, "compute_waits"),
+            "copy_waits": _u(sp, "copy_waits"),
+            "wait_fallbacks": _u(sp, "wait_fallbacks"),
+            "boundary_syncs": _u(sp, "boundary_syncs"),
+            "event_pool_created": _u(sp, "event_pool_created"),
+            "event_pool_reused": _u(sp, "event_pool_reused"),
+            "event_pool_free": _u(sp, "event_pool_free"),
+            "events_live": _u(gpu, "events_live"),
+            "host_syncs": total_host_syncs,
+            "host_syncs_per_forward": round(per_fwd, 2),
+            "host_sync_reasons": reasons,
+        }, ensure_ascii=False))
+    else:
+        print("W7_SYNC_INFO: gpu_chain.sync_pipeline absent (old binary?)")
+
     print("W5_STATS_OK", json.dumps({
         "predictor_compared": compared,
         "predictor_hits": hits,
@@ -242,6 +297,36 @@ def check_mtp(stats_path, expected_ids=None):
     if expected_ids:
         ids = mtp.get("ids", [])
         assert ids == [int(x) for x in expected_ids.split()], (ids, expected_ids)
+
+    # W8-04 schema: the MTP stats always carry the shadow/committed split now.
+    for key in ("gpu_shadow_forwards", "gpu_committed_forwards"):
+        assert key in mtp, f"missing {key} in mtp stats"
+        assert _u(mtp, key) >= 0
+
+    # W8-01: GPU MTP is an explicit opt-in.  run_w5_tests.sh passes --mtp-gpu
+    # and sets SI_W5_EXPECT_MTP_GPU=1; the default (CPU) smoke only checks ids.
+    expect_gpu = os.environ.get("SI_W5_EXPECT_MTP_GPU", "0") == "1"
+    mg = d.get("mtp_gpu")
+    if expect_gpu:
+        assert int(mtp.get("gpu_enabled", 0)) == 1, mtp
+        assert isinstance(mg, dict), "expected mtp_gpu stats object"
+        assert mg.get("session_valid") is True, mg
+        assert int(mg.get("session_invalidations", 0)) == 0, mg
+        assert int((mg.get("ec") or {}).get("assignment_uploads", 0)) > 0, mg
+        print("W5_MTP_GPU_OK", json.dumps({
+            "layer": mg.get("mtp_layer"),
+            "sid": mg.get("sid"),
+            "pools": mg.get("pools_source"),
+            "committed": mtp.get("gpu_committed_forwards"),
+            "shadow": mtp.get("gpu_shadow_forwards"),
+            "ec_slots": (mg.get("ec") or {}).get("slots"),
+            "events_live_snapshot": mg.get("gpu_events_live"),
+            "cleanup_events_live": (d.get("cleanup", {})
+                                    .get("gpu", {}).get("events_live")),
+        }, ensure_ascii=False))
+    elif mg is not None:
+        print("W5_MTP_GPU_INFO: mtp_gpu block present with gpu_enabled="
+              f"{mtp.get('gpu_enabled')}")
 
     # The MTP process runs the same W4 MoE path; predictor feedback must be
     # self-consistent (hits <= compared).  compared==0 is only tolerated if the

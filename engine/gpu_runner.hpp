@@ -7,11 +7,13 @@
 #pragma once
 
 #include "gpu.hpp"
+#include "gpu_sync_pipeline.hpp"
 #include "quant.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +34,31 @@ struct GpuChainCounters {
     uint64_t w4_expert_launches = 0;
     uint64_t predictor_submits = 0;
     uint64_t host_staging_bytes = 0;
+    // Host round trips issued through the runner (upload / download / matvec
+    // boundaries).  One batched boundary counts once.
+    uint64_t host_boundaries = 0;
+};
+
+// One quantized matvec inside a batched, device-resident projection.
+//
+//   y_dev  (optional) persistent device destination for a device-resident
+//          chain (e.g. the W2 QSA q/k/v buffers or W3 GDN qkvz/ba buffers).
+//   y_host (optional) host destination; downloaded after the single boundary
+//          sync of the batch.  At least one of y_dev / y_host must be set.
+struct GpuMatvecTask {
+    const void * weight_dev = nullptr;
+    GgufType weight_type = GgufType::F32;
+    int rows = 0;
+    int cols = 0;
+    float * y_dev = nullptr;
+    float * y_host = nullptr;
+};
+
+// One host download request executed after a compute-stream marker.
+struct GpuDownload {
+    void * host = nullptr;
+    const void * dev = nullptr;
+    size_t bytes = 0;
 };
 
 // K/V view over one W4 PageManager pool.
@@ -54,6 +81,13 @@ struct W4SplitKvView {
 
 class GpuChainRunner {
 public:
+    // Runner-owned resident device slots.  Slots 0/1 are the shared activation
+    // input and host-bound output staging used by the built-in helpers below;
+    // model chains allocate their own persistent buffers from kUserSlotBase.
+    static constexpr int kSlotActivationInput = 0;
+    static constexpr int kSlotOutputStaging = 1;
+    static constexpr int kUserSlotBase = 2;
+
     explicit GpuChainRunner(EngineRuntime * runtime);
     ~GpuChainRunner();
 
@@ -61,18 +95,48 @@ public:
     EngineRuntime * runtime() const { return runtime_; }
     GpuChainCounters & counters() { return counters_; }
     const GpuChainCounters & counters() const { return counters_; }
+    // W7-01 unified async sync pipeline (event pool, reason accounting, holds).
+    GpuSyncPipeline & pipe() { return *pipe_; }
+    const GpuSyncPipeline & pipe() const { return *pipe_; }
 
     // Upload an immutable host constant once.  Quantized weight tensors are
     // normally already uploaded by the engine and passed through gpu_weights;
     // this helper is for F32 norm/bias/conv constants.
     void * constant(const void * host, size_t bytes);
 
-    // Host-vector GEMV entry point.  The weight pointer must be a device lease
-    // obtained through VramManager/gpu_upload.  This is the explicit boundary
-    // used by the first integrated chain; activation residency is tracked as a
-    // follow-up rather than hidden behind the old gpu_legacy_compat header.
+    // Persistent, grow-only device buffer for a chain slot.  `count` is in
+    // floats.  Buffers live until the runner is destroyed (no per-call
+    // gpu_alloc/gpu_free churn and no lease release on the hot path).
+    float * resident(int slot, size_t count);
+
+    // ---- device-resident chain primitives (async on the compute stream) ----
+    // Queue an H2D copy of `count` floats on the copy stream and make the
+    // compute stream wait on it.  The host buffer must stay valid until the
+    // next downloadSync()/matvec()/matvecBatch() boundary sync.
+    bool uploadAsync(const float * host, size_t count, void * dst_dev);
+    // Same, into the shared activation-input slot 0.
+    bool uploadActivationAsync(const float * host, size_t count);
+    // Device-to-device quantized matvec; never synchronizes.
+    bool matvecDev(const void * weight_dev, GgufType weight_type, int rows, int cols,
+                   const float * x_dev, float * y_dev);
+    // Boundary: record a compute marker, order the copy stream after it,
+    // enqueue all host downloads, then perform ONE host synchronization.
+    // `reason` classifies the blocking sync for W7-01 stats.
+    bool downloadSync(const GpuDownload * reqs, int n_reqs,
+                      int reason = GPU_SYNC_CHAIN_BOUNDARY);
+
+    // Batched host-vector GEMV: uploads `x_host` once, runs every task on the
+    // compute stream (each into its own y_dev / staging partition) and then
+    // performs one host boundary sync for all host-bound outputs.
+    bool matvecBatch(const float * x_host, int cols, const GpuMatvecTask * tasks,
+                     int n_tasks, int reason = GPU_SYNC_CHAIN_BOUNDARY);
+
+    // Convenience single-matvec entry point (host in, host out).  Kept for
+    // callers that genuinely need a host activation boundary (e.g. the lm_head
+    // logits); it shares the resident buffers and one-sync boundary above.
     bool matvec(const void * weight_dev, GgufType weight_type, int rows, int cols,
-                const float * x_host, float * y_host);
+                const float * x_host, float * y_host,
+                int reason = GPU_SYNC_CHAIN_BOUNDARY);
 
     bool uploadF32(const std::vector<float> & host, float ** dev);
     bool downloadF32(const float * dev, std::vector<float> & host);
@@ -86,9 +150,17 @@ public:
     void releaseScratch();
 
 private:
+    struct ResidentSlot {
+        void * ptr = nullptr;
+        size_t bytes = 0;
+    };
+
+    void releasePendingEvents();
+
     EngineRuntime * runtime_ = nullptr;
     GpuHandle * h_ = nullptr;
     GpuChainCounters counters_;
+    std::unique_ptr<GpuSyncPipeline> pipe_;
 
     struct ConstantKey {
         const void * host;
@@ -104,6 +176,11 @@ private:
         }
     };
     std::unordered_map<ConstantKey, void *, ConstantHash> constants_;
+
+    std::unordered_map<int, ResidentSlot> resident_;
+    // Copy/compute events whose host-visible ordering is still pending; they
+    // are released after the next host boundary sync.
+    std::vector<uint64_t> pending_events_;
 
     void * scratch_ = nullptr;
     size_t scratch_bytes_ = 0;
