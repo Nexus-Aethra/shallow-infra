@@ -23,7 +23,13 @@ static void usage() {
         "Usage: shallow-infra-engine --model-dir DIR --prompt TEXT [--max-tokens N] [--threads T]\n"
         "                           [--ids id1,id2,...] [--ids-file FILE] [--verbose] [--temp F]\n"
         "                           [--once] [--logits-out FILE] [--gpu]\n"
-        "                           [--mtp D] [--mtp-stats-out FILE]\n");
+        "                           [--mtp D] [--mtp-stats-out FILE]\n"
+        "                           [--mtp-gpu|--mtp-gpu-auto|--mtp-cpu]\n"
+        "                           (MTP GPU draft is OPT-IN and OFF by default;\n"
+        "                            SI_MTP_GPU=1|auto|0|ab, ab is diagnostic and\n"
+        "                            dumps CPU/GPU alignment)\n"
+        "                           [--mtp-reset-check] (diagnostic: run MTP twice\n"
+        "                            with engine.reset()+resetSession between them)\n");
 }
 
 static int argmax(const std::vector<float> & v) {
@@ -60,6 +66,7 @@ int main(int argc, char ** argv) {
     float temp = 0.0f;
     int mtp_d = 0;
     std::string mtp_stats_out;
+    bool mtp_reset_check = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -89,6 +96,10 @@ int main(int argc, char ** argv) {
                 mtp_d = 1;
         }
         else if (a == "--mtp-stats-out") mtp_stats_out = next();
+        else if (a == "--mtp-gpu") setenv("SI_MTP_GPU", "1", 1);
+        else if (a == "--mtp-gpu-auto") setenv("SI_MTP_GPU", "auto", 1);
+        else if (a == "--mtp-cpu") setenv("SI_MTP_GPU", "0", 1);
+        else if (a == "--mtp-reset-check") mtp_reset_check = true;
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -208,9 +219,40 @@ int main(int argc, char ** argv) {
     if (mtp_d > 0) {
         // Greedy MTP speculative path (target authoritative; private MTP state).
         MtpStats mst;
+        std::vector<int> generated;
         const auto tg0 = std::chrono::steady_clock::now();
-        std::vector<int> generated =
-            engine.generate_greedy_mtp(prompt_ids, max_tokens, mtp_d, &mst);
+        if (mtp_reset_check) {
+            // W8-02 diagnostic: a second generation after engine.reset() plus
+            // SessionManager::resetSession() must reproduce the same ids while the
+            // GPU adapter stays bound and its private PM re-syncs via reconcile.
+            MtpStats m1;
+            std::vector<int> g1 =
+                engine.generate_greedy_mtp(prompt_ids, max_tokens, mtp_d, &m1);
+            std::fprintf(stderr, "[mtp-reset-check] run1 gpu_enabled=%d ids:", m1.gpu_enabled);
+            for (int id : g1) std::fprintf(stderr, " %d", id);
+            std::fprintf(stderr, "\n");
+
+            engine.reset();
+            if (runtime && runtime->sessions() && runtime->sessionId() >= 0)
+                runtime->sessions()->resetSession(runtime->sessionId());
+
+            generated =
+                engine.generate_greedy_mtp(prompt_ids, max_tokens, mtp_d, &mst);
+            std::fprintf(stderr, "[mtp-reset-check] run2 gpu_enabled=%d ids:", mst.gpu_enabled);
+            for (int id : generated) std::fprintf(stderr, " %d", id);
+            std::fprintf(stderr, "\n");
+            const bool same_ids = (g1 == generated);
+            const std::string mg = engine.mtp_gpu_stats_json();
+            const bool session_valid =
+                mg.find("\"session_valid\":true") != std::string::npos;
+            std::fprintf(stderr,
+                         "[mtp-reset-check] %s ids_match=%d gpu_enabled=%d session_valid=%d\n",
+                         (same_ids && mst.gpu_enabled == 1 && session_valid) ? "PASS" : "FAIL",
+                         same_ids ? 1 : 0, mst.gpu_enabled, session_valid ? 1 : 0);
+        } else {
+            generated =
+                engine.generate_greedy_mtp(prompt_ids, max_tokens, mtp_d, &mst);
+        }
         const double wall_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - tg0).count();
         for (int id : generated) {
@@ -222,21 +264,25 @@ int main(int argc, char ** argv) {
         for (int id : generated) std::fprintf(stderr, " %d", id);
         std::fprintf(stderr, "\n");
 
-        char num[1024];
+        char num[1200];
         std::string js = "{\"mtp\":{";
         std::snprintf(num, sizeof(num),
             "\"enabled\":%d,\"D\":%d,\"rounds\":%d,"
             "\"drafts_proposed\":%llu,\"drafts_accepted\":%llu,\"acceptance_rate\":%.6f,"
             "\"mtp_forwards\":%llu,\"target_forwards\":%llu,\"seed_forwards\":%llu,"
             "\"mtp_ms\":%.1f,\"target_ms\":%.1f,\"total_ms\":%.1f,\"wall_ms\":%.1f,"
-            "\"final_pos\":%d,\"ids\":[",
+            "\"final_pos\":%d,\"gpu_enabled\":%d,\"gpu_forwards\":%llu,"
+            "\"gpu_shadow_forwards\":%llu,\"gpu_committed_forwards\":%llu,\"ids\":[",
             mst.enabled, mst.draft_d, mst.rounds,
             (unsigned long long)mst.drafts_proposed,
             (unsigned long long)mst.drafts_accepted, mst.acceptance_rate,
             (unsigned long long)mst.mtp_forwards,
             (unsigned long long)mst.target_forwards,
             (unsigned long long)mst.seed_forwards,
-            mst.mtp_ms, mst.target_ms, mst.total_ms, wall_ms, mst.final_pos);
+            mst.mtp_ms, mst.target_ms, mst.total_ms, wall_ms, mst.final_pos,
+            mst.gpu_enabled, (unsigned long long)mst.gpu_forwards,
+            (unsigned long long)mst.gpu_shadow_forwards,
+            (unsigned long long)mst.gpu_committed_forwards);
         js += num;
         for (size_t i = 0; i < generated.size(); ++i) {
             if (i) js += ",";
@@ -245,7 +291,8 @@ int main(int argc, char ** argv) {
         js += "]},";
         js += "\"expert\":" + engine.expert_stats_json() +
               ",\"qsa\":" + engine.qsa_stats_json() +
-              ",\"gpu_chain\":" + engine.gpu_chain_stats_json();
+              ",\"gpu_chain\":" + engine.gpu_chain_stats_json() +
+              ",\"mtp_gpu\":" + engine.mtp_gpu_stats_json();
         if (runtime) js += ",\"runtime\":" + runtime->statsJson();
         js += "}\n";
         std::fprintf(stderr, "[mtp] stats %s", js.c_str());
@@ -258,8 +305,13 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    // W8-01 matched timing: full0 spans prompt prefill + greedy decode so it is
+    // the same scope as generate_greedy_mtp's wall_ms (which prefills inside).
+    const auto full0 = std::chrono::steady_clock::now();
     const std::vector<float> * last_logits = nullptr;
     for (size_t i = 0; i < prompt_ids.size(); ++i) last_logits = &engine.forward(prompt_ids[i]);
+    const double prefill_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - full0).count();
 
     auto write_stats = [&]() {
         std::string js = "{\"expert\":" + engine.expert_stats_json() +
@@ -314,6 +366,7 @@ int main(int argc, char ** argv) {
         return v.back().second;
     };
 
+    const auto gen0 = std::chrono::steady_clock::now();
     for (int step = 0; step < max_tokens; ++step) {
         int next = sample(*last_logits);
         if (next == tok.eos_id()) break;
@@ -329,6 +382,17 @@ int main(int argc, char ** argv) {
         for (int id : generated) std::fprintf(stderr, " %d", id);
         std::fprintf(stderr, "\n");
         const auto t2 = std::chrono::steady_clock::now();
+        const double gen_ms =
+            std::chrono::duration<double, std::milli>(t2 - gen0).count();
+        const double full_ms =
+            std::chrono::duration<double, std::milli>(t2 - full0).count();
+        std::fprintf(stderr, "[prefill] wall_ms=%.1f ids=%zu\n",
+                     prefill_ms, prompt_ids.size());
+        std::fprintf(stderr, "[gen] wall_ms=%.1f ids=%zu (decode only)\n",
+                     gen_ms, generated.size());
+        std::fprintf(stderr,
+                     "[gen-full] wall_ms=%.1f ids=%zu (prefill+decode; matches mtp wall_ms)\n",
+                     full_ms, generated.size());
         std::fprintf(stderr, "[engine] total %.1f ms\n",
                      std::chrono::duration<double, std::milli>(t2 - t0).count());
     }

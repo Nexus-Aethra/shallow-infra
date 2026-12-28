@@ -21,6 +21,7 @@ aliases forwarded by EngineRuntime from the same ExpertCache global stats and
 must equal ``runtime.expert_cache.*``.
 """
 import json
+import os
 import sys
 
 
@@ -152,6 +153,36 @@ def check_mtp(stats_path, expected_ids=None):
     if expected_ids:
         ids = mtp.get("ids", [])
         assert ids == [int(x) for x in expected_ids.split()], (ids, expected_ids)
+
+    # W8-04 schema: the MTP stats always carry the shadow/committed split now.
+    for key in ("gpu_shadow_forwards", "gpu_committed_forwards"):
+        assert key in mtp, f"missing {key} in mtp stats"
+        assert _u(mtp, key) >= 0
+
+    # W8-01: GPU MTP is an explicit opt-in.  run_w5_tests.sh passes --mtp-gpu
+    # and sets SI_W5_EXPECT_MTP_GPU=1; the default (CPU) smoke only checks ids.
+    expect_gpu = os.environ.get("SI_W5_EXPECT_MTP_GPU", "0") == "1"
+    mg = d.get("mtp_gpu")
+    if expect_gpu:
+        assert int(mtp.get("gpu_enabled", 0)) == 1, mtp
+        assert isinstance(mg, dict), "expected mtp_gpu stats object"
+        assert mg.get("session_valid") is True, mg
+        assert int(mg.get("session_invalidations", 0)) == 0, mg
+        assert int((mg.get("ec") or {}).get("assignment_uploads", 0)) > 0, mg
+        print("W5_MTP_GPU_OK", json.dumps({
+            "layer": mg.get("mtp_layer"),
+            "sid": mg.get("sid"),
+            "pools": mg.get("pools_source"),
+            "committed": mtp.get("gpu_committed_forwards"),
+            "shadow": mtp.get("gpu_shadow_forwards"),
+            "ec_slots": (mg.get("ec") or {}).get("slots"),
+            "events_live_snapshot": mg.get("gpu_events_live"),
+            "cleanup_events_live": (d.get("cleanup", {})
+                                    .get("gpu", {}).get("events_live")),
+        }, ensure_ascii=False))
+    elif mg is not None:
+        print("W5_MTP_GPU_INFO: mtp_gpu block present with gpu_enabled="
+              f"{mtp.get('gpu_enabled')}")
 
     # The MTP process runs the same W4 MoE path; predictor feedback must be
     # self-consistent (hits <= compared).  compared==0 is only tolerated if the
