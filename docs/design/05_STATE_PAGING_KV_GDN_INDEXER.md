@@ -207,12 +207,13 @@ inline uint32_t deviceLookup(const Pte* table, uint32_t num_logical_pages,
 
 ---
 
-### 3.5 NexusDB vram-engine 统一放置与单一权威（2026-12-28 更新）
+### 3.5 NexusDB vram-engine 统一放置与单一权威（2026-12-28 更新；PR #6 整改后）
 
-- 逻辑页/统一虚拟页表、HBM↔Host RAM↔NexusDB page store 三级 tier、UlaCache 式跨层关联/lease/generation/COW/savepoint/驱逐策略均归 **NexusDB vram-engine**（`ITierStore`，`tier_store.hpp`）；`shallow-infra-memory` 收敛为 HBM/device adapter（`IMemoryBackend` + `VramPagePool` + `DevicePageTable`/`SegmentTable` + C ABI v0），不再持有第二套逻辑页权威（旧 `VramManager` 仅兼容保留）。
-- 本文的 `DevicePageTable` 定位为 **HBM active PTE 快照**（`phys_page + page_generation`，双缓冲 generation/fence 发布），逻辑页身份/生命周期/持久化元数据以 vram-engine 的 catalog 为准；`ResidencyCatalog/ObjectDesc` 中 KV/GDN/indexer/MTP 统一归 `ObjectClass::RuntimeState / MappingKind::PageTable`（per-session/layer，HBM↔RAM↔NVMe 分级；默认 policy `page_lru + UlaCacheLinked`）。
-- 第一阶段只打通 HBM↔host RAM 显存-内存路径（大 RAM backing 用 pageable/page cache，禁止整块 `mlock`；小 pinned staging ring 预算默认 4 MiB < `ulimit -l`≈8 MiB，GTT 待验证），不做 NVMe 热路径/per-token 调度；第二阶段经 `IPageBackingStore` 接 NexusDB storage engine 冷页/小数据按需存档。
-- 热路径禁止 per-token SQL/JSON/Vec/WAL fsync/ITierStore 调用；层内只读 device 指针（`activeTable()+activeGeneration()`、`deviceBase()`/generation table）。详见 01 §3.6/§3.7。
+- 逻辑页/统一虚拟页表、HBM↔Host RAM↔NexusDB page store 三级 tier、UlaCache 式跨层关联/lease/generation/COW/savepoint/驱逐策略与配额均归 **NexusDB vram-engine（Rust，PR #78）**，唯一接口为 `include/nexusdb_vram_engine.h` 的 `si_vram_*` C ABI（本库 vendored 该头原样对齐）；本库不再定义/实现 `ITierStore`/`IPageBackingStore`/`ResidencyCatalog` 等 C++ 副本（原 `tier_store.hpp`/`page_backing_store.hpp`/`residency_catalog.hpp` 已删除）。
+- `shallow-infra-memory` 收敛为 HBM/device adapter：`IMemoryBackend` + **纯物理** `VramPagePool`（无 PageKey/LRU/驱逐策略）+ `DevicePageTable`/`SegmentTable`（HBM active PTE/segment 双缓冲快照）+ 唯一 `MemoryInstance`/`VramManager` 物理账本 + 薄 `VramBackendAdapter`（实现 NexusDB 注入的 `si_vram_backend_ops_t`：allocate/deallocate/read_slot/write_slot/begin_copy/poll_fence）+ 纯 C ABI v0.1.0（`si_memory_*`/`si_page_pool_*`/`si_page_table_*`/`si_segment_*`）。旧 `VramManager` 仅 C++ 兼容保留，不是逻辑页权威，无 C ABI 包装。
+- 本文的 `DevicePageTable` 定位为 **HBM active PTE 快照**（`phys_page + page_generation`，双缓冲 generation/fence 发布，表内存来自唯一 `VramManager` pool 0 lease）；逻辑页身份/生命周期/持久化元数据/对象类别（KV/GDN/indexer/MTP 统一归 `RuntimeState/PageTable`，`ObjectDesc`/`TierPlacement` 由 NexusDB `si_vram_object_desc_t`/`si_vram_tier_placement_t` 定义）以 vram-engine 的 catalog 为准。
+- 第一阶段只打通 HBM↔host RAM 显存-内存路径（adapter 的 HBM slot 取 manager lease、HostRam slot 用 `host_alloc(pageable)`；大 RAM backing 禁止整块 `mlock`；小 pinned staging ring 默认 4 MiB < `ulimit -l`≈8 MiB，GTT 待验证），不做 NVMe 热路径/per-token 调度；第二阶段由 NexusDB vram-engine 接 NexusDB page store 冷页/小数据按需存档。
+- 热路径禁止 per-token SQL/JSON/Vec/WAL fsync/`si_vram_*` 调用；层内只读 device 指针（`activeTable()+activeGeneration()`、`deviceBase()`/generation table）。详见 01 §3.6/§3.7 与 `09_MEMORY_CORE_ABI_V0.md`。
 
 ## 4. 三类状态的分层生命周期与置换策略
 
@@ -634,3 +635,18 @@ StateBytes(S,a,T) = S*Gdn_per_session
 - 池预算/命名/构造：`engine/vram_plan_builder.cpp:143-204,248-394`；`engine/vram_pool_names.hpp:20-63`；`engine/engine_runtime.cpp:493-520`；`engine/gpu_runner.hpp:72-82,125-127`；`engine/gpu_runner.cpp:274-296`
 - 同步管线：`engine/gpu_sync_pipeline.hpp:28-84`；`docs/SYNC_PIPELINE_DESIGN_20261228.md`
 - 测试：`engine/tests/test_page_manager.cpp:49-240`；`engine/tests/test_session_state.cpp:19-160`；POC `pocs/state_paging/`（11 组 191 checks，`run_tests.sh` 可独立构建，§9.1/§10.4）；复用要求见 §10（memory 稳定 C ABI、单实例、Clevis 直连）
+
+### 10.6 PR #6 整改后 ABI 事实（与 §10.1/§10.5 示意表冲突处以本节 + 09 文档为准）
+
+> 本节记录 `gpu/memory-core-impl` 整改（review NO-GO 后）落地的真实 C ABI；§10.1/§10.5 中旧的 `si_vram_manager_get_instance`/`si_page_pool_find_page/choose_victim/set_session_protected`/“SegmentTable 尚不存在”等表述已被本节 supersede。
+
+1. **单一权威**：逻辑页/三级 tier/放置/驱逐仅由 NexusDB vram-engine（Rust，`include/nexusdb_vram_engine.h`，`si_vram_*`）提供；本库 vendored 该头（逐字）并以 `VramBackendAdapter` 实现其 `si_vram_backend_ops_t`。本库 C++ 不再含 `ITierStore`/`IPageBackingStore`/`IResidencyCatalog`/`ObjectDesc`/`TierPlacement` 定义。
+2. **物理层 C ABI（0.1.0，`abi.h`/`c_api.h`，纯 C 自包含）**：
+   - 实例：`si_memory_instance_create/get/destroy/live_handles`；`si_memory_instance_desc_t{header, const si_memory_backend_ops_t *backend_ops, uint64_t hbm_budget_bytes}`（无 C++ 指针）；backend 由纯 C 函数表 `si_memory_backend_ops_t` 注入（alloc/free、memory_info、host_alloc/free、h2d/d2h/d2d/memset_device、stream/event）。
+   - 页池：`si_page_pool_create/destroy/alloc/begin_load/begin_spill/acquire/release/release_after/retire/mark_dirty/pin/unpin/poll/in_flight_copies/page_info/page_state/page_ptr/page_generation_table/device_base/stats/busy`；**无** `find_page/choose_victim/set_session_protected`（物理页池不做逻辑页策略）。
+   - 页表：`si_page_table_create/destroy/active_generation/active_buffer_index/active_table/begin_update/set_pte/clear_pte/publish_async/commit_generation/poll/publish_generation/committed_publish_count/stats/busy`。
+   - Segment：`si_segment_pool_*`（create/destroy/alloc/slot_info/slot_state/slot_ptr/begin_load/acquire/release/release_after/retire/pin/unpin/poll/in_flight_copies/device_generation_table/stats/busy）、`si_segment_table_*`（create/destroy/active_generation/active_buffer_index/active_table/begin_update/set_entry/clear_entry/publish_async/commit_generation/poll/committed_publish_count/stats/busy）、`si_device_segment_lookup`、`si_make_segment_entry`。
+   - 纯 helper：`si_device_page_lookup`、`si_make_pte`。
+   - 句柄为外部注册表 token（index+generation，永不解引用）；重复/过期/错 kind destroy 返回 `INVALID_ARGUMENT`；对象 busy/未排空或实例仍有句柄/lease 时 destroy 返回 `BUSY`；所有导出函数 try/catch 隔离；共享库只导出 `si_*`。
+3. **唯一 VramManager 接线**：`MemoryInstance` 持有唯一 `VramManager`（单实例构造守卫）并建 pool 0 `device_arena`；页池/页表/segment 表/adapter HBM slot 均从 pool 0 `alloc_in_pool` 取 lease；禁止绕过 manager 直接 `device_alloc`；设备表清零/代际更新只经 `backend->memset_device`/checked H2D+event（禁止 CPU 直写 device 指针）。
+4. **测试门禁**：`memory/tests/run_tests.sh` 默认跑 plain + ASan/UBSan 两遍（含 `test_page_pool/test_page_table/test_segment_table/test_vram_adapter/test_instance_c_api/test_layout_cpp/test_c_header_c11/test_c_host` + legacy 两测），再跑 `build_memory.sh`（含 `nm -D` `non-si==0` 断言）与 POC `test_state_paging`（191 checks，历史原型，不含已删的 `test_tier_catalog`）。日志见 `docs/reports/memory-core-impl/TEST_LOG.txt`。

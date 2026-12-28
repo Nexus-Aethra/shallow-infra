@@ -1,19 +1,170 @@
-=== memory build_memory.sh (2026-12-28T19:06:56+08:00) ===
-built: /tmp/si-mem-build/libshallow_infra_memory.a
-built: /tmp/si-mem-build/libshallow_infra_memory.so.0.0.0 (soname libshallow_infra_memory.so.0)
-=== shared export check ===
-non-si exported symbols: 0
-si_* exported symbols: 48
-soname:  0x000000000000000e (SONAME)             Library soname: [libshallow_infra_memory.so.0]
-=== memory/tests/run_tests.sh ===
+=== shallow-infra-memory PR #6 review remediation test log (2026-12-28T20:26:50+08:00) ===
+worktree: /home/wpp/si-wt/memory-core-impl
+commit at run: 78eb0ec61250c387d9c87a77c90803ba9346f4f9 (uncommitted remediation on gpu/memory-core-impl)
+
+=== command ===
+bash memory/tests/run_tests.sh   # plain + ASan/UBSan, build_memory.sh (nm export gate), pocs/state_paging/run_tests.sh
+
+=== output ===
+==== suite [plain] flags: <none> ====
 test_vram_manager: OK (59 checks)
 test_vram_residency: OK (55 checks)
-test_page_pool: OK (192 checks)
-test_page_table: OK (118 checks)
-test_segment_table: OK (259 checks)
-test_backing_store: OK (93 checks)
-test_instance_c_api: OK (111 checks)
-test_c_header_c11: OK (C11 header compile)
-=== pocs/state_paging/run_tests.sh ===
+test_page_pool: OK (8372 checks)
+test_page_table: OK (134 checks)
+test_segment_table: OK (1233 checks)
+test_vram_adapter: OK (6274 checks)
+test_instance_c_api: OK (157 checks)
+test_layout_cpp: OK (static_assert layout parity)
+test_c_header_c11: OK (C11 compile + layout static asserts)
+test_c_host: OK (58 checks, pure C11)
+==== suite [asan_ubsan] flags: -fsanitize=address,undefined -fno-omit-frame-pointer -g ====
+test_vram_manager: OK (59 checks)
+test_vram_residency: OK (55 checks)
+test_page_pool: OK (8372 checks)
+test_page_table: OK (134 checks)
+test_segment_table: OK (1233 checks)
+test_vram_adapter: OK (6274 checks)
+test_instance_c_api: OK (157 checks)
+test_layout_cpp: OK (static_assert layout parity)
+test_c_header_c11: OK (C11 compile + layout static asserts)
+test_c_host: OK (58 checks, pure C11)
+==== library build + nm export gate ====
+built: /tmp/si-memory-tests/lib/libshallow_infra_memory.a
+built: /tmp/si-memory-tests/lib/libshallow_infra_memory.so.0.1.0 (soname libshallow_infra_memory.so.0)
+symbols: exported=79 si_*=79 non-si=0
 test_state_paging: OK (191 checks)
-test_tier_catalog: OK (70 checks)
+ALL memory test suites passed (plain + asan_ubsan + export gate + POC)
+
+=== shared library / nm export gate (from /tmp/si-memory-tests/lib) ===
+soname: libshallow_infra_memory.so.0
+exported_defined_total: 79
+si_* exported: 79
+non-si_* exported: 0
+si_* symbols:
+si_device_page_lookup
+si_device_segment_lookup
+si_make_pte
+si_make_segment_entry
+si_memory_abi_version
+si_memory_abi_version_string
+si_memory_fill_header
+si_memory_instance_create
+si_memory_instance_destroy
+si_memory_instance_get
+si_memory_instance_live_handles
+si_memory_library_version
+si_memory_status_string
+si_page_pool_acquire
+si_page_pool_alloc
+si_page_pool_begin_load
+si_page_pool_begin_spill
+si_page_pool_busy
+si_page_pool_create
+si_page_pool_destroy
+si_page_pool_device_base
+si_page_pool_generation_table
+si_page_pool_in_flight_copies
+si_page_pool_mark_dirty
+si_page_pool_page_info
+si_page_pool_page_ptr
+si_page_pool_page_state
+si_page_pool_pin
+si_page_pool_poll
+si_page_pool_release
+si_page_pool_release_after
+si_page_pool_retire
+si_page_pool_stats
+si_page_pool_unpin
+si_page_table_active_buffer_index
+si_page_table_active_generation
+si_page_table_active_table
+si_page_table_begin_update
+si_page_table_clear_pte
+si_page_table_commit_generation
+si_page_table_committed_publish_count
+si_page_table_create
+si_page_table_destroy
+si_page_table_device_buffer
+si_page_table_poll
+si_page_table_publish_async
+si_page_table_publish_generation
+si_page_table_set_pte
+si_page_table_stats
+si_segment_pool_acquire
+si_segment_pool_alloc
+si_segment_pool_begin_load
+si_segment_pool_create
+si_segment_pool_destroy
+si_segment_pool_device_base
+si_segment_pool_generation_table
+si_segment_pool_in_flight_copies
+si_segment_pool_pin
+si_segment_pool_poll
+si_segment_pool_release
+si_segment_pool_release_after
+si_segment_pool_retire
+si_segment_pool_slot_info
+si_segment_pool_slot_ptr
+si_segment_pool_stats
+si_segment_pool_unpin
+si_segment_table_active_buffer_index
+si_segment_table_active_generation
+si_segment_table_active_table
+si_segment_table_begin_update
+si_segment_table_clear_entry
+si_segment_table_commit_generation
+si_segment_table_create
+si_segment_table_destroy
+si_segment_table_device_buffer
+si_segment_table_poll
+si_segment_table_publish_async
+si_segment_table_set_entry
+si_segment_table_stats
+
+=== C11 header compile (standalone, -Werror) ===
+gcc -std=c11 -Wall -Wextra -Werror test_c_header_c11.c: OK (C11 + _Static_assert layout parity with NexusDB vram-engine ABI)
+
+=== file sizes (hard limit 900) ===
+    47 memory/include/shallow_infra/memory/status.hpp
+    54 memory/include/shallow_infra/memory/c_backend.hpp
+    65 memory/tests/fake_backend.hpp
+    65 memory/tests/test_layout_cpp.cpp
+    69 memory/include/shallow_infra/memory/backend.hpp
+    72 memory/src/device_page_table.cpp
+    80 memory/src/c_api_internal.hpp
+    81 memory/include/shallow_infra/memory/instance.hpp
+    84 memory/build_memory.sh
+    85 memory/tests/c_test_backend.hpp
+    85 memory/tests/test_util.hpp
+    94 memory/include/shallow_infra/memory/device_page_table.hpp
+   114 memory/tests/run_tests.sh
+   117 memory/src/c_backend.cpp
+   118 memory/include/shallow_infra/memory/nexusdb_adapter.hpp
+   118 memory/include/shallow_infra/memory/page_types.hpp
+   136 memory/include/shallow_infra/memory/vram_manager.hpp
+   139 memory/tests/test_c_header_c11.c
+   140 memory/src/c_api_manager.cpp
+   175 memory/tests/test_vram_residency.cpp
+   181 memory/src/instance.cpp
+   185 memory/include/shallow_infra/memory/vram_page_pool.hpp
+   192 memory/include/shallow_infra/memory/abi.h
+   198 memory/include/shallow_infra/memory/types.hpp
+   217 memory/tests/test_vram_manager.cpp
+   263 memory/tests/test_page_table.cpp
+   273 memory/tests/mock_backend.hpp
+   274 memory/tests/test_vram_adapter.cpp
+   284 memory/tests/test_c_host.c
+   332 memory/include/shallow_infra/memory/segment_table.hpp
+   341 memory/src/nexusdb_adapter.cpp
+   349 memory/tests/test_instance_c_api.cpp
+   351 memory/tests/test_page_pool.cpp
+   379 memory/tests/test_segment_table.cpp
+   381 memory/include/shallow_infra/memory/c_api.h
+   385 memory/include/shallow_infra/memory/internal/double_buffer_table.hpp
+   398 memory/include/shallow_infra/memory/nexusdb_vram_engine.h
+   455 memory/src/vram_page_pool.cpp
+   561 memory/src/segment_table.cpp
+   594 memory/src/c_api_segment.cpp
+   689 memory/src/c_api_paging.cpp
+   800 memory/src/vram_manager.cpp
+ 10020 total

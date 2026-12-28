@@ -163,42 +163,43 @@ N_c=\left\lfloor \mathrm{budget}_c/\mathrm{page\_bytes}_c\right\rfloor,\quad
 
 ---
 
-### 3.6 NexusDB vram-engine 分层、单一权威与接口边界（2026-12-28 架构决定）
+### 3.6 NexusDB vram-engine 分层、单一权威与 C ABI 边界（2026-12-28 架构决定；PR #6 整改后）
 
-最终分层（单一放置/映射/预算权威 = NexusDB vram-engine；memory 库收敛为 HBM/device adapter）：
+最终分层（**单一逻辑页/三级 tier/放置/驱逐权威 = NexusDB vram-engine（Rust）**；memory 库收敛为 HBM/device adapter）：
 
-- **NexusDB vram-engine**（宿主侧软件虚拟显存引擎，不是 HIP 硬件 VMM）：统一虚拟页表/逻辑页与 HBM↔Host RAM↔NexusDB page store 三级 tier manager；UlaCache 式跨层页关联 / lease / generation / COW / savepoint / 驱逐策略；并用统一 `ResidencyCatalog/ObjectDesc` 管理所有对象类别（见 §3.7）。
-- **shallow-infra-memory**（本库，只执行）：`IMemoryBackend` 原始 alloc/H2D/D2H/event/device ptr + `VramPagePool`（HBM 物理页）+ `DevicePageTable`/`SegmentTable`（active PTE / segment 发布）+ C ABI v0。**不**实现持久化/WAL/前缀缓存/文件页存储/驱逐策略，也**不**保留第二套 VramManager 权威（旧 `VramManager` 仅兼容保留，新路径逻辑页权威唯一归 NexusDB vram-engine）。
-- **接口边界**：`ITierStore`（`tier_store.hpp`，由 vram-engine 实现：统一虚拟页表/三级 tier/lease/COW/savepoint/驱逐策略）；`IPageBackingStore`（`page_backing_store.hpp`，第二步冷层契约，由 NexusDB storage engine/shallow-infra-store 适配器实现）；`ResidencyCatalog/ObjectDesc`（`residency_catalog.hpp`）。热路径（每 token GPU kernel）只读 device 指针（`VramPagePool::deviceBase`/device generation table、`DevicePageTable::activeTable + activeGeneration`），**禁止 per-token SQL / JSON / Vec 反序列化 / WAL fsync / ITierStore 调用**。
+- **NexusDB vram-engine**（Rust，PR #78，`src/vram_engine/`，C ABI `include/nexusdb_vram_engine.h`，`si_vram_*`）：统一虚拟页表/逻辑页、HBM↔Host RAM↔NexusDB page store 三级 tier manager、UlaCache 式跨层页关联 / lease / generation / COW / savepoint / 驱逐策略、配额，以及统一 `ResidencyCatalog/ObjectDesc`（见 §3.7）。**它是唯一权威**，向下只经纯 C 可注入 vtable `si_vram_backend_ops_t`（`allocate/deallocate/read_slot/write_slot/begin_copy/poll_fence`）调用设备侧槽操作。
+- **shallow-infra-memory**（C++，本库，只执行）：`IMemoryBackend` 原始 alloc/H2D/D2H/memset_device/event/device ptr + `VramPagePool`（**纯物理匿名 HBM 页池**，含页代际但不含 PageKey/findPage/LRU/驱逐/session 保护集）+ `DevicePageTable`/`SegmentTable`（active device PTE / segment 双缓冲发布）+ 唯一 `MemoryInstance`/`VramManager` 物理账本（pool 0 单一 Arena lease）+ **薄 `VramBackendAdapter`** 实现 `si_vram_backend_ops_t` + 纯 C ABI v0.1.0（`si_memory_*`/`si_page_pool_*`/`si_page_table_*`/`si_segment_*`）。
+- **删除第二套权威**：旧 `tier_store.hpp`（`ITierStore`）、`page_backing_store.hpp`（`IPageBackingStore`）、`residency_catalog.hpp`（`IResidencyCatalog`）已从本库删除；这些概念/接口的唯一实现与 C ABI 在 NexusDB vram-engine 侧（`si_vram_engine_*` / `si_vram_catalog_*` / `si_vram_*desc`）。本库仅原样 vendored `nexusdb_vram_engine.h` 并以静态断言对齐 `Pte`/kind/flags/tier/`si_vram_backend_ops_t`/`TierPlacement`/`ObjectDesc` 布局（`docs/design/09` §1/§6）。
+- **接口与调用边界**：控制面（token 边界/预取/驱逐决策）由 NexusDB vram-engine 经 `si_vram_*` 驱动；本库 `VramPagePool` 无 FREE 页时直接失败，不自行驱逐。`VramPagePool`/`DevicePageTable`/`SegmentTable` 的物理显存全部来自唯一 `VramManager` pool 0 的 lease（禁止绕过 manager 直接 `device_alloc`）；设备表清零/代际更新一律经 `backend->memset_device` / checked H2D + event，**禁止 CPU 直写 device 指针**。热路径（每 token GPU kernel）只读 device 指针（`VramPagePool::deviceBase()`/`deviceGenerationTable()`、`DevicePageTable::activeTable()+activeGeneration()`），**禁止 per-token SQL / JSON / Vec 反序列化 / WAL fsync / `si_vram_*` 控制调用**。
 
-**Host RAM tier 与 `ulimit -l`（约 8 MiB）**：大 RAM backing 用 pageable backing / page cache，禁止整块 `mlock`；仅保留小 pinned staging ring（默认预算 4 MiB < 8 MiB，如 64 KiB × 64 槽）做 H2D/D2H bounce copy；GTT 作为待验证备选。跨层页表/双缓冲 generation/fence/失败模式沿用 §4/§5：HBM 页代际 ABA 校验、dirty 必须 `beginSpill→poll→retire(fence)→poll`、未映射/陈旧 fail-closed。
+**Host RAM tier 与 `ulimit -l`（约 8 MiB）**：大 RAM backing 用 pageable backing / page cache（由 NexusDB vram-engine 经 adapter `host_alloc(pageable)` 管理），禁止整块 `mlock`；仅保留小 pinned staging ring（默认预算 4 MiB < 8 MiB）做 H2D/D2H bounce copy；GTT 作为待验证备选。跨层页表/双缓冲 generation/fence/失败模式沿用 §4/§5：HBM 页代际 ABA 校验、`event_query<0` fail-closed、未映射/陈旧 fail-closed。
 
-**实施分期**：第一阶段只打通 HBM↔host RAM（两/三级中的显存-内存路径）+ descriptor/catalog（原型见 `pocs/state_paging/tests/test_tier_catalog.cpp`），配 HBM 物理层/设备 PTE 与 C ABI v0，不做 NVMe 热路径/per-token 调度；第二阶段用 `IPageBackingStore` 接 NexusDB storage engine 冷页/小数据按需存档，写入/驱逐在 token 边界批量完成。
+**实施分期**：第一阶段打通 HBM↔host RAM adapter（`VramBackendAdapter` + `si_vram_backend_ops_t`）+ HBM 物理层/设备 PTE/segment 与 ABI v0.1.0，不做 NVMe 热路径/per-token 调度；第二阶段由 NexusDB vram-engine 接 NexusDB page store（Store tier）冷页按需存档，写入/驱逐在 token 边界批量完成。
 
-### 3.7 统一 `ResidencyCatalog / ObjectDesc`（`residency_catalog.hpp`）
+### 3.7 统一 `ResidencyCatalog / ObjectDesc`（权威位于 NexusDB vram-engine）
+
+对象类别/映射/策略/tier 与 `ObjectDesc`（`object_id/session_id/layer/expert`、`object_class`、`mapping_kind`、`policy` 位、`quant`、`alignment/element_bytes/logical_bytes`、`generation`、`ulacache_group`、`tier_mask`、`hbm/host_ram/store` 三个 `TierPlacement`）的权威定义与实现均在 **NexusDB vram-engine**（`si_vram_object_desc_t` / `si_vram_tier_placement_t`，见 vendored `nexusdb_vram_engine.h` 与 `si_vram_*` ABI）。本库不再定义 C++ `TierPlacement`/`ObjectDesc`/`IResidencyCatalog` 副本；仅以静态断言校验布局一致（`TierPlacement` 32B、`ObjectDesc` 168B、`si_pte_t`↔`si_vram_pte_t`、kind/flags/tier 数值）。
 
 | ObjectClass | 对象 | MappingKind | 默认 policy | tier |
 |---|---|---|---|---|
-| `ModelParamResident` | 非专家参数（启动/换模型由 NexusDB 从 NVMe/extents/page store 迁入 RAM/HBM；固定常驻区用 extent/region 映射，不是每 token 虚拟页） | `ExtentMap` | `pinned` | HBM（可选 host RAM 后备/大表 mmap） |
-| `ExpertParam` | 专家块（专家块/quant 对齐粗粒度段） | `SegmentTable` | `segment_prefetch` | HBM + RAM（冷源 NexusDB storage/page cache） |
+| `ModelParamResident` | 非专家参数（NexusDB 从 NVMe/extents/page store 迁入 RAM/HBM；固定常驻区 extent/region 映射） | `ExtentMap` | `pinned` | HBM（可选 RAM 后备） |
+| `ExpertParam` | 专家块（quant 对齐粗粒度段） | `SegmentTable` | `segment_prefetch` | HBM + RAM（冷源 NexusDB page store） |
 | `RuntimeState` | KV / GDN / indexer / MTP 虚拟页（per-session/layer） | `PageTable` | `page_lru + UlaCacheLinked`（可 `persistent`） | HBM ↔ RAM ↔ NVMe |
-| `LookupTable` | PLE 等大查找表（沿用 PLE crate 思路） | `HostMmap` | `host_mmap_cached`（+`UlaCacheLinked`） | host mmap/page cache/CPU lookup，不强制整表 HBM |
-
-`ObjectDesc` 字段：`object_id/session_id/layer/expert`、`object_class`、`mapping_kind`、`policy` 位（pinned/segment_prefetch/page_lru/persistent/UlaCacheLinked/host_mmap_cached）、`quant`、`alignment/element_bytes/logical_bytes`、`generation`、`ulacache_group`、`tier_mask`、`hbm/host_ram/store` 三个 `TierPlacement`。纯函数 `objectDescCoherent()` 校验 class↔mapping↔policy↔tier 一致性；`IResidencyCatalog`（vram-engine 实现）提供 register/update/lookup/find/remove/planResidency/quota/stats，仅控制面/边界调用。
+| `LookupTable` | PLE 等大查找表 | `HostMmap` | `host_mmap_cached`（+`UlaCacheLinked`） | host mmap/page cache/CPU lookup，不强制整表 HBM |
 
 ## 4. 新组件契约（命名与语义以已落地 POC 为冻结基准）
 
 > POC 命名空间 **`si::state_paging`**（`pocs/state_paging/include/si_state_paging/`）；产品化迁入 `memory/` 后可保留或改 `si::memory::paging`（`05` §10.4），但类名/字段/方法语义不得静默变更。POC 是独立原型；与生产 `VramManager` 的接线结论见 §4.1，兼容/ABI/单实例/Clevis 要求见 §4.6。
 
-### 4.1 与 `memory::VramManager` 的关系（明确结论）
+### 4.1 与 `memory::VramManager` / NexusDB vram-engine 的关系（整改后结论）
 
-**结论：产品形态下 `VramPagePool` 不新做生产物理分配、不替换 `VramManager`；它是 `VramManager` 已规划 class 池之上的页级策略层（页元数据 + 七/八态状态机 + LRU/保护集 + 代际 + 发布控制面），物理页来自进程唯一 `VramManager`（§4.6.2）。POC 现状用 `IMemoryBackend::device_alloc` 自持连续 arena 是**零依赖 CPU 原型隔离形态**，不是产品形态。**
+**结论：逻辑页/放置/驱逐策略的唯一权威是 NexusDB vram-engine（Rust）。本库 `VramPagePool` 只是纯物理匿名 HBM 页池（无 PageKey/LRU/驱逐/session 保护策略）；物理页来自进程唯一 `MemoryInstance` 持有的唯一 `VramManager` pool 0 lease。POC `si::state_paging` 仅保留为历史原型，不再作为产品权威。**
 
-1. 唯一物理分配点是冻结规则（VMM §1 规则 1）：生产中 KV class 直接绑定既有 `w4_kv_L*` FixedSlot 池、逐页 `alloc_slot`（`page_manager.cpp:180-191` 已是该模式）；Indexer/GDN 新页池由 `buildVramBudgetPlan` 规划新 FixedSlot/Arena 池后把 `pool_base/num_pages/page_bytes` 注入 `VramPagePool`，每页一个 lease（或一个 Arena lease 内定长子分配）。
-2. `VramManager` 继续做物理 arena/FixedSlot、账本、refcount、fence retire、generation 计数、`Stats` 与 event 后端；页池只补充 `PageKey`、LRU、保护集、页级 refcount、in-flight 发布等策略元数据，所有迁移/回收调用复用 `begin_load/begin_spill/poll_transitions/release_after/poll_reap`（`vram_manager.cpp:441-610`）。
-3. 分配器与淘汰策略分离（VMM §1 规则 4）：`VramManager` 管物理池，`VramPagePool`/engine 策略层管准入、LRU、保护集、预取。
-4. **POC 对接方式（落地适配，不改机制代码）**：POC `init(cfg, IMemoryBackend*, copy_stream, err)` 只依赖抽象后端（`vram_page_pool.hpp:85-86`）；产品化时注入一个由唯一 `VramManager` 支撑的后端/池句柄适配——Arena 模式把 `device_alloc(bytes)` 映射为一次性 `alloc(PoolSpec{Arena})` lease、`device_free` 映射 `release_after`；FixedSlot 模式新增 pool-handle 注入构造，逐页 `alloc_slot`。页状态机、代际数组、淘汰与表发布代码保持不变。
-5. 不得创建第二套 HIP event 池：`DevicePageTable`/`VramPagePool` 经同一 `IMemoryBackend`（`VramManager::backend()`）取 event；engine 旧 `ICopyBackend`（`kv_page_store.hpp:49-99`，其 VramManager 注入构造在 `:104-110`）仅服务未迁移旧路径，阶段 3 末收敛（`04` 跟踪）。
+1. 唯一物理分配点：`MemoryInstance::create` 建立单一 Arena 池 `device_arena`；`VramPagePool`/`DevicePageTable`/`SegmentTable` 与 `VramBackendAdapter` 的 HBM slot 全部从 pool 0 `alloc_in_pool` 取对齐 lease，禁止绕过 `VramManager` 直接 `device_alloc`。
+2. `VramManager` 只做物理 arena/lease/refcount/fence retire/generation/Stats 与单实例守卫（构造即占计数，第二实例抛 `std::logic_error`）；不承载逻辑页身份或驱逐策略。
+3. 分配/放置/淘汰/预取由 NexusDB vram-engine 经 `si_vram_*` 决策，经 `VramBackendAdapter` 执行 HBM↔HostRam 的 slot alloc/free、read/write_slot 同步控制面拷贝与 `begin_copy/poll_fence` 异步拷贝；`VramPagePool` 的物理页无 FREE 时返回失败，绝不自行偷页/驱逐。
+4. 设备表发布链：`DevicePageTable`/`SegmentTable` 双缓冲 + `publishAsync`（event_create→h2d→event_record）+ `commitGeneration(compute_fence)`，表初始化/清零一律经 `backend->memset_device`，generation 递增经 checked 4B H2D；任何 CPU 直写 device 指针被禁止（测试用 `PROT_NONE` guard 验证）。
+5. 不得创建第二套 event 池：所有组件经同一 `IMemoryBackend` 与 copy stream 取/建 event；自有 copy event 由对象在完成/失败/shutdown 时销毁（计入 `owned_events`/`events_live`）。
 
 ### 4.2 标识与 POD（`page_types.hpp`）
 

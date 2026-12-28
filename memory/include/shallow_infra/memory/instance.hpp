@@ -1,37 +1,46 @@
-// shallow-infra-memory — MemoryInstance: process-wide single-instance
-// ownership contract for the memory core.
+// shallow-infra-memory — MemoryInstance: process-wide single-instance ownership
+// root for the HBM / device adapter.
 //
-// Contract (docs/design/09_MEMORY_CORE_ABI_V0.md §4):
-//   * exactly ONE MemoryInstance exists per process; it owns the HBM/device
-//     adapter binding (IMemoryBackend), an optional logical-page authority
-//     boundary (IPageBackingStore / ITierStore implemented OUTSIDE this
-//     library — by NexusDB vram-engine for logical pages/RAM tier and by the
-//     NexusDB storage adapter for the cold tier), and child-handle accounting;
-//   * single logical-page authority: NexusDB vram-engine owns the unified
-//     virtual page table / leases / COW / eviction policy.  The legacy
-//     VramManager exposed by manager() is kept ONLY for source compatibility
-//     with the existing engine/tests while the ABI v0 path migrates; it is
-//     NOT a second authority and new code must not create leases in it;
-//   * create() fails while an instance exists (the existing instance is
-//     untouched); destroy() fails while child handles (C ABI page pools,
-//     page tables, segment pools/tables, or any C++ handle registered via
-//     addHandle()) remain alive;
-//   * handles are owned by the instance; every handle has exactly one
-//     destroy call mirroring its create call (no refcounted copies);
-//   * the hot-path device pointers (VramPagePool::deviceBase/pagePtr,
-//     DevicePageTable::activeTable, device generation table) stay direct
-//     device pointers and never call back into the instance, the tier store
-//     or the backing store per token.
+// Contract (docs/design/09_MEMORY_CORE_ABI_V0.md):
+//   * exactly ONE MemoryInstance exists per process.  It OWNS the single
+//     VramManager (the only HBM ledger; constructing a second VramManager
+//     throws std::logic_error) and the IMemoryBackend binding;
+//   * create() initialises the VramManager with one Arena pool
+//     ("device_arena", pool 0) sized by `hbm_budget_bytes` (0 = backend
+//     memory_info().free_bytes).  Every VramPagePool, DevicePageTable,
+//     SegmentSlotPool, SegmentTable and the NexusDB backend adapter carves
+//     its device memory from that pool via one VramManager lease — nothing
+//     calls backend->device_alloc directly;
+//   * create() fails ALREADY_EXISTS while an instance exists; destroy() fails
+//     BUSY while child handles or VramManager leases remain;
+//   * child handles are opaque process-stable TOKENS (index+generation) kept
+//     in an external registry owned by the instance — a token is NEVER
+//     dereferenced, so double-destroy / stale handles are rejected with
+//     INVALID_ARGUMENT instead of a heap-use-after-free;
+//   * the logical-page authority is the NexusDB vram-engine (Rust C ABI
+//     include/nexusdb_vram_engine.h), NOT this library.  MemoryInstance binds
+//     only HBM/device resources.
+//   * threading: create/destroy/handle registry are internally synchronized;
+//     handle payload operations are single-owner (not re-entrant).  Callers
+//     must not race an operation on a handle with its destroy.
 #pragma once
 
-#include "page_backing_store.hpp"
+#include "backend.hpp"
+#include "status.hpp"
 #include "vram_manager.hpp"
 
-#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace si::memory {
+
+enum class HandleKind : uint32_t {
+    PagePool = 1,
+    PageTable = 2,
+    SegmentPool = 3,
+    SegmentTable = 4,
+};
 
 class MemoryInstance {
 public:
@@ -40,34 +49,33 @@ public:
     MemoryInstance(const MemoryInstance &) = delete;
     MemoryInstance & operator=(const MemoryInstance &) = delete;
 
-    // Create the process-wide instance.  Fails with "instance already exists"
-    // if one is alive.  `backing` is optional and borrowed (caller owns it).
-    bool create(IMemoryBackend * backend, IPageBackingStore * backing = nullptr,
-                std::string * err = nullptr);
-    // Destroy the instance.  Fails while live handles remain (BUSY).
-    bool destroy(std::string * err = nullptr);
-    bool created() const { return created_.load(); }
+    // Create the process-wide instance and initialise its single VramManager
+    // (one "device_arena" pool).  hbm_budget_bytes == 0 -> memory_info.free_bytes.
+    MemoryStatus create(IMemoryBackend * backend, size_t hbm_budget_bytes = 0,
+                        std::string * err = nullptr);
+    // Destroy the instance.  BUSY while live handles or manager leases remain.
+    MemoryStatus destroy(std::string * err = nullptr);
+    bool created() const;
 
-    IMemoryBackend * backend() const { return backend_; }
-    IPageBackingStore * backingStore() const { return backing_; }
-    VramManager & manager() { return manager_; }
-    const VramManager & manager() const { return manager_; }
+    IMemoryBackend * backend() const;
+    VramManager & manager();
+    const VramManager & manager() const;
+    size_t hbmBudgetBytes() const;
 
-    // Child handle accounting for the C ABI (and any C++ owner that wants
-    // the same destroy guard).
-    void addHandle() { handles_.fetch_add(1); }
-    void removeHandle() { handles_.fetch_sub(1); }
-    uint32_t liveHandles() const { return handles_.load(); }
+    // ---- external handle registry (opaque index+generation tokens) --------
+    // Returns 0 on failure (out of slots).  The token is not a pointer.
+    uint64_t addHandle(void * ptr, HandleKind kind);
+    // Borrowed pointer for a live token of the right kind, else nullptr.
+    void * lookupHandle(uint64_t handle, HandleKind kind) const;
+    // Atomically removes a live token; *out_ptr receives the payload to free.
+    bool removeHandle(uint64_t handle, HandleKind kind, void ** out_ptr);
+    uint32_t liveHandles() const;
 
 private:
-    MemoryInstance() = default;
-    ~MemoryInstance() = default;
-
-    std::atomic<bool> created_{false};
-    IMemoryBackend * backend_ = nullptr;
-    IPageBackingStore * backing_ = nullptr;
-    VramManager manager_;
-    std::atomic<uint32_t> handles_{0};
+    MemoryInstance();
+    ~MemoryInstance();
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace si::memory

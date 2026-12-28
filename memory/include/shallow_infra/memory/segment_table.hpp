@@ -29,12 +29,18 @@
 //     granularity, lifetimes and eviction rules; they must not share page
 //     semantics or types.
 //
-// Depends only on IMemoryBackend; no HIP headers and no model constants.
-// Geometry (slot count / slot bytes / expert count / layer) arrives at runtime.
+// Physical memory is carved from the process-wide single VramManager (pool 0
+// lease) — never backend->device_alloc directly; device buffers are zeroed
+// through backend->memset_device; async copies create their event BEFORE the
+// copy and record it AFTER; event_query()<0 is counted and fails closed.
+// Depends only on IMemoryBackend + VramManager; no HIP headers and no model
+// constants.  Geometry arrives at runtime.
 #pragma once
 
 #include "backend.hpp"
 #include "internal/double_buffer_table.hpp"
+#include "status.hpp"
+#include "vram_manager.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -151,8 +157,10 @@ struct SegmentPoolStats {
     uint64_t generation_bumps = 0;
     uint64_t load_calls = 0;
     uint64_t retire_calls = 0;
+    uint64_t copy_failures = 0;  // h2d / memset_device failed
+    uint64_t event_errors = 0;   // event_create/record/query failed
 
-    size_t live_bytes = 0;     // arena + device generation array
+    size_t live_bytes = 0;     // arena + device generation array lease bytes
     uint32_t owned_events = 0; // pool-created in-flight copy events
 };
 
@@ -169,10 +177,11 @@ public:
     SegmentSlotPool(const SegmentSlotPool &) = delete;
     SegmentSlotPool & operator=(const SegmentSlotPool &) = delete;
 
-    // Allocate the contiguous arena and the device generation array through
-    // IMemoryBackend.  Returns false + *err on validation/allocation failure.
-    bool init(const SegmentPoolConfig & cfg, IMemoryBackend * backend,
-              void * copy_stream, std::string * err);
+    // Allocate the arena + generation array as one lease from `mgr`
+    // (pool 0) and zero the generation table through backend->memset_device.
+    MemoryStatus init(const SegmentPoolConfig & cfg, VramManager * mgr,
+                      IMemoryBackend * backend, void * copy_stream,
+                      std::string * err);
     // Release owned copy events and both device allocations.  Caller-owned
     // fences are NOT destroyed here.
     void shutdown();
@@ -209,8 +218,12 @@ public:
     bool unpin(uint32_t slot);
 
     // Complete LOADING -> Ready and Evicting -> Free for slots whose owned
-    // copy event / caller fence is ready.  Returns the number of transitions.
-    size_t poll();
+    // copy event / caller fence is ready; event_query()<0 is counted and
+    // fails closed (Loading -> Reserved, Evicting stays Evicting).  Returns
+    // the number of transitions; *out_errors receives event errors observed.
+    uint32_t poll(uint32_t * out_errors = nullptr);
+    // Destroy guard: any slot not FREE or any owned event/fence pending.
+    bool busy() const;
     // Slots with an owned copy event still in flight (or in Loading state).
     uint32_t inFlightCopies() const;
 
@@ -232,11 +245,13 @@ private:
         void * fence = nullptr;     // caller-owned fence (Evicting)
     };
 
-    void setGeneration(uint32_t slot, uint32_t generation);
-    void resetSlotForAlloc(uint32_t slot);
+    bool publishGeneration(uint32_t slot, uint32_t generation);
+    bool resetSlotForAlloc(uint32_t slot);
     void releaseOwnedEvent(Slot & s);
-    bool eventReady(void * ev) const;
+    void resetState();
 
+    VramManager * mgr_ = nullptr;
+    uint64_t lease_id_ = 0;
     IMemoryBackend * backend_ = nullptr;
     void * copy_stream_ = nullptr;
     void * arena_ = nullptr;
@@ -246,6 +261,9 @@ private:
     uint32_t num_slots_ = 0;
     size_t slot_bytes_ = 0;
     size_t arena_bytes_ = 0;
+    size_t arena_span_ = 0;
+    size_t gen_bytes_ = 0;
+    size_t lease_bytes_ = 0;
     uint64_t clock_ = 1;
     SegmentPoolStats stats_;
 };
@@ -268,8 +286,9 @@ public:
     SegmentTable(const SegmentTable &) = delete;
     SegmentTable & operator=(const SegmentTable &) = delete;
 
-    bool init(const SegmentTableConfig & cfg, IMemoryBackend * backend,
-              void * copy_stream, std::string * err);
+    MemoryStatus init(const SegmentTableConfig & cfg, VramManager * mgr,
+                      IMemoryBackend * backend, void * copy_stream,
+                      std::string * err);
     void shutdown();
     bool initialized() const { return core_.initialized(); }
 
@@ -291,12 +310,13 @@ public:
     bool clearEntry(uint32_t expert_id);
     bool publishAsync(void ** out_event = nullptr, std::string * err = nullptr);
     bool commitGeneration(void * compute_fence_event, std::string * err = nullptr);
-    bool poll() { return core_.poll(); }
+    bool poll(uint32_t * out_errors = nullptr) { return core_.poll(out_errors); }
 
     // ---- state / introspection --------------------------------------------
     bool uploadInFlight() const { return core_.uploadInFlight(); }
     void * uploadEvent() const { return core_.uploadEvent(); }
     bool pendingCommit() const { return core_.pendingCommit(); }
+    bool busy() const { return core_.busy(); }
     uint32_t publishGeneration() const { return core_.publishGeneration(); }
     uint32_t committedPublishCount() const { return core_.committedPublishCount(); }
     bool hostEntry(uint32_t buffer, uint32_t expert_id, SegmentEntry * out) const {

@@ -1,23 +1,19 @@
-// shallow-infra-memory — VramManager host-side core.
-//
-// Pure C++17, model-agnostic and backend-agnostic: physical memory comes only
-// through the injected IMemoryBackend (implemented by a backend plugin such
-// as gfx906_memory.cpp, or a fake backend in CPU tests).
-//
+// shallow-infra-memory — VramManager host-side core (physical HBM ledger only).
 // Responsibilities (see shallow_infra/memory/vram_manager.hpp and
-// docs/GPU_VRAM_MANAGER_20261227.md):
-//   * own the declared pools (Arena / FixedSlot), quotas and bookkeeping;
+// docs/GPU_VRAM_MANAGER_20261227.md): own the declared pools (Arena /
+// FixedSlot), quotas and bookkeeping;
 //   * hand out leases carrying owner/purpose/session/layer/block/expert tags,
 //     generation and residency state;
 //   * pin / refcount / deferred-retire (fence-bound) lifetime;
 //   * residency state machine + migration tickets (begin_load / begin_spill /
 //     poll_transitions / commit_speculative / rollback_speculative);
-//   * host-side stats.  No per-token work: every method is a control-plane
-//     call made at startup, session create, page alloc or expert load.
+//   * host-side stats (control-plane only; no per-token work).
 #include "shallow_infra/memory/vram_manager.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <stdexcept>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -200,8 +196,32 @@ struct VramManager::Impl {
     }
 };
 
-VramManager::VramManager() : impl_(new Impl()) {}
-VramManager::~VramManager() { delete impl_; }
+// Single-instance guard: one live VramManager per process (MemoryInstance is
+// the only owner in the production path).  A second construction throws
+// std::logic_error (fail-fast) instead of silently creating a second ledger.
+namespace {
+std::atomic<int> g_live_managers{0};
+}  // namespace
+
+VramManager::VramManager() : impl_(new Impl()) {
+    if (g_live_managers.fetch_add(1) != 0) {
+        g_live_managers.fetch_sub(1);
+        delete impl_;
+        impl_ = nullptr;
+        throw std::logic_error(
+            "VramManager: single instance per process already exists");
+    }
+}
+VramManager::~VramManager() {
+    if (impl_) {
+        delete impl_;
+        impl_ = nullptr;
+        g_live_managers.fetch_sub(1);
+    }
+}
+uint32_t VramManager::live_count() {
+    return static_cast<uint32_t>(g_live_managers.load());
+}
 
 bool VramManager::init(const BudgetPlan & plan, IMemoryBackend * backend, std::string * err) {
     auto fail = [&](const std::string & msg) {
@@ -475,6 +495,21 @@ size_t VramManager::poll_reap(const std::function<bool(uint64_t)> & event_ready)
         }
     }
     return reap.size();
+}
+
+bool VramManager::release_now(uint64_t lease_id) {
+    if (!impl_->initialized) return false;
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return false;
+    LeaseRec & rec = it->second;
+    if (!rec.live || rec.pinned || rec.refcount > 1) return false;
+    if (rec.info.state == ResidencyState::Active) return false;
+    if (rec.has_pending) return false;
+    ++impl_->release_calls;
+    rec.refcount = 0;
+    LeaseRec copy = rec;
+    impl_->free_resources_locked(copy);
+    return true;
 }
 
 size_t VramManager::reap_all() {

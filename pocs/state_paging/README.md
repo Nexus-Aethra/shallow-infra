@@ -88,3 +88,17 @@ physical layer / active device PTE prototype used by the device adapter
   stale PTE fail-closed → republish).
 - Phase 1 scope: HBM↔host RAM path + descriptors/catalog only; no NVMe hot
   path, no per-token SQL/JSON/Vec/WAL fsync, no per-token ITierStore calls.
+
+> **Status after PR #6 review remediation (2026-12-28)**: this directory is
+> kept ONLY as the historical Stage-3 prototype (`si::state_paging`, 191
+> checks).  It is **not** the production authority and its `PageKey` / LRU
+> eviction / session-protection policy must not be ported back into
+> `memory/`.  Production `shallow-infra-memory` is a physical-only HBM/device
+> adapter: logical pages / 3-tier placement / eviction / catalog authority
+> belongs to **NexusDB vram-engine (Rust, PR #78, `nexusdb_vram_engine.h`
+> `si_vram_*`)**, and the C++ library implements only the injectable
+> `si_vram_backend_ops_t` device adapter plus physical page/PTE/segment
+> tables and the pure C ABI v0.1.0 (see `docs/design/09_MEMORY_CORE_ABI_V0.md`).
+> The old `tests/test_tier_catalog.cpp` prototype was removed together with
+> the duplicate C++ `tier_store.hpp` / `page_backing_store.hpp` /
+> `residency_catalog.hpp` headers.

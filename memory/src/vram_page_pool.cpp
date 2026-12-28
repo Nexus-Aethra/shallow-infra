@@ -1,81 +1,125 @@
 // VramPagePool implementation — see include/shallow_infra/memory/vram_page_pool.hpp.
+//
+// Physical-only HBM page pool: no PageKey authority, no LRU/victim policy.
 #include "shallow_infra/memory/vram_page_pool.hpp"
 
-#include <algorithm>
-#include <cstring>
+#include <limits>
 
 namespace si::memory {
 
+namespace {
+
+constexpr uint32_t kDefaultAlignment = 256;
+
+bool isPowerOfTwo(size_t v) { return v != 0 && (v & (v - 1)) == 0; }
+
+bool alignUp(size_t v, size_t a, size_t * out) {
+    if (!isPowerOfTwo(a)) return false;
+    if (v > std::numeric_limits<size_t>::max() - (a - 1)) return false;
+    *out = (v + a - 1) / a * a;
+    return true;
+}
+
+}  // namespace
+
 VramPagePool::~VramPagePool() { shutdown(); }
 
-bool VramPagePool::init(const PagePoolConfig & cfg, IMemoryBackend * backend,
-                        void * copy_stream, std::string * err) {
-    auto fail = [&](const std::string & m) {
-        if (err) *err = "VramPagePool::init: " + m;
-        return false;
+MemoryStatus VramPagePool::init(const PagePoolConfig & cfg, VramManager * mgr,
+                                IMemoryBackend * backend, void * copy_stream,
+                                std::string * err) {
+    auto fail = [&](MemoryStatus st, const char * msg) {
+        if (err) *err = std::string("VramPagePool::init: ") + msg;
+        return st;
     };
-    if (backend_ != nullptr) return fail("already initialized");
-    if (!backend) return fail("null backend");
-    if (cfg.num_pages == 0) return fail("num_pages must be > 0");
-    if (cfg.page_bytes == 0) return fail("page_bytes must be > 0");
+    if (initialized()) return fail(MemoryStatus::AlreadyExists, "already initialized");
+    if (!mgr || !backend) return fail(MemoryStatus::InvalidArgument, "null manager/backend");
+    if (!mgr->initialized()) return fail(MemoryStatus::NotInitialized, "VramManager not initialized");
+    if (cfg.num_pages == 0) return fail(MemoryStatus::InvalidArgument, "num_pages must be > 0");
+    if (cfg.page_bytes == 0) return fail(MemoryStatus::InvalidArgument, "page_bytes must be > 0");
+    const size_t alignment = cfg.alignment ? cfg.alignment : kDefaultAlignment;
+    if (!isPowerOfTwo(alignment))
+        return fail(MemoryStatus::InvalidArgument, "alignment must be a power of two");
+    if (cfg.page_bytes % alignment != 0)
+        return fail(MemoryStatus::InvalidArgument, "page_bytes must be a multiple of alignment");
+    if (cfg.page_bytes > std::numeric_limits<size_t>::max() / cfg.num_pages)
+        return fail(MemoryStatus::InvalidArgument, "num_pages * page_bytes overflows");
+    const size_t arena_bytes = static_cast<size_t>(cfg.num_pages) * cfg.page_bytes;
+    const size_t gen_bytes = static_cast<size_t>(cfg.num_pages) * sizeof(uint32_t);
+    size_t arena_span = 0;
+    if (!alignUp(arena_bytes, alignment, &arena_span))
+        return fail(MemoryStatus::InvalidArgument, "arena size overflow");
+    if (arena_span > std::numeric_limits<size_t>::max() - gen_bytes)
+        return fail(MemoryStatus::InvalidArgument, "arena + generation table overflows");
+    const size_t total = arena_span + gen_bytes;
 
-    const size_t align = cfg.alignment ? cfg.alignment : 256;
-    if (cfg.page_bytes % align != 0)
-        return fail("page_bytes must be a multiple of alignment");
-
-    arena_bytes_ = static_cast<size_t>(cfg.num_pages) * cfg.page_bytes;
-    void * arena = backend->device_alloc(arena_bytes_);
-    if (!arena) return fail("device_alloc arena failed");
-    uint32_t * gen = static_cast<uint32_t *>(backend->device_alloc(
-        static_cast<size_t>(cfg.num_pages) * sizeof(uint32_t)));
-    if (!gen) {
-        backend->device_free(arena, arena_bytes_);
-        return fail("device_alloc generation table failed");
+    // Single ledger: carve one lease from the instance-held VramManager pool 0.
+    const uint64_t lease = mgr->alloc_in_pool(0, Owner::PageManager,
+                                               Purpose::KVCachePages, 0, total,
+                                               alignment);
+    if (lease == 0) return fail(MemoryStatus::AllocFailed, "VramManager arena lease failed");
+    Lease info;
+    if (!mgr->lease_info(lease, &info) || info.ptr == nullptr) {
+        mgr->release_now(lease);
+        return fail(MemoryStatus::Internal, "lease info unavailable");
     }
 
+    auto * base = static_cast<uint8_t *>(info.ptr);
+    void * gen = base + arena_span;
+    if (!backend->memset_device(gen, 0, gen_bytes, copy_stream)) {
+        mgr->release_now(lease);
+        return fail(MemoryStatus::AllocFailed, "generation table memset_device failed");
+    }
+
+    mgr_ = mgr;
+    lease_id_ = lease;
     backend_ = backend;
     copy_stream_ = copy_stream;
-    arena_ = arena;
-    gen_dev_ = gen;
+    arena_ = base;
+    gen_dev_ = static_cast<uint32_t *>(gen);
+    gen_host_.assign(cfg.num_pages, 0);
     num_pages_ = cfg.num_pages;
     page_bytes_ = cfg.page_bytes;
-    gen_host_.assign(num_pages_, 0);
-    std::memset(gen_dev_, 0, static_cast<size_t>(num_pages_) * sizeof(uint32_t));
-    slots_.assign(num_pages_, Slot{});
-    protected_sessions_.clear();
+    arena_span_ = arena_span;
+    gen_bytes_ = gen_bytes;
+    lease_bytes_ = total;
+    slots_.assign(cfg.num_pages, Slot{});
     stats_ = PagePoolStats{};
-    stats_.free_pages = num_pages_;
-    clock_ = 1;
-    return true;
+    stats_.free_pages = cfg.num_pages;
+    stats_.live_bytes = total;
+    if (err) err->clear();
+    return MemoryStatus::Ok;
+}
+
+void VramPagePool::resetState() {
+    arena_ = nullptr;
+    gen_dev_ = nullptr;
+    gen_host_.clear();
+    num_pages_ = 0;
+    page_bytes_ = 0;
+    arena_span_ = 0;
+    gen_bytes_ = 0;
+    lease_bytes_ = 0;
+    slots_.clear();
+    stats_ = PagePoolStats{};
 }
 
 void VramPagePool::shutdown() {
     if (backend_) {
-        // Owned copy events die with the pool; caller-owned fences are NOT
-        // destroyed here (caller responsibility) and are not double-freed.
-        for (Slot & s : slots_)
-            if (s.event && s.event_owned) {
-                backend_->event_destroy(s.event);
-                if (stats_.owned_events > 0) --stats_.owned_events;
-                s.event = nullptr;
-                s.event_owned = false;
-            }
+        for (Slot & s : slots_) {
+            if (s.event && s.event_owned) backend_->event_destroy(s.event);
+            s.event = nullptr;
+            s.event_owned = false;
+            s.fence = nullptr;
+        }
     }
-    if (backend_ && arena_) backend_->device_free(arena_, arena_bytes_);
-    if (backend_ && gen_dev_)
-        backend_->device_free(gen_dev_,
-                              static_cast<size_t>(num_pages_) * sizeof(uint32_t));
-    arena_ = nullptr;
-    gen_dev_ = nullptr;
-    gen_host_.clear();
-    slots_.clear();
-    protected_sessions_.clear();
-    num_pages_ = 0;
-    page_bytes_ = 0;
-    arena_bytes_ = 0;
+    if (mgr_ && lease_id_ != 0) {
+        if (!mgr_->release_now(lease_id_)) mgr_->release(lease_id_);
+    }
+    mgr_ = nullptr;
+    lease_id_ = 0;
     backend_ = nullptr;
     copy_stream_ = nullptr;
-    stats_ = PagePoolStats{};
+    resetState();
 }
 
 void * VramPagePool::pagePtr(uint32_t phys) const {
@@ -83,81 +127,16 @@ void * VramPagePool::pagePtr(uint32_t phys) const {
     return static_cast<uint8_t *>(arena_) + static_cast<size_t>(phys) * page_bytes_;
 }
 
-bool VramPagePool::eventReady(void * ev) const {
-    if (!ev || !backend_) return false;
-    return backend_->event_query(ev) == 1;
+bool VramPagePool::publishGeneration(uint32_t phys, uint32_t generation) {
+    if (!backend_ || phys >= num_pages_) return false;
+    gen_host_[phys] = generation;
+    // Ordered 4-byte H2D on the copy stream; the return value is checked so a
+    // failed publish can never leave the host/device generation words split.
+    return backend_->h2d(&gen_dev_[phys], &gen_host_[phys], sizeof(uint32_t),
+                         copy_stream_);
 }
 
-void VramPagePool::releaseOwnedEvent(Slot & s) {
-    if (s.event && s.event_owned && backend_) {
-        backend_->event_destroy(s.event);
-        if (stats_.owned_events > 0) --stats_.owned_events;
-    }
-    s.event = nullptr;
-    s.event_owned = false;
-}
-
-void VramPagePool::setGeneration(uint32_t phys, uint32_t gen) {
-    gen_host_[phys] = gen;
-    // Control-plane, low frequency: publish the generation word so kernels see
-    // it through device memory (async H2D on the copy stream, FIFO-ordered
-    // before any later PTE publish on the same stream).
-    backend_->h2d(&gen_dev_[phys], &gen_host_[phys], sizeof(uint32_t), copy_stream_);
-}
-
-bool VramPagePool::sessionProtected(uint32_t session_id) const {
-    return std::find(protected_sessions_.begin(), protected_sessions_.end(),
-                     session_id) != protected_sessions_.end();
-}
-
-void VramPagePool::setSessionProtected(uint32_t session_id, bool on) {
-    auto it = std::find(protected_sessions_.begin(), protected_sessions_.end(),
-                        session_id);
-    if (on && it == protected_sessions_.end())
-        protected_sessions_.push_back(session_id);
-    if (!on && it != protected_sessions_.end())
-        protected_sessions_.erase(it);
-}
-
-bool VramPagePool::chooseVictim(uint32_t * out_phys) const {
-    bool found = false;
-    uint32_t best = kInvalidPage;
-    uint64_t best_step = 0;
-    for (uint32_t i = 0; i < num_pages_; ++i) {
-        const Slot & s = slots_[i];
-        if (s.state != PageState::Ready) continue;  // LOADING/IN_USE/... immune
-        if (s.refcount != 0) continue;
-        if (s.pinned) continue;
-        if (s.dirty) continue;  // fail-closed: dirty needs explicit writeback
-        if (sessionProtected(s.key.session_id)) continue;
-        if (s.event || s.fence) continue;  // still fenced
-        if (!found || s.lru_step < best_step) {
-            found = true;
-            best = i;
-            best_step = s.lru_step;
-        }
-    }
-    if (found && out_phys) *out_phys = best;
-    return found;
-}
-
-void VramPagePool::resetPageForAlloc(uint32_t phys, const PageKey & key) {
-    Slot & s = slots_[phys];
-    s.state = PageState::Reserved;
-    s.key = key;
-    s.generation += 1;
-    s.refcount = 0;
-    s.pinned = false;
-    s.dirty = false;
-    s.lru_step = clock_++;
-    s.event = nullptr;
-    s.event_owned = false;
-    s.fence = nullptr;
-    setGeneration(phys, s.generation);
-    ++stats_.generation_bumps;
-}
-
-uint32_t VramPagePool::allocPage(const PageKey & key, EvictedPage * out_evicted) {
+uint32_t VramPagePool::allocPage() {
     if (!initialized()) return kInvalidPage;
     ++stats_.alloc_calls;
     uint32_t phys = kInvalidPage;
@@ -167,36 +146,27 @@ uint32_t VramPagePool::allocPage(const PageKey & key, EvictedPage * out_evicted)
             break;
         }
     }
-    if (phys == kInvalidPage) {
-        if (!chooseVictim(&phys)) {
-            // No clean victim: dirty READY pages are NOT dropped implicitly.
-            // Count them so callers can observe the pressure and spill first.
-            for (uint32_t i = 0; i < num_pages_; ++i) {
-                const Slot & s = slots_[i];
-                if (s.state == PageState::Ready && s.refcount == 0 &&
-                    !s.pinned && s.dirty && !sessionProtected(s.key.session_id) &&
-                    !s.event && !s.fence)
-                    ++stats_.dirty_victims_skipped;
-            }
-            return kInvalidPage;
-        }
-        const Slot & v = slots_[phys];
-        ++stats_.evict_calls;
-        if (out_evicted) {
-            out_evicted->key = v.key;
-            out_evicted->generation = v.generation;
-        }
-    }
-    resetPageForAlloc(phys, key);
-    return phys;
-}
+    if (phys == kInvalidPage) return kInvalidPage;  // authority retires first
 
-uint32_t VramPagePool::findPage(const PageKey & key) const {
-    for (uint32_t i = 0; i < num_pages_; ++i) {
-        const Slot & s = slots_[i];
-        if (s.state != PageState::Free && s.key == key) return i;
+    Slot & s = slots_[phys];
+    const uint32_t old_gen = s.generation;
+    const uint32_t new_gen = old_gen + 1;
+    if (!publishGeneration(phys, new_gen)) {
+        // Fail-closed: roll back the host generation so host/device stay equal.
+        gen_host_[phys] = old_gen;
+        ++stats_.copy_failures;
+        return kInvalidPage;
     }
-    return kInvalidPage;
+    s.generation = new_gen;
+    s.state = PageState::Reserved;
+    s.refcount = 0;
+    s.pinned = false;
+    s.dirty = false;
+    s.event = nullptr;
+    s.event_owned = false;
+    s.fence = nullptr;
+    ++stats_.generation_bumps;
+    return phys;
 }
 
 bool VramPagePool::beginLoad(uint32_t phys, const void * host_src, size_t bytes) {
@@ -204,22 +174,29 @@ bool VramPagePool::beginLoad(uint32_t phys, const void * host_src, size_t bytes)
     if (bytes == 0 || bytes > page_bytes_) return false;
     Slot & s = slots_[phys];
     if (s.state != PageState::Reserved && s.state != PageState::Ready) return false;
-    if (s.event || s.fence) return false;
-    if (s.state == PageState::Ready && (s.refcount != 0 || s.pinned || s.dirty))
-        return false;  // never overwrite live/unwritten page content
-    if (backend_->h2d(pagePtr(phys), host_src, bytes, copy_stream_) != true)
-        return false;
+    if (s.event != nullptr || s.fence != nullptr) return false;
+
     void * ev = backend_->event_create(false);
-    if (!ev) return false;
-    if (!backend_->event_record(ev, copy_stream_)) {
+    if (!ev) {
+        ++stats_.event_errors;
+        return false;
+    }
+    if (!backend_->h2d(pagePtr(phys), host_src, bytes, copy_stream_)) {
         backend_->event_destroy(ev);
+        ++stats_.copy_failures;
+        return false;
+    }
+    if (!backend_->event_record(ev, copy_stream_)) {
+        // The copy may already be queued without a tracking event: quiesce the
+        // stream on this error path before rolling the state back.
+        backend_->event_destroy(ev);
+        backend_->stream_sync(copy_stream_);
+        ++stats_.event_errors;
         return false;
     }
     s.event = ev;
     s.event_owned = true;
     s.state = PageState::Loading;
-    s.dirty = false;
-    ++stats_.owned_events;
     ++stats_.load_calls;
     return true;
 }
@@ -229,20 +206,27 @@ bool VramPagePool::beginSpill(uint32_t phys, void * host_dst, size_t bytes) {
     if (bytes == 0 || bytes > page_bytes_) return false;
     Slot & s = slots_[phys];
     if (s.state != PageState::Ready || s.refcount != 0 || s.pinned) return false;
-    if (s.event || s.fence) return false;
-    if (sessionProtected(s.key.session_id)) return false;
-    if (backend_->d2h(host_dst, pagePtr(phys), bytes, copy_stream_) != true)
-        return false;
+    if (s.event != nullptr || s.fence != nullptr) return false;
+
     void * ev = backend_->event_create(false);
-    if (!ev) return false;
+    if (!ev) {
+        ++stats_.event_errors;
+        return false;
+    }
+    if (!backend_->d2h(host_dst, pagePtr(phys), bytes, copy_stream_)) {
+        backend_->event_destroy(ev);
+        ++stats_.copy_failures;
+        return false;
+    }
     if (!backend_->event_record(ev, copy_stream_)) {
         backend_->event_destroy(ev);
+        backend_->stream_sync(copy_stream_);
+        ++stats_.event_errors;
         return false;
     }
     s.event = ev;
     s.event_owned = true;
     s.state = PageState::Spilling;
-    ++stats_.owned_events;
     ++stats_.spill_calls;
     return true;
 }
@@ -252,51 +236,38 @@ bool VramPagePool::acquire(uint32_t phys) {
     Slot & s = slots_[phys];
     if (s.state == PageState::InUse) {
         ++s.refcount;
-        s.lru_step = clock_++;
         return true;
     }
     if (s.state != PageState::Ready) return false;
     s.state = PageState::InUse;
     s.refcount = 1;
-    s.lru_step = clock_++;
     return true;
 }
 
 bool VramPagePool::release(uint32_t phys) {
     if (!initialized() || phys >= num_pages_) return false;
     Slot & s = slots_[phys];
-    if (s.state != PageState::InUse && s.state != PageState::Evicting) return false;
-    if (s.refcount == 0) return false;
-    if (--s.refcount == 0) {
+    if (s.state != PageState::InUse || s.refcount == 0) return false;
+    if (--s.refcount == 0)
         s.state = s.pinned ? PageState::Pinned : PageState::Ready;
-        s.lru_step = clock_++;
-    }
     return true;
 }
 
 bool VramPagePool::releaseAfter(uint32_t phys, void * fence_event) {
     if (!initialized() || phys >= num_pages_) return false;
     Slot & s = slots_[phys];
-    if (s.state != PageState::InUse) return false;
-    if (s.refcount == 0) return false;
-    if (s.refcount > 1) {
-        --s.refcount;
-        return true;  // still rented by another consumer
-    }
-    if (s.pinned) {
-        s.refcount = 0;
-        s.state = PageState::Pinned;
-        return true;
-    }
-    if (s.dirty) {
-        // Fail-closed: refuse to schedule recycle of modified data.  Caller
-        // must writeback (beginSpill -> poll) before dropping the last lease.
-        ++stats_.dirty_retire_rejected;
+    if (s.state != PageState::InUse || s.refcount == 0) return false;
+    if (s.refcount == 1 && !s.pinned && s.dirty) {
+        ++stats_.dirty_retire_rejected;  // writeback required first
         return false;
     }
-    s.refcount = 0;
+    if (--s.refcount != 0) return true;
+    if (s.pinned) {
+        s.state = PageState::Pinned;  // protection wins; fence not retained
+        return true;
+    }
     s.state = PageState::Evicting;
-    s.fence = fence_event;
+    s.fence = fence_event;  // caller-owned; never destroyed by the pool
     ++stats_.retire_calls;
     return true;
 }
@@ -305,9 +276,9 @@ bool VramPagePool::retire(uint32_t phys, void * fence_event) {
     if (!initialized() || phys >= num_pages_) return false;
     Slot & s = slots_[phys];
     if (s.state != PageState::Ready || s.refcount != 0 || s.pinned) return false;
-    if (s.event) return false;
+    if (s.event != nullptr || s.fence != nullptr) return false;
     if (s.dirty) {
-        ++stats_.dirty_retire_rejected;
+        ++stats_.dirty_retire_rejected;  // fail-closed until writeback
         return false;
     }
     s.state = PageState::Evicting;
@@ -348,48 +319,95 @@ bool VramPagePool::unpin(uint32_t phys) {
     return true;
 }
 
-size_t VramPagePool::poll() {
-    if (!initialized()) return 0;
-    size_t transitions = 0;
+void VramPagePool::releaseOwnedEvent(Slot & s) {
+    if (s.event && s.event_owned && backend_) {
+        backend_->event_destroy(s.event);
+        if (stats_.owned_events > 0) --stats_.owned_events;
+    }
+    s.event = nullptr;
+    s.event_owned = false;
+}
+
+uint32_t VramPagePool::poll(uint32_t * out_errors) {
+    uint32_t completed = 0;
+    uint32_t errors = 0;
+    if (!initialized()) {
+        if (out_errors) *out_errors = 0;
+        return 0;
+    }
     for (uint32_t i = 0; i < num_pages_; ++i) {
         Slot & s = slots_[i];
-        if (s.state == PageState::Loading) {
-            if (s.event && eventReady(s.event)) {
+        if (s.state == PageState::Loading && s.event != nullptr) {
+            const int q = backend_->event_query(s.event);
+            if (q == 1) {
                 releaseOwnedEvent(s);
                 s.state = PageState::Ready;
-                s.lru_step = clock_++;
-                ++transitions;
+                ++completed;
+            } else if (q < 0) {
+                releaseOwnedEvent(s);
+                s.state = PageState::Reserved;  // load failed; data invalid
+                ++stats_.event_errors;
+                ++errors;
             }
-        } else if (s.state == PageState::Spilling) {
-            if (s.event && eventReady(s.event)) {
+        } else if (s.state == PageState::Spilling && s.event != nullptr) {
+            const int q = backend_->event_query(s.event);
+            if (q == 1) {
                 releaseOwnedEvent(s);
                 s.state = PageState::Ready;
-                s.dirty = false;  // writeback complete
-                s.lru_step = clock_++;
-                ++transitions;
+                s.dirty = false;
+                ++completed;
+            } else if (q < 0) {
+                releaseOwnedEvent(s);
+                s.state = PageState::Ready;  // dirty kept (fail-closed)
+                ++stats_.event_errors;
+                ++errors;
             }
         } else if (s.state == PageState::Evicting) {
-            if (s.fence == nullptr || eventReady(s.fence)) {
-                s.fence = nullptr;  // caller owns fence events
+            if (s.fence == nullptr) {
                 s.state = PageState::Free;
-                s.key = PageKey{};
                 s.refcount = 0;
                 s.pinned = false;
                 s.dirty = false;
-                ++transitions;
+                ++completed;
+            } else {
+                const int q = backend_->event_query(s.fence);
+                if (q == 1) {
+                    s.fence = nullptr;  // caller owns the fence event
+                    s.state = PageState::Free;
+                    s.refcount = 0;
+                    s.pinned = false;
+                    s.dirty = false;
+                    ++completed;
+                } else if (q < 0) {
+                    // Cannot recycle: the compute fence state is unknown.
+                    ++stats_.event_errors;
+                    ++errors;
+                }
             }
         }
     }
-    return transitions;
+    if (out_errors) *out_errors = errors;
+    return completed;
 }
 
 uint32_t VramPagePool::inFlightCopies() const {
     uint32_t n = 0;
-    for (const Slot & s : slots_)
+    for (const Slot & s : slots_) {
         if (s.event != nullptr || s.state == PageState::Loading ||
             s.state == PageState::Spilling)
             ++n;
+    }
     return n;
+}
+
+bool VramPagePool::busy() const {
+    if (!initialized()) return false;
+    if (stats_.owned_events != 0) return true;
+    for (const Slot & s : slots_) {
+        if (s.state != PageState::Free) return true;
+        if (s.event != nullptr || s.fence != nullptr) return true;
+    }
+    return false;
 }
 
 bool VramPagePool::pageInfo(uint32_t phys, PageInfo * out) const {
@@ -397,12 +415,10 @@ bool VramPagePool::pageInfo(uint32_t phys, PageInfo * out) const {
     const Slot & s = slots_[phys];
     out->phys = phys;
     out->state = s.state;
-    out->key = s.key;
     out->generation = s.generation;
     out->refcount = s.refcount;
     out->pinned = s.pinned;
     out->dirty = s.dirty;
-    out->lru_step = s.lru_step;
     return true;
 }
 
@@ -425,12 +441,14 @@ PagePoolStats VramPagePool::stats() const {
             case PageState::Pinned: ++st.pinned_pages; break;
             case PageState::Spilling: ++st.spilling_pages; break;
             case PageState::Evicting: ++st.evicting_pages; break;
-            default: break;
+            case PageState::Count: break;
         }
     }
-    st.live_bytes = initialized()
-                        ? arena_bytes_ + static_cast<size_t>(num_pages_) * sizeof(uint32_t)
-                        : 0;
+    st.owned_events = 0;
+    for (const Slot & s : slots_) {
+        if (s.event && s.event_owned) ++st.owned_events;
+    }
+    st.live_bytes = initialized() ? lease_bytes_ : 0;
     return st;
 }
 

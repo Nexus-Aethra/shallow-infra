@@ -4,14 +4,18 @@
 //
 // This is a standalone, model-agnostic and backend-agnostic library target
 // (`shallow-infra-memory`) linked statically by the standalone engine, the
-// shallow-infra-qwen4-core plugin, and any future model plugin:
+// model plugin, and any future model plugin:
 //   * depends ONLY on IMemoryBackend (alloc/free/copy/event/mem_info) and
 //     PoolSpec/StateLayout descriptors — no model constants, no HIP headers;
 //   * physical HBM allocation lives in the backend implementation
 //     (e.g. plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp);
 //   * same-process direct calls, zero RPC, zero hot-path overhead;
-//   * a host/engine holds the single VramManager instance (EngineRuntime),
-//     and other modules share its handle / lease ids.
+//   * ONE VramManager may exist per process: MemoryInstance owns the single
+//     instance and injects it into the device adapters (VramPagePool /
+//     DevicePageTable / SegmentSlotPool / SegmentTable / NexusDB backend
+//     adapter); constructing a second live VramManager throws
+//     std::logic_error (fail-fast).  Legacy engine code migrates to the
+//     MemoryInstance-held manager.
 //
 // Design & migration semantics: docs/GPU_VRAM_MANAGER_20261227.md.
 // Budget baseline: MI50 16 GB card = 17163091968 B total (15.984 GiB), about
@@ -52,6 +56,8 @@ public:
                           IMemoryBackend * backend, std::string * err);
     // Release all pools (all leases must already be released; tests).
     void shutdown();
+    // Process-wide live VramManager count (0 or 1; a second construction throws).
+    static uint32_t live_count();
     bool initialized() const;
     const BudgetPlan & plan() const;
     IMemoryBackend * backend() const;
@@ -83,6 +89,10 @@ public:
     // means immediately reapable (caller already synchronised).
     size_t poll_reap(const std::function<bool(uint64_t)> & event_ready);
     size_t reap_all();
+    // Immediately release + free a lease whose owner already drained every
+    // in-flight copy (adapter teardown).  Refuses live refcount>1 / pinned /
+    // Active / non-live leases.
+    bool release_now(uint64_t lease_id);
 
     // --- Residency state machine + migration tickets -----------------------
     // Control-plane host-side calls: set tags / dirty, start async load or

@@ -2,61 +2,113 @@
 # CPU-only tests for shallow-infra-memory (no GPU, no HIP, no lock required).
 #
 # Groups:
-#   legacy VramManager ledger:  test_vram_manager, test_vram_residency
-#   HBM page tier (production): test_page_pool, test_page_table
-#   expert segment abstraction: test_segment_table
-#   tier boundary contract:     test_backing_store (IPageBackingStore)
-#   C ABI v0 + singleton:       test_instance_c_api (+ pure C11 header check)
+#   legacy VramManager ledger (source-compat): test_vram_manager, test_vram_residency
+#   physical page pool:      test_page_pool
+#   device PTE table:        test_page_table
+#   expert segment slots/tbl test_segment_table
+#   NexusDB backend adapter: test_vram_adapter
+#   C ABI v0 + singleton + double-free: test_instance_c_api
+#   layout parity (C++):     test_layout_cpp
+#   pure C11 header compile: test_c_header_c11.c
+#   pure C11 runtime:        test_c_host.c (linked against the library)
+# Every test runs twice: plain (-O2) and under ASan+UBSan; the shared library
+# build + nm export gate runs as well.
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MEM="$(cd "$DIR/.." && pwd)"
+ROOT="$(cd "$MEM/.." && pwd)"
 INC="$MEM/include"
-OUT="${TMPDIR:-/tmp}/si-memory-tests"
-mkdir -p "$OUT"
+BASE_OUT="${TMPDIR:-/tmp}/si-memory-tests"
+mkdir -p "$BASE_OUT"
 CXX="${CXX:-g++}"
 CC="${CC:-gcc}"
-STRICT=(-std=c++17 -O2 -Wall -Wextra -Werror)
+CORE_SRC=(
+  "$MEM/src/vram_manager.cpp"
+  "$MEM/src/vram_page_pool.cpp"
+  "$MEM/src/device_page_table.cpp"
+  "$MEM/src/segment_table.cpp"
+  "$MEM/src/instance.cpp"
+  "$MEM/src/c_backend.cpp"
+  "$MEM/src/c_api_manager.cpp"
+  "$MEM/src/c_api_paging.cpp"
+  "$MEM/src/c_api_segment.cpp"
+)
 
-# ---- legacy VramManager ledger (kept for source compatibility) -----------
-for t in test_vram_manager test_vram_residency; do
-  "$CXX" -std=c++17 -O2 -Wall -Wextra -I"$INC" -I"$DIR" \
-    "$MEM/src/vram_manager.cpp" "$DIR/$t.cpp" -o "$OUT/$t"
-  "$OUT/$t"
-done
+run_suite() {
+  local tag="$1"
+  shift
+  local extra=("$@")
+  local out="$BASE_OUT/$tag"
+  mkdir -p "$out"
+  local flags=(-std=c++17 -O2 -Wall -Wextra -Werror "${extra[@]}")
+  echo "==== suite [$tag] flags: ${extra[*]:-<none>} ===="
 
-# ---- HBM page pool (VramPagePool) ----------------------------------------
-"$CXX" "${STRICT[@]}" -I"$INC" -I"$DIR" \
-  "$MEM/src/vram_page_pool.cpp" "$DIR/test_page_pool.cpp" \
-  -o "$OUT/test_page_pool"
-"$OUT/test_page_pool"
+  # legacy VramManager ledger (source-compat; one manager per binary)
+  for t in test_vram_manager test_vram_residency; do
+    "$CXX" -std=c++17 -O2 -Wall -Wextra "${extra[@]}" -I"$INC" -I"$DIR" \
+      "$MEM/src/vram_manager.cpp" "$DIR/$t.cpp" -o "$out/$t"
+    "$out/$t"
+  done
 
-# ---- device page table (DevicePageTable) ----------------------------------
-"$CXX" "${STRICT[@]}" -I"$INC" -I"$DIR" \
-  "$MEM/src/device_page_table.cpp" "$DIR/test_page_table.cpp" \
-  -o "$OUT/test_page_table"
-"$OUT/test_page_table"
+  # HBM physical page pool
+  "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+    "$MEM/src/vram_manager.cpp" "$MEM/src/vram_page_pool.cpp" \
+    "$DIR/test_page_pool.cpp" -o "$out/test_page_pool"
+  "$out/test_page_pool"
 
-# ---- expert segment abstraction (SegmentSlotPool + SegmentTable) ---------
-"$CXX" "${STRICT[@]}" -I"$INC" -I"$DIR" \
-  "$MEM/src/segment_table.cpp" "$DIR/test_segment_table.cpp" \
-  -o "$OUT/test_segment_table"
-"$OUT/test_segment_table"
+  # device page table
+  "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+    "$MEM/src/vram_manager.cpp" "$MEM/src/device_page_table.cpp" \
+    "$DIR/test_page_table.cpp" -o "$out/test_page_table"
+  "$out/test_page_table"
 
-# ---- IPageBackingStore boundary contract + HBM integration ----------------
-"$CXX" "${STRICT[@]}" -I"$INC" -I"$DIR" \
-  "$MEM/src/vram_page_pool.cpp" "$MEM/src/device_page_table.cpp" \
-  "$DIR/test_backing_store.cpp" -o "$OUT/test_backing_store"
-"$OUT/test_backing_store"
+  # expert segment slots / table
+  "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+    "$MEM/src/vram_manager.cpp" "$MEM/src/segment_table.cpp" \
+    "$DIR/test_segment_table.cpp" -o "$out/test_segment_table"
+  "$out/test_segment_table"
 
-# ---- C ABI v0 (singleton instance, page pool, page table, device lookup) --
-"$CXX" "${STRICT[@]}" -fopenmp -I"$INC" -I"$DIR" \
-  "$MEM/src/instance.cpp" "$MEM/src/c_api_manager.cpp" "$MEM/src/c_api_paging.cpp" \
-  "$MEM/src/vram_page_pool.cpp" "$MEM/src/device_page_table.cpp" \
-  "$MEM/src/vram_manager.cpp" "$DIR/test_instance_c_api.cpp" \
-  -o "$OUT/test_instance_c_api"
-"$OUT/test_instance_c_api"
+  # NexusDB vram-engine device adapter (si_vram_backend_ops_t)
+  "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+    "$MEM/src/vram_manager.cpp" "$MEM/src/nexusdb_adapter.cpp" \
+    "$DIR/test_vram_adapter.cpp" -o "$out/test_vram_adapter"
+  "$out/test_vram_adapter"
 
-# ---- pure C11 header compile check (abi.h + c_api.h) ----------------------
-"$CC" -std=c11 -Wall -Wextra -Werror -I"$INC" -c "$DIR/test_c_header_c11.c" \
-  -o "$OUT/test_c_header_c11.o"
-echo "test_c_header_c11: OK (C11 header compile)"
+  # C ABI v0 (instance, page pool/table, segment pool/table, double destroy)
+  "$CXX" "${flags[@]}" -I"$INC" -I"$DIR" \
+    "${CORE_SRC[@]}" "$DIR/test_instance_c_api.cpp" \
+    -o "$out/test_instance_c_api"
+  "$out/test_instance_c_api"
+
+  # C++ layout parity (static_asserts vs C ABI + NexusDB authority ABI)
+  "$CXX" "${flags[@]}" -I"$INC" \
+    "$DIR/test_layout_cpp.cpp" "${CORE_SRC[@]}" -o "$out/test_layout_cpp"
+  "$out/test_layout_cpp"
+
+  # pure C11 header compile + static layout assertions
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror "${extra[@]}" -I"$INC" \
+    -c "$DIR/test_c_header_c11.c" -o "$out/test_c_header_c11.o"
+  echo "test_c_header_c11: OK (C11 compile + layout static asserts)"
+
+  # pure C11 runtime: C backend ops table linked against the library
+  "$CC" -std=c11 -O2 -Wall -Wextra -Werror "${extra[@]}" -I"$INC" \
+    -c "$DIR/test_c_host.c" -o "$out/test_c_host.o"
+  "$CXX" -std=c++17 -O2 -Wall -Wextra "${extra[@]}" -I"$INC" \
+    "$out/test_c_host.o" "${CORE_SRC[@]}" -o "$out/test_c_host"
+  "$out/test_c_host"
+}
+
+run_suite plain
+SAN_EXTRA=(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+run_suite asan_ubsan "${SAN_EXTRA[@]}"
+
+# ---- shared library build + export gate + POC tests -----------------------
+if [ "${SI_MEM_SKIP_BUILD:-0}" != "1" ]; then
+  echo "==== library build + nm export gate ===="
+  ( cd "$ROOT" && bash memory/build_memory.sh "$BASE_OUT/lib" && \
+    bash pocs/state_paging/run_tests.sh )
+else
+  echo "==== POC tests (library build skipped) ===="
+  ( cd "$ROOT" && bash pocs/state_paging/run_tests.sh )
+fi
+echo "ALL memory test suites passed (plain + asan_ubsan + export gate + POC)"

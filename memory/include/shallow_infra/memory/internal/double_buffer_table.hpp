@@ -9,25 +9,36 @@
 // Invariants (docs/design/01_MEMORY_TIERS_AND_VIRTUAL_PAGING.md §4.4):
 //   * kernels only read activeTable() + activeGeneration();
 //   * the active device buffer is never written while active;
-//   * a buffer with an in-flight upload is never overwritten;
+//   * the device buffers are carved from the process-wide single VramManager
+//     (pool 0 lease) and zeroed through backend->memset_device on the copy
+//     stream — never by the CPU writing a device pointer directly;
+//   * an async upload creates its event BEFORE the H2D, records it AFTER; a
+//     failed create/H2D/record leaves no untracked copy and keeps updating_;
+//   * event_query() < 0 is counted (event_errors) and fails closed: the
+//     upload is aborted, pending_commit is cleared, the old active
+//     generation stays visible;
 //   * publishAsync() refuses while a previous publish is uncommitted;
 //   * commitGeneration() requires the upload event and the caller's compute
 //     fence (previous active generation) to be ready; otherwise it fails
 //     closed, counts the rejection, and keeps the old active generation.
 //
-// Model/backend agnostic: depends only on IMemoryBackend; no HIP headers, no
-// model constants.
+// Model/backend agnostic: depends only on IMemoryBackend + VramManager; no
+// HIP headers, no model constants.
 #pragma once
 
 #include "shallow_infra/memory/backend.hpp"
+#include "shallow_infra/memory/status.hpp"
+#include "shallow_infra/memory/vram_manager.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace si::memory::internal {
 
-// Rejection / progress counters shared by every double-buffered table.
+// Rejection / progress / error counters shared by every double-buffered table.
 struct TableBufferStats {
     uint64_t publish_count = 0;
     uint64_t commit_count = 0;
@@ -37,6 +48,8 @@ struct TableBufferStats {
     uint64_t rejected_commit_not_ready = 0;
     uint64_t rejected_commit_fence_pending = 0;
     uint64_t rejected_commit_no_pending = 0;
+    uint64_t copy_failures = 0;  // h2d / memset_device failed
+    uint64_t event_errors = 0;   // event_create/record/query failed
 };
 
 template <typename EntryT>
@@ -47,31 +60,51 @@ public:
     DoubleBufferTable(const DoubleBufferTable &) = delete;
     DoubleBufferTable & operator=(const DoubleBufferTable &) = delete;
 
-    bool init(uint32_t num_entries, IMemoryBackend * backend, void * copy_stream,
-              std::string * err) {
-        auto fail = [&](const std::string & m) {
+    MemoryStatus init(uint32_t num_entries, VramManager * mgr,
+                      IMemoryBackend * backend, void * copy_stream,
+                      std::string * err) {
+        auto fail = [&](MemoryStatus st, const char * m) {
             if (err) *err = m;
-            return false;
+            return st;
         };
-        if (backend_ != nullptr) return fail("already initialized");
-        if (!backend) return fail("null backend");
-        if (num_entries == 0) return fail("num_entries must be > 0");
+        if (initialized()) return fail(MemoryStatus::AlreadyExists, "already initialized");
+        if (!mgr || !backend) return fail(MemoryStatus::InvalidArgument, "null manager/backend");
+        if (!mgr->initialized())
+            return fail(MemoryStatus::NotInitialized, "VramManager not initialized");
+        if (num_entries == 0)
+            return fail(MemoryStatus::InvalidArgument, "num_entries must be > 0");
+        const uint64_t bytes64 =
+            static_cast<uint64_t>(num_entries) * sizeof(EntryT);
+        if (bytes64 > std::numeric_limits<size_t>::max() / 2)
+            return fail(MemoryStatus::InvalidArgument, "table size overflows");
+        const size_t table_bytes = static_cast<size_t>(bytes64);
+        const size_t total = table_bytes * 2;
 
-        table_bytes_ = static_cast<size_t>(num_entries) * sizeof(EntryT);
-        EntryT * b0 = static_cast<EntryT *>(backend->device_alloc(table_bytes_));
-        if (!b0) return fail("device_alloc buffer 0 failed");
-        EntryT * b1 = static_cast<EntryT *>(backend->device_alloc(table_bytes_));
-        if (!b1) {
-            backend->device_free(b0, table_bytes_);
-            return fail("device_alloc buffer 1 failed");
+        const uint64_t lease = mgr->alloc_in_pool(0, Owner::DeviceBackend,
+                                                   Purpose::Custom, 0, total,
+                                                   alignof(EntryT));
+        if (lease == 0)
+            return fail(MemoryStatus::AllocFailed, "VramManager table lease failed");
+        Lease info;
+        if (!mgr->lease_info(lease, &info) || info.ptr == nullptr) {
+            mgr->release_now(lease);
+            return fail(MemoryStatus::Internal, "lease info unavailable");
         }
-        for (uint32_t i = 0; i < num_entries; ++i) {
-            b0[i] = EntryT{};
-            b1[i] = EntryT{};
+        auto * b0 = static_cast<EntryT *>(info.ptr);
+        auto * b1 = reinterpret_cast<EntryT *>(
+            static_cast<uint8_t *>(info.ptr) + table_bytes);
+        // Zero both device buffers through the backend (never CPU stores).
+        if (!backend->memset_device(b0, 0, table_bytes, copy_stream) ||
+            !backend->memset_device(b1, 0, table_bytes, copy_stream)) {
+            mgr->release_now(lease);
+            return fail(MemoryStatus::AllocFailed, "table memset_device failed");
         }
 
+        mgr_ = mgr;
+        lease_id_ = lease;
         backend_ = backend;
         copy_stream_ = copy_stream;
+        table_bytes_ = table_bytes;
         num_entries_ = num_entries;
         buffers_[0] = Buffer{};
         buffers_[1] = Buffer{};
@@ -87,27 +120,30 @@ public:
         updating_ = false;
         pending_commit_ = false;
         stats_ = TableBufferStats{};
-        return true;
+        if (err) err->clear();
+        return MemoryStatus::Ok;
     }
 
     void shutdown() {
         if (backend_) {
             for (Buffer & b : buffers_) {
-                if (b.event) {
-                    backend_->event_destroy(b.event);
-                    b.event = nullptr;
-                }
-                if (b.dev) {
-                    backend_->device_free(b.dev, table_bytes_);
-                    b.dev = nullptr;
-                }
+                if (b.event) backend_->event_destroy(b.event);
+                b.event = nullptr;
+                b.in_flight = false;
+                b.dev = nullptr;
             }
         }
+        if (mgr_ && lease_id_ != 0) {
+            if (!mgr_->release_now(lease_id_)) mgr_->release(lease_id_);
+        }
+        mgr_ = nullptr;
+        lease_id_ = 0;
         buffers_[0] = Buffer{};
         buffers_[1] = Buffer{};
         num_entries_ = 0;
         table_bytes_ = 0;
         backend_ = nullptr;
+        copy_stream_ = nullptr;
         publish_count_ = 0;
         committed_count_ = 0;
         active_ = 0;
@@ -115,6 +151,7 @@ public:
         active_generation_ = 0;
         updating_ = false;
         pending_commit_ = false;
+        stats_ = TableBufferStats{};
     }
 
     bool initialized() const { return backend_ != nullptr && num_entries_ > 0; }
@@ -132,7 +169,7 @@ public:
 
     // ---- host-side update of the inactive buffer --------------------------
     bool beginUpdate(std::string * err) {
-        auto fail = [&](const std::string & m) {
+        auto fail = [&](const char * m) {
             if (err) *err = m;
             return false;
         };
@@ -143,8 +180,7 @@ public:
             return fail("previous publish is not committed yet");
         }
         Buffer & st = buffers_[staging_];
-        if (st.in_flight) poll();
-        if (st.in_flight) {
+        if (st.in_flight && !pollOne(st)) {
             ++stats_.rejected_update_inflight;
             return fail("inactive buffer still has an in-flight upload");
         }
@@ -166,8 +202,11 @@ public:
         return true;
     }
 
+    // Event is created BEFORE the H2D and recorded AFTER: a failure never
+    // leaves an untracked in-flight copy.  On failure the staging buffer is
+    // not marked in-flight; updating_ stays true so the caller can retry.
     bool publishAsync(void ** out_event, std::string * err) {
-        auto fail = [&](const std::string & m) {
+        auto fail = [&](const char * m) {
             if (err) *err = m;
             return false;
         };
@@ -177,12 +216,20 @@ public:
         if (st.in_flight) return fail("staging buffer already in flight");
         if (pending_commit_) return fail("previous publish is not committed yet");
 
-        if (backend_->h2d(st.dev, st.host.data(), table_bytes_, copy_stream_) != true)
-            return fail("table H2D failed");
         void * ev = backend_->event_create(false);
-        if (!ev) return fail("event_create failed");
+        if (!ev) {
+            ++stats_.event_errors;
+            return fail("event_create failed");
+        }
+        if (!backend_->h2d(st.dev, st.host.data(), table_bytes_, copy_stream_)) {
+            backend_->event_destroy(ev);
+            ++stats_.copy_failures;
+            return fail("table H2D failed");
+        }
         if (!backend_->event_record(ev, copy_stream_)) {
             backend_->event_destroy(ev);
+            backend_->stream_sync(copy_stream_);  // quiesce untracked copy
+            ++stats_.event_errors;
             return fail("event_record failed");
         }
         st.event = ev;
@@ -196,7 +243,7 @@ public:
     }
 
     bool commitGeneration(void * compute_fence_event, std::string * err) {
-        auto fail = [&](const std::string & m) {
+        auto fail = [&](const char * m) {
             if (err) *err = m;
             return false;
         };
@@ -207,17 +254,37 @@ public:
         }
         Buffer & st = buffers_[staging_];
         if (st.in_flight) {
-            if (!eventReady(st.event)) {
+            const int q = backend_->event_query(st.event);
+            if (q == 1) {
+                backend_->event_destroy(st.event);
+                st.event = nullptr;
+                st.in_flight = false;
+            } else if (q < 0) {
+                // Upload failed: abort the publish, keep the old active gen.
+                backend_->event_destroy(st.event);
+                st.event = nullptr;
+                st.in_flight = false;
+                pending_commit_ = false;
+                updating_ = false;
+                ++stats_.event_errors;
+                ++stats_.rejected_commit_not_ready;
+                return fail("upload event query failed");
+            } else {
                 ++stats_.rejected_commit_not_ready;
                 return fail("upload event not ready");
             }
-            backend_->event_destroy(st.event);
-            st.event = nullptr;
-            st.in_flight = false;
         }
-        if (compute_fence_event != nullptr && !eventReady(compute_fence_event)) {
-            ++stats_.rejected_commit_fence_pending;
-            return fail("compute fence for previous active generation is pending");
+        if (compute_fence_event != nullptr) {
+            const int q = backend_->event_query(compute_fence_event);
+            if (q == 0) {
+                ++stats_.rejected_commit_fence_pending;
+                return fail("compute fence for previous active generation is pending");
+            }
+            if (q < 0) {
+                ++stats_.event_errors;
+                ++stats_.rejected_commit_fence_pending;
+                return fail("compute fence event query failed");
+            }
         }
         const uint32_t old_active = active_;
         active_ = staging_;
@@ -229,23 +296,32 @@ public:
         return true;
     }
 
-    bool poll() {
-        if (!initialized()) return false;
+    // Completes/aborts in-flight uploads whose event is ready/errored.
+    // Returns true when any buffer changed state; *out_errors receives the
+    // number of event_query()<0 errors observed.
+    bool poll(uint32_t * out_errors = nullptr) {
+        uint32_t errors = 0;
         bool any = false;
-        for (Buffer & b : buffers_) {
-            if (b.in_flight && eventReady(b.event)) {
-                backend_->event_destroy(b.event);
-                b.event = nullptr;
-                b.in_flight = false;
-                any = true;
-            }
+        if (!initialized()) {
+            if (out_errors) *out_errors = 0;
+            return false;
         }
+        for (Buffer & b : buffers_) {
+            if (!b.in_flight) continue;
+            const bool done = pollOne(b, &errors);
+            if (done) any = true;
+        }
+        if (out_errors) *out_errors = errors;
         return any;
     }
 
-    bool uploadInFlight() const { return initialized() && buffers_[staging_].in_flight; }
+    bool uploadInFlight() const {
+        return initialized() && buffers_[staging_].in_flight;
+    }
     void * uploadEvent() const { return initialized() ? buffers_[staging_].event : nullptr; }
     bool pendingCommit() const { return pending_commit_; }
+    // Destroy guard: in-flight upload or published-but-uncommitted state.
+    bool busy() const { return pending_commit_ || uploadInFlight(); }
     uint32_t publishGeneration() const { return publish_count_; }
     uint32_t committedPublishCount() const { return committed_count_; }
     bool hostEntry(uint32_t buffer, uint32_t idx, EntryT * out) const {
@@ -264,11 +340,33 @@ private:
         bool in_flight = false;
     };
 
-    bool eventReady(void * ev) const {
-        if (!ev || !backend_) return false;
-        return backend_->event_query(ev) == 1;
+    // Returns true when the buffer changed state (completed or errored).
+    bool pollOne(Buffer & b, uint32_t * errors = nullptr) {
+        if (!b.in_flight || !b.event || !backend_) return false;
+        const int q = backend_->event_query(b.event);
+        if (q == 1) {
+            backend_->event_destroy(b.event);
+            b.event = nullptr;
+            b.in_flight = false;
+            return true;
+        }
+        if (q < 0) {
+            backend_->event_destroy(b.event);
+            b.event = nullptr;
+            b.in_flight = false;
+            if (pending_commit_) {
+                pending_commit_ = false;  // abort failed publish; old gen stays
+                updating_ = false;
+            }
+            ++stats_.event_errors;
+            if (errors) ++(*errors);
+            return true;
+        }
+        return false;
     }
 
+    VramManager * mgr_ = nullptr;
+    uint64_t lease_id_ = 0;
     IMemoryBackend * backend_ = nullptr;
     void * copy_stream_ = nullptr;
     Buffer buffers_[2];

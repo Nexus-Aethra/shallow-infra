@@ -1,40 +1,23 @@
 // C ABI v0 — version helpers + single-instance ownership functions.
-#include "shallow_infra/memory/abi.h"
-#include "shallow_infra/memory/c_api.h"
+#include "c_api_internal.hpp"
 
-#include "shallow_infra/memory/instance.hpp"
-#include "shallow_infra/memory/page_backing_store.hpp"
+#include "shallow_infra/memory/c_backend.hpp"
 
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace {
 
+using si::memory::CBackend;
 using si::memory::MemoryInstance;
+using si::memory::MemoryStatus;
+using si::memory::cBackendOpsValid;
 
-si_memory_instance_t * instanceHandle() {
-    return reinterpret_cast<si_memory_instance_t *>(&MemoryInstance::global());
-}
-
-bool headerValid(const si_memory_struct_header_t * h, uint32_t min_size,
-                 si_memory_status_t * out) {
-    if (!h) {
-        *out = SI_MEMORY_ERR_INVALID_ARGUMENT;
-        return false;
-    }
-    if ((h->abi_version >> 16) != SI_MEMORY_ABI_MAJOR) {
-        *out = SI_MEMORY_ERR_UNSUPPORTED_VERSION;
-        return false;
-    }
-    if (h->struct_size < min_size) {
-        *out = SI_MEMORY_ERR_INVALID_ARGUMENT;
-        return false;
-    }
-    return true;
-}
-
-bool instanceAlive(si_memory_instance_t * inst) {
-    return inst == instanceHandle() && MemoryInstance::global().created();
-}
+std::mutex g_cbackend_mu;
+// Owns the CBackend bridge created by si_memory_instance_create so the
+// borrowed IMemoryBackend* stored in MemoryInstance stays alive.
+std::unique_ptr<CBackend> g_c_backend;
 
 }  // namespace
 
@@ -49,7 +32,7 @@ SI_MEMORY_API const char * si_memory_abi_version_string(void) {
 }
 
 SI_MEMORY_API const char * si_memory_library_version(void) {
-    return "0.0.0-abi0";
+    return "0.1.0-abi0";
 }
 
 SI_MEMORY_API const char * si_memory_status_string(si_memory_status_t status) {
@@ -67,6 +50,7 @@ SI_MEMORY_API const char * si_memory_status_string(si_memory_status_t status) {
         case SI_MEMORY_ERR_NOT_FOUND: return "NOT_FOUND";
         case SI_MEMORY_ERR_OUT_OF_RANGE: return "OUT_OF_RANGE";
         case SI_MEMORY_ERR_BUSY: return "BUSY";
+        case SI_MEMORY_ERR_INTERNAL: return "INTERNAL";
         default: return "UNKNOWN";
     }
 }
@@ -81,63 +65,76 @@ SI_MEMORY_API void si_memory_fill_header(si_memory_struct_header_t * header,
 SI_MEMORY_API si_memory_status_t
 si_memory_instance_create(const si_memory_instance_desc_t * desc,
                           si_memory_instance_t ** out_instance) {
-    if (!desc || !out_instance) return SI_MEMORY_ERR_INVALID_ARGUMENT;
+    SI_MEMORY_CAPI_TRY
+    if (!out_instance) return SI_MEMORY_ERR_INVALID_ARGUMENT;
+    *out_instance = nullptr;
+    if (!desc) return SI_MEMORY_ERR_INVALID_ARGUMENT;
     si_memory_status_t st = SI_MEMORY_OK;
-    if (!headerValid(&desc->header, sizeof(si_memory_instance_desc_t), &st))
+    if (!si::memory::capi::headerValid(&desc->header,
+                                       sizeof(si_memory_instance_desc_t), &st))
         return st;
-    if (!desc->backend) return SI_MEMORY_ERR_INVALID_ARGUMENT;
+    if (!cBackendOpsValid(desc->backend_ops)) return SI_MEMORY_ERR_INVALID_ARGUMENT;
+    if (desc->hbm_budget_bytes > static_cast<uint64_t>(SIZE_MAX) ||
+        (desc->hbm_budget_bytes != 0 && desc->hbm_budget_bytes < 1024))
+        return SI_MEMORY_ERR_INVALID_ARGUMENT;
+
     MemoryInstance & inst = MemoryInstance::global();
     if (inst.created()) return SI_MEMORY_ERR_ALREADY_EXISTS;
+
+    std::lock_guard<std::mutex> lock(g_cbackend_mu);
+    std::unique_ptr<CBackend> bridge(new CBackend(*desc->backend_ops));
     std::string err;
-    auto * backend = static_cast<si::memory::IMemoryBackend *>(desc->backend);
-    auto * backing =
-        static_cast<si::memory::IPageBackingStore *>(desc->page_backing_store);
-    if (backing && backing->apiVersion() != si::memory::kPageBackingStoreApiVersion)
-        return SI_MEMORY_ERR_UNSUPPORTED_VERSION;
-    if (!inst.create(backend, backing, &err)) {
-        if (err.find("already exists") != std::string::npos)
-            return SI_MEMORY_ERR_ALREADY_EXISTS;
-        if (err.find("unsupported") != std::string::npos)
-            return SI_MEMORY_ERR_UNSUPPORTED_VERSION;
-        return SI_MEMORY_ERR_INVALID_ARGUMENT;
-    }
-    *out_instance = instanceHandle();
+    const MemoryStatus cst = inst.create(bridge.get(),
+                                         static_cast<size_t>(desc->hbm_budget_bytes),
+                                         &err);
+    if (cst != MemoryStatus::Ok) return si::memory::capi::toStatus(cst);
+    g_c_backend = std::move(bridge);
+    *out_instance = si::memory::capi::instanceToken();
     return SI_MEMORY_OK;
+    SI_MEMORY_CAPI_CATCH_STATUS
 }
 
 SI_MEMORY_API si_memory_status_t
 si_memory_instance_get(si_memory_instance_t ** out_instance) {
+    SI_MEMORY_CAPI_TRY
     if (!out_instance) return SI_MEMORY_ERR_INVALID_ARGUMENT;
     if (!MemoryInstance::global().created()) {
         *out_instance = nullptr;
         return SI_MEMORY_ERR_NO_INSTANCE;
     }
-    *out_instance = instanceHandle();
+    *out_instance = si::memory::capi::instanceToken();
     return SI_MEMORY_OK;
+    SI_MEMORY_CAPI_CATCH_STATUS
 }
 
 SI_MEMORY_API si_memory_status_t
 si_memory_instance_destroy(si_memory_instance_t * instance) {
+    SI_MEMORY_CAPI_TRY
     if (!instance) return SI_MEMORY_ERR_INVALID_ARGUMENT;
-    if (!MemoryInstance::global().created()) return SI_MEMORY_ERR_NO_INSTANCE;
-    if (instance != instanceHandle()) return SI_MEMORY_ERR_INVALID_ARGUMENT;
-    if (MemoryInstance::global().liveHandles() != 0) return SI_MEMORY_ERR_BUSY;
-    std::string err;
-    if (!MemoryInstance::global().destroy(&err)) {
-        if (err.find("live handles") != std::string::npos)
-            return SI_MEMORY_ERR_BUSY;
-        return SI_MEMORY_ERR_NO_INSTANCE;
+    if (!si::memory::capi::instanceAlive(instance)) {
+        return MemoryInstance::global().created()
+                   ? SI_MEMORY_ERR_INVALID_ARGUMENT
+                   : SI_MEMORY_ERR_NO_INSTANCE;
     }
-    return SI_MEMORY_OK;
+    std::string err;
+    const MemoryStatus st = MemoryInstance::global().destroy(&err);
+    if (st == MemoryStatus::Ok) {
+        std::lock_guard<std::mutex> lock(g_cbackend_mu);
+        g_c_backend.reset();
+    }
+    return si::memory::capi::toStatus(st);
+    SI_MEMORY_CAPI_CATCH_STATUS
 }
 
 SI_MEMORY_API si_memory_status_t
 si_memory_instance_live_handles(si_memory_instance_t * instance,
                                 uint32_t * out_count) {
+    SI_MEMORY_CAPI_TRY
     if (!instance || !out_count) return SI_MEMORY_ERR_INVALID_ARGUMENT;
-    if (!instanceAlive(instance)) return SI_MEMORY_ERR_NO_INSTANCE;
+    if (!si::memory::capi::instanceAlive(instance)) return SI_MEMORY_ERR_NO_INSTANCE;
     *out_count = MemoryInstance::global().liveHandles();
     return SI_MEMORY_OK;
+    SI_MEMORY_CAPI_CATCH_STATUS
 }
 
 }  // extern "C"

@@ -1,8 +1,13 @@
 // shallow-infra-memory — runtime state page types and device PTE.
 //
-// Model/backend-agnostic page identity, page states and the 16-byte device PTE
-// shared by VramPagePool and DevicePageTable.  No model constants, no HIP.
-// Design: docs/design/01_MEMORY_TIERS_AND_VIRTUAL_PAGING.md (§4.2/§4.4).
+// Model/backend-agnostic physical page state, PTE flags and the 16-byte device
+// PTE shared by VramPagePool and DevicePageTable.
+//
+// Single authority: logical page identity / placement / eviction belong to the
+// NexusDB vram-engine (Rust C ABI include/nexusdb_vram_engine.h, PageKey is
+// si_vram_page_key_t there).  This library owns ONLY physical HBM pages and
+// the device-side PTE lookup; see docs/design/09_MEMORY_CORE_ABI_V0.md.
+// No model constants, no HIP.
 //
 // The lookup helpers in this header are pure functions over device memory
 // (no host calls, no allocation, no sync) and are safe to call from a device
@@ -23,28 +28,15 @@ enum class PageKind : uint32_t {
     Mtp = 4,      // MTP draft state / residual ring
 };
 
-// Logical page identity.  Physical placement is owned by VramPagePool; the
-// logical -> physical mapping is owned by DevicePageTable.
-struct PageKey {
-    uint32_t session_id = 0;
-    uint32_t layer = 0;
-    PageKind kind = PageKind::Kv;
-    uint32_t logical_page = 0;
-
-    bool operator==(const PageKey & o) const {
-        return session_id == o.session_id && layer == o.layer &&
-               kind == o.kind && logical_page == o.logical_page;
-    }
-    bool operator!=(const PageKey & o) const { return !(*this == o); }
-};
-
-// Physical page lifecycle.  Maps 1:1 onto si::memory::ResidencyState:
+// Physical page lifecycle of a VramPagePool slot (physical only, anonymous:
+// the logical-page authority decides which page occupies a slot):
 //   Free -> Reserved -> Loading -> Ready <-> InUse -> Ready
 //                     Ready/InUse -> Pinned -> Ready
 //                     Ready -> Spilling -> Ready (dirty cleared)
 //                     Ready / InUse(refcount->0) -> Evicting -> Free (fence)
 // Only FREE pages are handed out by allocPage(); every other state is
-// protected from overwrite (LOADING/IN_USE/PINNED/SPILLING/EVICTING).
+// protected from overwrite (LOADING/IN_USE/PINNED/SPILLING/EVICTING).  The
+// pool never chooses victims: the authority retires pages explicitly.
 enum class PageState : uint8_t {
     Free = 0,
     Reserved,

@@ -1,382 +1,351 @@
-// CPU/mock unit tests for si::memory::VramPagePool.
-// Covers: allocation, LRU eviction, protection (IN_USE/LOADING/PINNED/
-// session/EVICTING), async load/spill, dirty fail-closed (spill -> fence ->
-// reap), generation bump + device generation table, shutdown with no leaks.
+// VramPagePool unit tests (physical HBM pages only; no PageKey / no eviction
+// policy).  Covers: init from the single VramManager lease, alloc/generation
+// checked H2D, load/spill/acquire/release/releaseAfter/retire state machine,
+// dirty fail-closed, pin/unpin, poll error handling (event_query<0),
+// event_create/record/h2d failure injection, guarded (PROT_NONE) device
+// memory (P0-2), busy()/shutdown, legacy PageKey/LRU API absence is compile
+// evidence.
 #include "shallow_infra/memory/vram_page_pool.hpp"
-
-#include "mock_backend.hpp"
-
-#include <cstdio>
-#include <cstring>
-#include <vector>
+#include "test_util.hpp"
 
 using namespace si::memory;
-using si::memory::test::MockBackend;
+using namespace si::memory::test;
 
-static int g_checks = 0;
-static int g_fail = 0;
-#define CHECK(cond)                                                          \
-    do {                                                                     \
-        ++g_checks;                                                          \
-        if (!(cond)) {                                                       \
-            ++g_fail;                                                        \
-            std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
-        }                                                                    \
-    } while (0)
-
-static constexpr size_t kPageBytes = 4096;
-
-static PageKey keyOf(uint32_t session, uint32_t layer, uint32_t page) {
-    PageKey k;
-    k.session_id = session;
-    k.layer = layer;
-    k.kind = PageKind::Kv;
-    k.logical_page = page;
-    return k;
+static PagePoolConfig cfg(uint32_t n, size_t page_bytes) {
+    PagePoolConfig c;
+    c.num_pages = n;
+    c.page_bytes = page_bytes;
+    c.alignment = 256;
+    return c;
 }
 
-static void testInitValidation() {
-    MockBackend be;
+static void testInitFailures() {
+    MockBackend b;
+    VramManager m;
+    BudgetPlan plan;
+    plan.usable_bytes = 1u << 20;
+    PoolSpec p;
+    p.name = "device_arena";
+    p.bytes = 1u << 20;
+    plan.pools.push_back(p);
+    std::string err;
+    CHECK(m.init(plan, &b, &err));
+    VramPagePool pool;
+    // null manager/backend
+    CHECK(pool.init(cfg(4, 4096), nullptr, &b, nullptr, &err) == MemoryStatus::InvalidArgument);
+    CHECK(pool.init(cfg(4, 4096), &m, nullptr, nullptr, &err) == MemoryStatus::InvalidArgument);
+    // zero pages / zero page bytes / non-aligned page bytes
+    CHECK(pool.init(cfg(0, 4096), &m, &b, nullptr, &err) == MemoryStatus::InvalidArgument);
+    CHECK(pool.init(cfg(4, 0), &m, &b, nullptr, &err) == MemoryStatus::InvalidArgument);
+    CHECK(pool.init(cfg(4, 100), &m, &b, nullptr, &err) == MemoryStatus::InvalidArgument);
+    // too large for pool 0 (alloc_in_pool fails -> AllocFailed)
+    CHECK(pool.init(cfg(1024, 4096), &m, &b, nullptr, &err) == MemoryStatus::AllocFailed);
+    // memset_device failure during init rolls back the lease
+    b.fail_memset_times = 1;
+    const uint32_t before = m.live_leases();
+    CHECK(pool.init(cfg(4, 4096), &m, &b, nullptr, &err) == MemoryStatus::AllocFailed);
+    CHECK(m.live_leases() == before);
+    CHECK(!pool.initialized());
+    // success: exactly one lease from pool 0, one memset_device zeroing gen table
+    b.fail_memset_times = 0;
+    const int memset_before = b.memset_calls;
+    CHECK(pool.init(cfg(4, 4096), &m, &b, nullptr, &err) == MemoryStatus::Ok);
+    CHECK(pool.initialized());
+    CHECK(m.live_leases() == before + 1);
+    CHECK(b.memset_calls == memset_before + 1);
+    // double init rejected
+    CHECK(pool.init(cfg(4, 4096), &m, &b, nullptr, &err) == MemoryStatus::AlreadyExists);
+    // generation table was zeroed on the device (device memory uses 0xCD garbage
+    // fill before init — only memset_device can have cleared it)
+    uint32_t gens[4] = {7, 7, 7, 7};
+    CHECK(b.readDev(pool.deviceGenerationTable(), gens, sizeof(gens)));
+    for (int i = 0; i < 4; ++i) CHECK(gens[i] == 0);
+    pool.shutdown();
+    CHECK(m.live_leases() == before);
+    CHECK(!pool.initialized());
+    CHECK(!pool.busy());
+    m.shutdown();
+}
+
+static void testAllocLoadLeaseCycle() {
+    ManagerFixture f;
+    CHECK(f.init());
     VramPagePool pool;
     std::string err;
-    PagePoolConfig cfg;
-    cfg.num_pages = 4;
-    cfg.page_bytes = kPageBytes;
-    CHECK(!pool.init(cfg, nullptr, nullptr, &err));
-    CHECK(err.find("VramPagePool::init") == 0);
-    cfg.num_pages = 0;
-    CHECK(!pool.init(cfg, &be, nullptr, &err));
-    cfg.num_pages = 4;
-    cfg.page_bytes = 0;
-    CHECK(!pool.init(cfg, &be, nullptr, &err));
-    cfg.page_bytes = 100;
-    CHECK(!pool.init(cfg, &be, nullptr, &err));
-    CHECK(be.live_bytes == 0);
-    cfg.page_bytes = kPageBytes;
-    CHECK(pool.init(cfg, &be, nullptr, &err));
-    CHECK(pool.initialized());
-    CHECK(!pool.init(cfg, &be, nullptr, &err));  // double init rejected
-    CHECK(err.find("already initialized") != std::string::npos);
-    CHECK(pool.numPages() == 4);
-    CHECK(pool.pageBytes() == kPageBytes);
-    CHECK(pool.deviceGenerationTable() != nullptr);
-    CHECK(pool.pagePtr(0) != nullptr && pool.pagePtr(4) == nullptr);
-    const size_t expected = 4 * kPageBytes + 4 * sizeof(uint32_t);
-    CHECK(pool.stats().live_bytes == expected);
-    pool.shutdown();
-    CHECK(!pool.initialized());
-    CHECK(be.live_bytes == 0);
-    CHECK(be.events_live == 0);
-}
+    CHECK(pool.init(cfg(3, 4096), &f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+    CHECK(pool.numPages() == 3);
+    CHECK(pool.pageBytes() == 4096);
+    CHECK(!pool.busy());
+    CHECK(pool.stats().free_pages == 3);
 
-static void testAllocGenerationAndLoad() {
-    MockBackend be;
-    be.delay_events = true;
-    VramPagePool pool;
-    PagePoolConfig cfg;
-    cfg.num_pages = 4;
-    cfg.page_bytes = kPageBytes;
-    CHECK(pool.init(cfg, &be, nullptr, nullptr));
-
-    uint32_t phys[4];
-    for (uint32_t i = 0; i < 4; ++i) {
-        phys[i] = pool.allocPage(keyOf(1, 0, i));
-        CHECK(phys[i] < 4);
-        CHECK(pool.pageState(phys[i]) == PageState::Reserved);
-        CHECK(pool.deviceGenerationTable()[phys[i]] == 1);
-    }
-    CHECK(pool.findPage(keyOf(1, 0, 2)) == phys[2]);
-    CHECK(pool.findPage(keyOf(1, 0, 9)) == kInvalidPage);
-    PageInfo info;
-    CHECK(pool.pageInfo(phys[0], &info));
-    CHECK(info.generation == 1 && info.key == keyOf(1, 0, 0));
-    CHECK(!pool.pageInfo(99, &info));
-    CHECK(pool.pageState(99) == PageState::Free);
-
-    // Async load: content visible only after copy event completes + poll().
-    std::vector<uint8_t> src(kPageBytes);
-    for (size_t i = 0; i < kPageBytes; ++i) src[i] = static_cast<uint8_t>(i * 7 + 3);
-    CHECK(pool.beginLoad(phys[0], src.data(), kPageBytes));
-    CHECK(pool.pageState(phys[0]) == PageState::Loading);
-    CHECK(pool.inFlightCopies() == 1);
-    CHECK(pool.stats().owned_events == 1);
-    CHECK(pool.stats().load_calls == 1);
-    CHECK(!pool.acquire(phys[0]));  // LOADING is not borrowable
-    CHECK(pool.poll() == 0);        // copy event not ready yet
-    CHECK(pool.pageState(phys[0]) == PageState::Loading);
-    be.completeAll();
-    CHECK(pool.poll() == 1);
-    CHECK(pool.pageState(phys[0]) == PageState::Ready);
-    CHECK(pool.inFlightCopies() == 0);
-    CHECK(pool.stats().owned_events == 0);
-    CHECK(std::memcmp(pool.pagePtr(phys[0]), src.data(), kPageBytes) == 0);
-
-    // Reload into LOADING cannot overwrite; invalid args rejected.
-    CHECK(!pool.beginLoad(phys[0], nullptr, kPageBytes));
-    CHECK(!pool.beginLoad(phys[0], src.data(), 0));
-    CHECK(!pool.beginLoad(phys[0], src.data(), kPageBytes + 1));
-    CHECK(!pool.beginLoad(99, src.data(), kPageBytes));
-    pool.shutdown();
-    CHECK(be.live_bytes == 0 && be.events_live == 0);
-}
-
-static void testLeasesAndProtection() {
-    MockBackend be;
-    VramPagePool pool;
-    PagePoolConfig cfg;
-    cfg.num_pages = 3;
-    cfg.page_bytes = kPageBytes;
-    CHECK(pool.init(cfg, &be, nullptr, nullptr));
-
-    const uint32_t p0 = pool.allocPage(keyOf(7, 1, 0));
-    const uint32_t p1 = pool.allocPage(keyOf(7, 1, 1));
-    const uint32_t p2 = pool.allocPage(keyOf(7, 1, 2));
-    CHECK(pool.allocPage(keyOf(7, 1, 3)) == kInvalidPage);  // no READY victim
-
-    // Load all three pages to READY (copy events stay pending until poll).
-    be.delay_events = true;
-    std::vector<uint8_t> src(kPageBytes, 0x5A);
-    for (uint32_t p : {p0, p1, p2}) {
-        CHECK(pool.beginLoad(p, src.data(), kPageBytes));
-    }
-    CHECK(pool.inFlightCopies() == 3);
-    be.completeAll();
-    CHECK(pool.poll() == 3);
-    CHECK(pool.pageState(p0) == PageState::Ready);
-    CHECK(pool.pageState(p1) == PageState::Ready);
-    CHECK(pool.pageState(p2) == PageState::Ready);
-
-    // Acquire twice -> refcount 2; IN_USE pages are never evicted.
-    CHECK(pool.acquire(p0));
-    CHECK(pool.acquire(p0));
+    const uint32_t p0 = pool.allocPage();
+    CHECK(p0 < 3);
     PageInfo info;
     CHECK(pool.pageInfo(p0, &info));
-    CHECK(info.state == PageState::InUse && info.refcount == 2);
-    CHECK(pool.release(p0));
+    CHECK(info.state == PageState::Reserved);
+    CHECK(info.generation == 1);
+    CHECK(f.backend.memset_calls == 1);  // init memset only: alloc uses H2D
+    // alloc bumped generation word via checked H2D (not a CPU store)
+    uint32_t gens[3] = {0, 0, 0};
+    CHECK(f.backend.readDev(pool.deviceGenerationTable(), gens, sizeof(gens)));
+    CHECK(gens[p0] == 1);
+    CHECK(f.backend.h2d_bytes >= 4);
+
+    // Load host bytes into p0
+    uint8_t src[4096];
+    for (int i = 0; i < 4096; ++i) src[i] = static_cast<uint8_t>(i * 7 + 1);
+    CHECK(pool.beginLoad(p0, src, sizeof(src)));
+    CHECK(pool.pageState(p0) == PageState::Loading);
+    CHECK(pool.poll() == 1);
+    CHECK(pool.pageState(p0) == PageState::Ready);
+    uint8_t got[4096];
+    CHECK(f.backend.readDev(pool.pagePtr(p0), got, sizeof(got)));
+    for (int i = 0; i < 4096; ++i) CHECK(got[i] == src[i]);
+    CHECK(pool.stats().owned_events == 0);
+
+    // acquire -> InUse; cannot beginSpill while InUse
+    CHECK(pool.acquire(p0));
     CHECK(pool.pageState(p0) == PageState::InUse);
+    CHECK(!pool.beginSpill(p0, got, sizeof(got)));
+    CHECK(pool.busy());
+    // markDirty on InUse allowed; dirty blocks retire and final release
+    CHECK(pool.markDirty(p0));
+    CHECK(pool.pageState(p0) == PageState::InUse);
+    CHECK(pool.pin(p0));  // pin while InUse ok
+    CHECK(pool.pageInfo(p0, &info) && info.pinned);
+    CHECK(pool.unpin(p0));
+    // release with dirty: refcount drops to 0 but page stays dirty; release()
+    // transitions to Ready while keeping dirty flag
     CHECK(pool.release(p0));
     CHECK(pool.pageState(p0) == PageState::Ready);
-    CHECK(!pool.release(p0));  // refcount already 0
-
-    // Pin protection: p0 was just touched, so p2 is the LRU READY page.
-    CHECK(pool.pin(p1));
-    CHECK(pool.pageState(p1) == PageState::Pinned);
-    uint32_t victim = kInvalidPage;
-    CHECK(pool.chooseVictim(&victim));
-    CHECK(victim == p2);
-    CHECK(pool.acquire(p2));
-    CHECK(pool.acquire(p0));
-    CHECK(!pool.chooseVictim(nullptr));  // p0/p2 IN_USE, p1 PINNED
-    CHECK(pool.allocPage(keyOf(7, 1, 4)) == kInvalidPage);
-    CHECK(pool.unpin(p1));
-    CHECK(pool.pageState(p1) == PageState::Ready);
-    CHECK(pool.chooseVictim(&victim) && victim == p1);
-
-    // Session protection.
-    pool.setSessionProtected(7, true);
-    CHECK(pool.sessionProtected(7));
-    CHECK(!pool.chooseVictim(nullptr));
-    pool.setSessionProtected(7, false);
-    CHECK(!pool.sessionProtected(7));
-    CHECK(pool.chooseVictim(&victim) && victim == p1);
-
-    // LOADING page immune to eviction: nothing else is a legal victim.
-    be.delay_events = true;
-    CHECK(pool.release(p2));
-    CHECK(pool.release(p0));
-    CHECK(pool.acquire(p2));
-    CHECK(pool.acquire(p0));
-    CHECK(pool.beginLoad(p1, src.data(), kPageBytes));
-    CHECK(pool.pageState(p1) == PageState::Loading);
-    CHECK(!pool.chooseVictim(nullptr));  // p0/p2 IN_USE, p1 LOADING
-    be.completeAll();
-    CHECK(pool.poll() >= 1);
-    CHECK(pool.pageState(p1) == PageState::Ready);
-    pool.shutdown();
-    CHECK(be.live_bytes == 0 && be.events_live == 0);
-}
-
-static void testEvictionLruAndRetire() {
-    MockBackend be;
-    be.delay_events = true;
-    VramPagePool pool;
-    PagePoolConfig cfg;
-    cfg.num_pages = 2;
-    cfg.page_bytes = kPageBytes;
-    CHECK(pool.init(cfg, &be, nullptr, nullptr));
-
-    const uint32_t p0 = pool.allocPage(keyOf(1, 0, 0));
-    const uint32_t p1 = pool.allocPage(keyOf(1, 0, 1));
-    std::vector<uint8_t> src(kPageBytes, 0x33);
-    CHECK(pool.beginLoad(p0, src.data(), kPageBytes));
-    CHECK(pool.beginLoad(p1, src.data(), kPageBytes));
-    be.completeAll();
-    CHECK(pool.poll() == 2);
-    // Touch p0 so p1 is LRU.
-    CHECK(pool.acquire(p0));
-    CHECK(pool.release(p0));
-    uint32_t victim = kInvalidPage;
-    CHECK(pool.chooseVictim(&victim) && victim == p1);
-
-    EvictedPage ev;
-    const uint32_t p2 = pool.allocPage(keyOf(1, 0, 2), &ev);
-    CHECK(p2 == p1);
-    CHECK(ev.key == keyOf(1, 0, 1));
-    CHECK(ev.generation == 1);
-    PageInfo info;
-    CHECK(pool.pageInfo(p2, &info));
-    CHECK(info.generation == 2);  // reuse bumps generation
-    CHECK(pool.deviceGenerationTable()[p2] == 2);
-    CHECK(pool.stats().evict_calls == 1);
-
-    // Explicit retire behind a caller-owned fence.
-    CHECK(!pool.retire(p2, nullptr));  // RESERVED not retirable
-    CHECK(pool.beginLoad(p2, src.data(), kPageBytes));
-    be.completeAll();
-    pool.poll();
-    CHECK(pool.pageState(p1) == PageState::Ready);
-    void * fence = be.event_create(true);  // created after completeAll: pending
-    CHECK(fence != nullptr);
-    CHECK(pool.retire(p1, fence));
-    CHECK(pool.pageState(p1) == PageState::Evicting);
-    CHECK(pool.poll() == 0);  // fence pending (not ready yet)
-    CHECK(pool.pageState(p1) == PageState::Evicting);
-    // p0 is READY and clean, so chooseVictim must pick p0, never EVICTING p1.
-    CHECK(pool.chooseVictim(&victim) && victim == p0);
-    CHECK(be.event_sync(fence));
+    CHECK(pool.pageInfo(p0, &info) && info.dirty);
+    CHECK(!pool.retire(p0, nullptr));  // dirty retire rejected
+    CHECK(pool.stats().dirty_retire_rejected >= 1);
+    // spill clears dirty via D2H
+    uint8_t spill_dst[4096];
+    CHECK(pool.beginSpill(p0, spill_dst, sizeof(spill_dst)));
+    CHECK(pool.pageState(p0) == PageState::Spilling);
     CHECK(pool.poll() == 1);
-    CHECK(pool.pageState(p1) == PageState::Free);
-    CHECK(!pool.retire(p1, fence));
-    CHECK(be.event_destroy(fence));
-
-    // releaseAfter with an already-ready fence: last lease drops -> EVICTING.
-    CHECK(pool.acquire(p0));
-    void * fence2 = be.event_create(true);
-    CHECK(be.event_sync(fence2));
-    CHECK(pool.releaseAfter(p0, fence2));
+    CHECK(pool.pageState(p0) == PageState::Ready);
+    CHECK(pool.pageInfo(p0, &info) && !info.dirty);
+    for (int i = 0; i < 4096; ++i) CHECK(spill_dst[i] == src[i]);
+    // retire clean page behind a caller fence event
+    void * fence = f.backend.event_create(false);
+    CHECK(fence != nullptr);
+    f.backend.delay_events = true;
+    CHECK(pool.retire(p0, fence));
     CHECK(pool.pageState(p0) == PageState::Evicting);
+    CHECK(pool.busy());
+    CHECK(pool.poll() == 0);
+    f.backend.completeAll();
     CHECK(pool.poll() == 1);
     CHECK(pool.pageState(p0) == PageState::Free);
-    CHECK(be.event_destroy(fence2));
+    CHECK(!pool.busy());
+    CHECK(f.backend.event_destroy(fence));
 
+    // reuse bumps generation (2) and publishes via H2D
+    uint32_t p0b = pool.allocPage();
+    CHECK(p0b == p0);
+    CHECK(pool.pageInfo(p0b, &info));
+    CHECK(info.generation == 2);
+    CHECK(f.backend.readDev(pool.deviceGenerationTable(), gens, sizeof(gens)));
+    CHECK(gens[p0] == 2);
+
+    // Exhaust pool
+    uint32_t pa = pool.allocPage();
+    uint32_t pb = pool.allocPage();
+    CHECK(pa < 3 && pb < 3);
+    CHECK(pool.allocPage() == kInvalidPage);  // no FREE page: never evicts
+    CHECK(pool.stats().alloc_calls >= 4);
+    // bring pa/pb to Ready through the normal async load path
+    f.backend.delay_events = false;
+    uint8_t tmp[4096] = {0};
+    CHECK(pool.beginLoad(pa, tmp, sizeof(tmp)));
+    CHECK(pool.poll() == 1);
+    CHECK(pool.beginLoad(pb, tmp, sizeof(tmp)));
+    CHECK(pool.poll() == 1);
+
+    // releaseAfter with in-flight compute fence -> Evicting -> poll reaps
+    CHECK(pool.acquire(pa));
+    void * fence2 = f.backend.event_create(false);
+    CHECK(pool.releaseAfter(pa, fence2));  // refcount 1 -> 0, retires behind fence
+    CHECK(pool.pageState(pa) == PageState::Evicting);
+    f.backend.completeAll();
+    CHECK(pool.poll() == 1);
+    CHECK(pool.pageState(pa) == PageState::Free);
+    CHECK(f.backend.event_destroy(fence2));
+
+    // releaseAfter on pinned slot keeps it Pinned instead of Evicting
+    CHECK(pool.acquire(pb));
+    CHECK(pool.pin(pb));
+    CHECK(pool.releaseAfter(pb, nullptr));
+    CHECK(pool.pageState(pb) == PageState::Pinned);
+    CHECK(pool.unpin(pb));
+    CHECK(pool.pageState(pb) == PageState::Ready);
+
+    // releaseAfter with nullptr fence reaps on next poll
+    CHECK(pool.acquire(pb));
+    CHECK(pool.releaseAfter(pb, nullptr));
+    CHECK(pool.pageState(pb) == PageState::Evicting);
+    CHECK(pool.poll() == 1);
+    CHECK(pool.pageState(pb) == PageState::Free);
+
+    // destroy guard: the remaining Reserved page keeps busy() true
+    CHECK(pool.busy());
+    // recycle p0b explicitly to make pool idle
+    CHECK(pool.beginLoad(p0b, tmp, sizeof(tmp)));
+    CHECK(pool.poll() == 1);
+    CHECK(pool.retire(p0b, nullptr));
+    CHECK(pool.poll() == 1);
+    CHECK(!pool.busy());
     pool.shutdown();
-    CHECK(be.live_bytes == 0 && be.events_live == 0);
+    CHECK(!pool.busy());
 }
 
-static void testDirtyFailClosed() {
-    MockBackend be;
-    be.delay_events = true;
-    VramPagePool pool;
-    PagePoolConfig cfg;
-    cfg.num_pages = 1;
-    cfg.page_bytes = kPageBytes;
-    CHECK(pool.init(cfg, &be, nullptr, nullptr));
+static void testFailurePaths() {
+    ManagerFixture f;
+    CHECK(f.init());
 
-    const uint32_t p = pool.allocPage(keyOf(3, 2, 0));
-    CHECK(p == 0);
-    std::vector<uint8_t> src(kPageBytes, 0x11);
-    CHECK(pool.beginLoad(p, src.data(), kPageBytes));
-    be.completeAll();
+    // generation H2D failure on alloc rolls back to FREE and decrements nothing
+    VramPagePool pool;
+    std::string err;
+    CHECK(pool.init(cfg(4, 4096), &f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+    f.backend.fail_h2d_times = 1;
+    CHECK(pool.allocPage() == kInvalidPage);
+    CHECK(pool.stats().free_pages == 4);
+    CHECK(pool.stats().copy_failures == 1);
+    CHECK(!pool.busy());
+    CHECK(pool.pageState(0) == PageState::Free);
+
+    // h2d failure on beginLoad: page back to Reserved, failure counted
+    const uint32_t p = pool.allocPage();
+    CHECK(p < 4);
+    uint8_t src[4096] = {1};
+    f.backend.fail_h2d_times = 1;
+    CHECK(!pool.beginLoad(p, src, sizeof(src)));
+    CHECK(pool.pageState(p) == PageState::Reserved);
+    CHECK(pool.stats().copy_failures == 2);
+    CHECK(pool.stats().owned_events == 0);
+
+    // event_create failure on beginLoad: state unchanged, no untracked copy
+    f.backend.fail_event_create_times = 1;
+    const uint64_t h2d_before = f.backend.h2d_bytes;
+    CHECK(!pool.beginLoad(p, src, sizeof(src)));
+    CHECK(f.backend.h2d_bytes == h2d_before);
+    CHECK(pool.pageState(p) == PageState::Reserved);
+    CHECK(pool.stats().event_errors == 1);
+
+    // event_record failure on beginLoad: event destroyed, stream_sync quiesce,
+    // state back to Reserved, no owned event leaked
+    f.backend.fail_event_record_times = 1;
+    const int live_ev_before = f.backend.events_live;
+    const int sync_before = f.backend.stream_sync_calls;
+    CHECK(!pool.beginLoad(p, src, sizeof(src)));
+    CHECK(f.backend.events_live == live_ev_before);
+    CHECK(f.backend.stream_sync_calls > sync_before);
+    CHECK(pool.pageState(p) == PageState::Reserved);
+    CHECK(pool.stats().owned_events == 0);
+    CHECK(pool.stats().event_errors == 2);
+
+    // pending beginLoad + event_query<0 => fail closed back to Reserved,
+    // errors counted, owned event destroyed
+    f.backend.delay_events = true;
+    CHECK(pool.beginLoad(p, src, sizeof(src)));
+    CHECK(pool.pageState(p) == PageState::Loading);
+    CHECK(pool.stats().owned_events == 1);
+    CHECK(pool.inFlightCopies() == 1);
+    f.backend.fail_event_query_negative_times = 1;
+    uint32_t errors = 0;
+    CHECK(pool.poll(&errors) == 0);
+    CHECK(errors == 1);
+    CHECK(pool.pageState(p) == PageState::Reserved);
+    CHECK(pool.stats().event_errors == 3);
+    CHECK(pool.stats().owned_events == 0);
+    CHECK(f.backend.events_live == live_ev_before);
+
+    // pending spill + event_query<0 => back to Ready with dirty preserved
+    f.backend.delay_events = false;
+    CHECK(pool.beginLoad(p, src, sizeof(src)));
+    CHECK(pool.pageState(p) == PageState::Loading);
     CHECK(pool.poll() == 1);
     CHECK(pool.pageState(p) == PageState::Ready);
-
-    // Simulate in-place mutation by the compute kernel.
-    std::memset(pool.pagePtr(p), 0x77, 64);
     CHECK(pool.markDirty(p));
+    f.backend.delay_events = true;
+    uint8_t dst[4096];
+    CHECK(pool.beginSpill(p, dst, sizeof(dst)));
+    CHECK(pool.pageState(p) == PageState::Spilling);
+    f.backend.fail_event_query_negative_times = 1;
+    CHECK(pool.poll(&errors) == 0 && errors == 1);
+    CHECK(pool.pageState(p) == PageState::Ready);
     PageInfo info;
     CHECK(pool.pageInfo(p, &info) && info.dirty);
+    CHECK(pool.stats().event_errors == 4);
 
-    // Dirty page must NOT be evicted implicitly nor retired directly.
-    CHECK(!pool.chooseVictim(nullptr));
-    CHECK(pool.allocPage(keyOf(3, 2, 1)) == kInvalidPage);
-    CHECK(pool.stats().dirty_victims_skipped == 1);
-    CHECK(!pool.retire(p, nullptr));
-    CHECK(pool.stats().dirty_retire_rejected == 1);
-    CHECK(pool.pageState(p) == PageState::Ready);
-
-    // releaseAfter on the last lease of a dirty page is fail-closed.
-    CHECK(pool.acquire(p));
-    CHECK(pool.markDirty(p));
-    CHECK(!pool.releaseAfter(p, nullptr));
-    CHECK(pool.stats().dirty_retire_rejected == 2);
-    CHECK(pool.pageState(p) == PageState::InUse);
-    CHECK(pool.release(p));
-    CHECK(pool.pageState(p) == PageState::Ready);
-
-    // Writeback: beginSpill -> poll (dirty cleared) -> retire(fence) -> poll.
-    std::vector<uint8_t> dst(kPageBytes, 0);
-    CHECK(pool.beginSpill(p, dst.data(), kPageBytes));
-    CHECK(pool.pageState(p) == PageState::Spilling);
-    CHECK(pool.inFlightCopies() == 1);
-    CHECK(pool.stats().spill_calls == 1);
-    CHECK(pool.allocPage(keyOf(3, 2, 1)) == kInvalidPage);  // SPILLING immune
-    CHECK(pool.poll() == 0);
-    be.completeAll();
+    // pending Evicting fence with event_query<0 stays Evicting (caller resolves)
+    CHECK(pool.beginSpill(p, dst, sizeof(dst)));  // in flight (delay_events=true)
+    f.backend.completeAll();
     CHECK(pool.poll() == 1);
-    CHECK(pool.pageState(p) == PageState::Ready);
     CHECK(pool.pageInfo(p, &info) && !info.dirty);
-    CHECK(std::memcmp(dst.data(), pool.pagePtr(p), kPageBytes) == 0);
-    CHECK(dst[0] == 0x77);
-
-    void * fence = be.event_create(true);  // not recorded -> pending
-    CHECK(fence != nullptr);
+    void * fence = f.backend.event_create(false);
     CHECK(pool.retire(p, fence));
+    f.backend.fail_event_query_negative_times = 1;
+    CHECK(pool.poll(&errors) == 0 && errors == 1);
     CHECK(pool.pageState(p) == PageState::Evicting);
-    CHECK(pool.poll() == 0);  // fence still pending
-    CHECK(pool.allocPage(keyOf(3, 2, 1)) == kInvalidPage);  // EVICTING immune
-    CHECK(be.event_sync(fence));
+    f.backend.completeAll();
     CHECK(pool.poll() == 1);
     CHECK(pool.pageState(p) == PageState::Free);
+    CHECK(f.backend.event_destroy(fence));
 
-    // Reuse: generation bumped, stale references detectable.
-    const uint32_t p2 = pool.allocPage(keyOf(3, 2, 1));
-    CHECK(p2 == 0);
-    PageInfo info2;
-    CHECK(pool.pageInfo(p2, &info2) && info2.generation == 2);
-    CHECK(pool.deviceGenerationTable()[p2] == 2);
-    CHECK(be.event_destroy(fence));
+    // d2h failure on beginSpill
+    f.backend.delay_events = false;
+    const uint32_t q = pool.allocPage();
+    CHECK(q < 4);
+    CHECK(pool.beginLoad(q, src, sizeof(src)));
+    CHECK(pool.poll() == 1);
+    CHECK(pool.markDirty(q));
+    f.backend.fail_d2h_times = 1;
+    CHECK(!pool.beginSpill(q, dst, sizeof(dst)));
+    CHECK(pool.pageState(q) == PageState::Ready);
+    CHECK(pool.stats().copy_failures >= 3);
+
     pool.shutdown();
-    CHECK(be.live_bytes == 0 && be.events_live == 0);
 }
 
-static void testStatsAccounting() {
-    MockBackend be;
+static void testGuardedDeviceMemory() {
+    // P0-2: device memory mapped PROT_NONE outside backend ops.  If any code
+    // path writes device pointers from the CPU (generation table, page arena)
+    // this test segfaults instead of silently passing.
+    ManagerFixture f;
+    CHECK(f.init(1u << 20, /*guard=*/true));
     VramPagePool pool;
-    PagePoolConfig cfg;
-    cfg.num_pages = 4;
-    cfg.page_bytes = kPageBytes;
-    CHECK(pool.init(cfg, &be, nullptr, nullptr));
-    const uint32_t a = pool.allocPage(keyOf(1, 0, 0));
-    const uint32_t b = pool.allocPage(keyOf(1, 0, 1));
-    std::vector<uint8_t> src(kPageBytes, 0x22);
-    CHECK(pool.beginLoad(a, src.data(), kPageBytes));
-    CHECK(pool.beginLoad(b, src.data(), kPageBytes));
-    CHECK(pool.poll() == 2);  // immediate events in default mock mode
-    CHECK(pool.acquire(b));
-    CHECK(pool.pin(a));
-    PagePoolStats st = pool.stats();
-    CHECK(st.pinned_pages == 1);
-    CHECK(st.in_use_pages == 1);
-    CHECK(st.free_pages == 2);
-    CHECK(st.alloc_calls == 2);
-    CHECK(st.generation_bumps == 2);
-    CHECK(st.free_pages + st.pinned_pages + st.in_use_pages +
-              st.reserved_pages + st.ready_pages + st.loading_pages +
-              st.spilling_pages + st.evicting_pages == 4);
+    std::string err;
+    CHECK(pool.init(cfg(2, 4096), &f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+    const uint32_t p = pool.allocPage();
+    CHECK(p < 2);
+    uint8_t src[4096];
+    for (int i = 0; i < 4096; ++i) src[i] = static_cast<uint8_t>(i ^ 0x5A);
+    CHECK(pool.beginLoad(p, src, sizeof(src)));
+    CHECK(pool.poll() == 1);
+    uint8_t got[4096];
+    CHECK(f.backend.readDev(pool.pagePtr(p), got, sizeof(got)));
+    CHECK(got[0] == (0 ^ 0x5A) && got[4095] == ((4095 & 0xFF) ^ 0x5A));
+    uint32_t gen = 0;
+    CHECK(f.backend.readDev(pool.deviceGenerationTable(), &gen, sizeof(gen)));
+    CHECK(gen == 1 || p != 0);  // readDev on the p-th word checked below
+    uint32_t gens[2] = {0, 0};
+    CHECK(f.backend.readDev(pool.deviceGenerationTable(), gens, sizeof(gens)));
+    CHECK(gens[p] == 1);
+    // free the page again so shutdown works
+    CHECK(pool.retire(p, nullptr));
+    CHECK(pool.poll() == 1);
+    CHECK(!pool.busy());
     pool.shutdown();
-    CHECK(be.live_bytes == 0 && be.events_live == 0);
 }
 
 int main() {
-    testInitValidation();
-    testAllocGenerationAndLoad();
-    testLeasesAndProtection();
-    testEvictionLruAndRetire();
-    testDirtyFailClosed();
-    testStatsAccounting();
-    if (g_fail == 0)
-        std::printf("test_page_pool: OK (%d checks)\n", g_checks);
-    else
-        std::printf("test_page_pool: FAILED (%d of %d checks)\n", g_fail, g_checks);
-    return g_fail == 0 ? 0 : 1;
+    testInitFailures();
+    testAllocLoadLeaseCycle();
+    testFailurePaths();
+    testGuardedDeviceMemory();
+    return finishTest("test_page_pool");
 }

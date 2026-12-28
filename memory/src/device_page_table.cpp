@@ -3,20 +3,27 @@
 
 namespace si::memory {
 
-bool DevicePageTable::init(const PageTableConfig & cfg, IMemoryBackend * backend,
-                           void * copy_stream, std::string * err) {
-    auto fail = [&](const std::string & m) {
-        if (err) *err = "DevicePageTable::init: " + m;
-        return false;
-    };
-    if (core_.initialized()) return fail("already initialized");
-    if (cfg.num_logical_pages == 0) return fail("num_logical_pages must be > 0");
+MemoryStatus DevicePageTable::init(const PageTableConfig & cfg, VramManager * mgr,
+                                   IMemoryBackend * backend, void * copy_stream,
+                                   std::string * err) {
+    if (core_.initialized()) {
+        if (err) *err = "DevicePageTable::init: already initialized";
+        return MemoryStatus::AlreadyExists;
+    }
+    if (cfg.num_logical_pages == 0) {
+        if (err) *err = "DevicePageTable::init: num_logical_pages must be > 0";
+        return MemoryStatus::InvalidArgument;
+    }
     std::string core_err;
-    if (!core_.init(cfg.num_logical_pages, backend, copy_stream, &core_err))
-        return fail(core_err);
+    const MemoryStatus st = core_.init(cfg.num_logical_pages, mgr, backend,
+                                       copy_stream, &core_err);
+    if (st != MemoryStatus::Ok) {
+        if (err) *err = "DevicePageTable::init: " + core_err;
+        return st;
+    }
     cfg_ = cfg;
     if (err) err->clear();
-    return true;
+    return MemoryStatus::Ok;
 }
 
 void DevicePageTable::shutdown() {

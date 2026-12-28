@@ -1,12 +1,27 @@
 // SegmentSlotPool + SegmentTable implementation — see
 // include/shallow_infra/memory/segment_table.hpp.
 //
-// Control-plane only: allocation/eviction, async copy tracking and the
+// Control-plane only: physical slot allocation, async copy tracking and the
 // double-buffered table publish/commit state machine.  All hot-path data
 // access is direct device pointers; no per-token host calls live here.
 #include "shallow_infra/memory/segment_table.hpp"
 
+#include <limits>
+
 namespace si::memory {
+
+namespace {
+
+bool isPowerOfTwo(size_t v) { return v != 0 && (v & (v - 1)) == 0; }
+
+bool alignUp(size_t v, size_t a, size_t * out) {
+    if (!isPowerOfTwo(a)) return false;
+    if (v > std::numeric_limits<size_t>::max() - (a - 1)) return false;
+    *out = (v + a - 1) / a * a;
+    return true;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // SegmentSlotState naming
@@ -32,81 +47,75 @@ const char * segmentSlotStateName(SegmentSlotState state) {
 
 SegmentSlotPool::~SegmentSlotPool() { shutdown(); }
 
-bool SegmentSlotPool::init(const SegmentPoolConfig & cfg, IMemoryBackend * backend,
-                           void * copy_stream, std::string * err) {
-    auto fail = [&](const std::string & m) {
-        if (err) *err = "SegmentSlotPool::init: " + m;
-        return false;
+MemoryStatus SegmentSlotPool::init(const SegmentPoolConfig & cfg, VramManager * mgr,
+                                   IMemoryBackend * backend, void * copy_stream,
+                                   std::string * err) {
+    auto fail = [&](MemoryStatus st, const char * m) {
+        if (err) *err = std::string("SegmentSlotPool::init: ") + m;
+        return st;
     };
-    if (backend_ != nullptr) return fail("already initialized");
-    if (!backend) return fail("null backend");
-    if (cfg.num_slots == 0) return fail("num_slots must be > 0");
-    if (cfg.slot_bytes == 0) return fail("slot_bytes must be > 0");
-
-    const uint32_t alignment = cfg.alignment ? cfg.alignment : 256u;
+    if (initialized()) return fail(MemoryStatus::AlreadyExists, "already initialized");
+    if (!mgr || !backend) return fail(MemoryStatus::InvalidArgument, "null manager/backend");
+    if (!mgr->initialized())
+        return fail(MemoryStatus::NotInitialized, "VramManager not initialized");
+    if (cfg.num_slots == 0) return fail(MemoryStatus::InvalidArgument, "num_slots must be > 0");
+    if (cfg.slot_bytes == 0) return fail(MemoryStatus::InvalidArgument, "slot_bytes must be > 0");
+    const size_t alignment = cfg.alignment ? cfg.alignment : 256u;
+    if (!isPowerOfTwo(alignment))
+        return fail(MemoryStatus::InvalidArgument, "alignment must be a power of two");
     if (cfg.slot_bytes % alignment != 0)
-        return fail("slot_bytes must be a multiple of alignment");
+        return fail(MemoryStatus::InvalidArgument, "slot_bytes must be a multiple of alignment");
+    if (cfg.slot_bytes > std::numeric_limits<size_t>::max() / cfg.num_slots)
+        return fail(MemoryStatus::InvalidArgument, "num_slots * slot_bytes overflows");
+    const size_t arena_bytes = static_cast<size_t>(cfg.num_slots) * cfg.slot_bytes;
+    const size_t gen_bytes = static_cast<size_t>(cfg.num_slots) * sizeof(uint32_t);
+    size_t arena_span = 0;
+    if (!alignUp(arena_bytes, alignment, &arena_span))
+        return fail(MemoryStatus::InvalidArgument, "arena size overflow");
+    if (arena_span > std::numeric_limits<size_t>::max() - gen_bytes)
+        return fail(MemoryStatus::InvalidArgument, "arena + generation table overflows");
+    const size_t total = arena_span + gen_bytes;
 
-    const size_t gen_bytes =
-        static_cast<size_t>(cfg.num_slots) * sizeof(uint32_t);
-    arena_bytes_ = static_cast<size_t>(cfg.num_slots) * cfg.slot_bytes;
-
-    void * arena = backend->device_alloc(arena_bytes_);
-    if (!arena) return fail("device_alloc slot arena failed");
-
-    void * gen = backend->device_alloc(gen_bytes);
-    if (!gen) {
-        backend->device_free(arena, arena_bytes_);
-        arena_bytes_ = 0;
-        return fail("device_alloc generation table failed");
+    const uint64_t lease = mgr->alloc_in_pool(0, Owner::ExpertCache,
+                                               Purpose::ExpertSlotPool, 0, total,
+                                               alignment);
+    if (lease == 0) return fail(MemoryStatus::AllocFailed, "VramManager arena lease failed");
+    Lease info;
+    if (!mgr->lease_info(lease, &info) || info.ptr == nullptr) {
+        mgr->release_now(lease);
+        return fail(MemoryStatus::Internal, "lease info unavailable");
+    }
+    auto * base = static_cast<uint8_t *>(info.ptr);
+    void * gen = base + arena_span;
+    // Never dereference a device pointer from the CPU: backend memset only.
+    if (!backend->memset_device(gen, 0, gen_bytes, copy_stream)) {
+        mgr->release_now(lease);
+        return fail(MemoryStatus::AllocFailed, "generation table memset_device failed");
     }
 
+    mgr_ = mgr;
+    lease_id_ = lease;
     backend_ = backend;
     copy_stream_ = copy_stream;
-    arena_ = arena;
+    arena_ = base;
     gen_dev_ = static_cast<uint32_t *>(gen);
     num_slots_ = cfg.num_slots;
     slot_bytes_ = cfg.slot_bytes;
-
+    arena_bytes_ = arena_bytes;
+    arena_span_ = arena_span;
+    gen_bytes_ = gen_bytes;
+    lease_bytes_ = total;
     gen_host_.assign(num_slots_, 0);
-    // Device-side generation words start at zero (no host dereference of a
-    // device pointer; the backend's memset covers real and mock backends).
-    if (!backend_->memset_device(gen_dev_, 0, gen_bytes, copy_stream_)) {
-        backend_->device_free(gen_dev_, gen_bytes);
-        backend_->device_free(arena_, arena_bytes_);
-        arena_ = nullptr;
-        gen_dev_ = nullptr;
-        arena_bytes_ = 0;
-        num_slots_ = 0;
-        slot_bytes_ = 0;
-        backend_ = nullptr;
-        return fail("generation table memset failed");
-    }
-
     slots_.assign(num_slots_, Slot{});
     stats_ = SegmentPoolStats{};
     stats_.free_slots = num_slots_;
+    stats_.live_bytes = total;
     clock_ = 1;
-    return true;
+    if (err) err->clear();
+    return MemoryStatus::Ok;
 }
 
-void SegmentSlotPool::shutdown() {
-    if (backend_) {
-        // Owned copy events die with the pool.  Caller-owned fence events are
-        // intentionally left for the caller to destroy.
-        for (Slot & s : slots_) {
-            if (s.event && s.event_owned) {
-                backend_->event_destroy(s.event);
-                s.event = nullptr;
-                s.event_owned = false;
-            }
-        }
-    }
-    if (backend_ && arena_) backend_->device_free(arena_, arena_bytes_);
-    if (backend_ && gen_dev_) {
-        backend_->device_free(
-            gen_dev_, static_cast<size_t>(num_slots_) * sizeof(uint32_t));
-    }
+void SegmentSlotPool::resetState() {
     arena_ = nullptr;
     gen_dev_ = nullptr;
     gen_host_.clear();
@@ -114,21 +123,38 @@ void SegmentSlotPool::shutdown() {
     num_slots_ = 0;
     slot_bytes_ = 0;
     arena_bytes_ = 0;
-    copy_stream_ = nullptr;
-    backend_ = nullptr;
+    arena_span_ = 0;
+    gen_bytes_ = 0;
+    lease_bytes_ = 0;
     clock_ = 1;
     stats_ = SegmentPoolStats{};
+}
+
+void SegmentSlotPool::shutdown() {
+    if (backend_) {
+        // Owned copy events die with the pool.  Caller-owned fence events are
+        // intentionally left for the caller to destroy.
+        for (Slot & s : slots_) {
+            if (s.event && s.event_owned) backend_->event_destroy(s.event);
+            s.event = nullptr;
+            s.event_owned = false;
+            s.fence = nullptr;
+        }
+    }
+    if (mgr_ && lease_id_ != 0) {
+        if (!mgr_->release_now(lease_id_)) mgr_->release(lease_id_);
+    }
+    mgr_ = nullptr;
+    lease_id_ = 0;
+    backend_ = nullptr;
+    copy_stream_ = nullptr;
+    resetState();
 }
 
 void * SegmentSlotPool::slotPtr(uint32_t slot) const {
     if (!arena_ || slot >= num_slots_) return nullptr;
     return static_cast<uint8_t *>(arena_) +
            static_cast<size_t>(slot) * slot_bytes_;
-}
-
-bool SegmentSlotPool::eventReady(void * ev) const {
-    if (!ev || !backend_) return false;
-    return backend_->event_query(ev) == 1;
 }
 
 void SegmentSlotPool::releaseOwnedEvent(Slot & s) {
@@ -140,12 +166,12 @@ void SegmentSlotPool::releaseOwnedEvent(Slot & s) {
     s.event_owned = false;
 }
 
-void SegmentSlotPool::setGeneration(uint32_t slot, uint32_t generation) {
+bool SegmentSlotPool::publishGeneration(uint32_t slot, uint32_t generation) {
+    if (!backend_ || slot >= num_slots_) return false;
     gen_host_[slot] = generation;
-    // Control-plane, low frequency: publish the generation word so kernels
-    // read it through device memory (async 4-byte H2D on the copy stream).
-    backend_->h2d(&gen_dev_[slot], &gen_host_[slot], sizeof(uint32_t),
-                  copy_stream_);
+    // Checked 4-byte H2D on the copy stream; failure rolls back the host word.
+    return backend_->h2d(&gen_dev_[slot], &gen_host_[slot], sizeof(uint32_t),
+                         copy_stream_);
 }
 
 bool SegmentSlotPool::chooseVictim(uint32_t * out_slot) const {
@@ -168,18 +194,25 @@ bool SegmentSlotPool::chooseVictim(uint32_t * out_slot) const {
     return found;
 }
 
-void SegmentSlotPool::resetSlotForAlloc(uint32_t slot) {
+bool SegmentSlotPool::resetSlotForAlloc(uint32_t slot) {
     Slot & s = slots_[slot];
+    const uint32_t old_gen = s.generation;
+    const uint32_t new_gen = old_gen + 1;
+    if (!publishGeneration(slot, new_gen)) {
+        gen_host_[slot] = old_gen;  // keep host/device words equal on failure
+        ++stats_.copy_failures;
+        return false;
+    }
     s.state = SegmentSlotState::Reserved;
-    s.generation += 1;
+    s.generation = new_gen;
     s.refcount = 0;
     s.pinned = false;
     s.lru_step = clock_++;
     s.event = nullptr;
     s.event_owned = false;
     s.fence = nullptr;
-    setGeneration(slot, s.generation);
     ++stats_.generation_bumps;
+    return true;
 }
 
 uint32_t SegmentSlotPool::allocSlot(EvictedSlot * out_evicted) {
@@ -196,16 +229,17 @@ uint32_t SegmentSlotPool::allocSlot(EvictedSlot * out_evicted) {
 
     if (slot == kInvalidSlot) {
         if (!chooseVictim(&slot)) return kInvalidSlot;  // nothing legal to take
-        const Slot & v = slots_[slot];
+        const uint32_t victim_gen = slots_[slot].generation;
+        if (!resetSlotForAlloc(slot)) return kInvalidSlot;  // gen publish failed
         ++stats_.evict_calls;
         if (out_evicted) {
             out_evicted->slot = slot;
-            out_evicted->generation = v.generation;
+            out_evicted->generation = victim_gen;
         }
+        return slot;
     }
 
-    resetSlotForAlloc(slot);
-    return slot;
+    return resetSlotForAlloc(slot) ? slot : kInvalidSlot;
 }
 
 bool SegmentSlotPool::beginLoad(uint32_t slot, const void * host_src,
@@ -222,13 +256,21 @@ bool SegmentSlotPool::beginLoad(uint32_t slot, const void * host_src,
 
     void * dst = slotPtr(slot);
     if (!dst) return false;
-    if (backend_->h2d(dst, host_src, bytes, copy_stream_) != true)
-        return false;
-
+    // Event is created BEFORE the copy and recorded AFTER: no untracked copy.
     void * ev = backend_->event_create(false);
-    if (!ev) return false;
+    if (!ev) {
+        ++stats_.event_errors;
+        return false;
+    }
+    if (!backend_->h2d(dst, host_src, bytes, copy_stream_)) {
+        backend_->event_destroy(ev);
+        ++stats_.copy_failures;
+        return false;
+    }
     if (!backend_->event_record(ev, copy_stream_)) {
         backend_->event_destroy(ev);
+        backend_->stream_sync(copy_stream_);  // quiesce untracked copy
+        ++stats_.event_errors;
         return false;
     }
 
@@ -325,31 +367,56 @@ bool SegmentSlotPool::unpin(uint32_t slot) {
     return true;
 }
 
-size_t SegmentSlotPool::poll() {
-    if (!initialized()) return 0;
-    size_t transitions = 0;
+uint32_t SegmentSlotPool::poll(uint32_t * out_errors) {
+    uint32_t transitions = 0;
+    uint32_t errors = 0;
+    if (!initialized()) {
+        if (out_errors) *out_errors = 0;
+        return 0;
+    }
 
     for (Slot & s : slots_) {
         if (s.state == SegmentSlotState::Loading) {
-            if (s.event != nullptr && eventReady(s.event)) {
+            if (s.event == nullptr) continue;
+            const int q = backend_->event_query(s.event);
+            if (q == 1) {
                 releaseOwnedEvent(s);
                 s.state = SegmentSlotState::Ready;
                 s.lru_step = clock_++;
                 ++transitions;
+            } else if (q < 0) {
+                releaseOwnedEvent(s);
+                s.state = SegmentSlotState::Reserved;  // load failed; retry
+                ++stats_.event_errors;
+                ++errors;
             }
         } else if (s.state == SegmentSlotState::Evicting) {
             // A null fence means the caller already synchronised; otherwise
             // the slot is reaped only once the compute fence completes.
-            if (s.fence == nullptr || eventReady(s.fence)) {
-                s.fence = nullptr;  // caller owns fence events
+            if (s.fence == nullptr) {
                 s.state = SegmentSlotState::Free;
                 s.refcount = 0;
                 s.pinned = false;
                 s.lru_step = 0;
                 ++transitions;
+            } else {
+                const int q = backend_->event_query(s.fence);
+                if (q == 1) {
+                    s.fence = nullptr;  // caller owns fence events
+                    s.state = SegmentSlotState::Free;
+                    s.refcount = 0;
+                    s.pinned = false;
+                    s.lru_step = 0;
+                    ++transitions;
+                } else if (q < 0) {
+                    // Fence state unknown: never recycle (fail-closed).
+                    ++stats_.event_errors;
+                    ++errors;
+                }
             }
         }
     }
+    if (out_errors) *out_errors = errors;
     return transitions;
 }
 
@@ -359,6 +426,16 @@ uint32_t SegmentSlotPool::inFlightCopies() const {
         if (s.event != nullptr || s.state == SegmentSlotState::Loading) ++n;
     }
     return n;
+}
+
+bool SegmentSlotPool::busy() const {
+    if (!initialized()) return false;
+    if (stats_.owned_events != 0) return true;
+    for (const Slot & s : slots_) {
+        if (s.state != SegmentSlotState::Free) return true;
+        if (s.event != nullptr || s.fence != nullptr) return true;
+    }
+    return false;
 }
 
 bool SegmentSlotPool::slotInfo(uint32_t slot, SegmentSlotInfo * out) const {
@@ -402,9 +479,11 @@ SegmentPoolStats SegmentSlotPool::stats() const {
         }
     }
 
-    st.live_bytes = initialized()
-        ? arena_bytes_ + static_cast<size_t>(num_slots_) * sizeof(uint32_t)
-        : 0;
+    st.owned_events = 0;
+    for (const Slot & s : slots_) {
+        if (s.event && s.event_owned) ++st.owned_events;
+    }
+    st.live_bytes = initialized() ? lease_bytes_ : 0;
     return st;
 }
 
@@ -412,22 +491,27 @@ SegmentPoolStats SegmentSlotPool::stats() const {
 // SegmentTable — thin, error-prefixed wrapper over DoubleBufferTable.
 // ---------------------------------------------------------------------------
 
-bool SegmentTable::init(const SegmentTableConfig & cfg, IMemoryBackend * backend,
-                       void * copy_stream, std::string * err) {
-    auto fail = [&](const std::string & m) {
-        if (err) *err = "SegmentTable::init: " + m;
-        return false;
-    };
-    if (core_.initialized()) return fail("already initialized");
-    if (cfg.num_experts == 0) return fail("num_experts must be > 0");
-
+MemoryStatus SegmentTable::init(const SegmentTableConfig & cfg, VramManager * mgr,
+                                IMemoryBackend * backend, void * copy_stream,
+                                std::string * err) {
+    if (core_.initialized()) {
+        if (err) *err = "SegmentTable::init: already initialized";
+        return MemoryStatus::AlreadyExists;
+    }
+    if (cfg.num_experts == 0) {
+        if (err) *err = "SegmentTable::init: num_experts must be > 0";
+        return MemoryStatus::InvalidArgument;
+    }
     std::string core_err;
-    if (!core_.init(cfg.num_experts, backend, copy_stream, &core_err))
-        return fail(core_err);
-
+    const MemoryStatus st = core_.init(cfg.num_experts, mgr, backend,
+                                       copy_stream, &core_err);
+    if (st != MemoryStatus::Ok) {
+        if (err) *err = "SegmentTable::init: " + core_err;
+        return st;
+    }
     cfg_ = cfg;
     if (err) err->clear();
-    return true;
+    return MemoryStatus::Ok;
 }
 
 void SegmentTable::shutdown() {
