@@ -26,8 +26,8 @@ cp /home/wpp/nexus/clevis/crates/foundation/clevis-codegen/templates/clevis_plug
    /home/wpp/shallow-infra/plugins/common/cpp/clevis_plugin.hpp
 # 3) 重新构建两个插件并核对描述符
 cd /home/wpp/shallow-infra
-bash plugins/shallow-infra-backend-hip-gfx906/build_clevis_plugin.sh
-bash plugins/shallow-infra-qwen4-core/build_clevis_plugin.sh
+bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh
+bash plugins/shallow-infra-engine/build_clevis_plugin.sh
 ```
 
 ### 线格式要点（bincode 1.3.3，已与官方实现核对）

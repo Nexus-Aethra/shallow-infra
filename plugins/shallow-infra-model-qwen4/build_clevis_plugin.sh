@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Build the Qwen4 model plugin (pure C ABI hot path + thin Clevis shell).
+# It owns model implementation/GGUF/tokenizer/Qwen4Engine only and links the
+# engine-core shared library; it NEVER compiles memory/src, embeds
+# MemoryInstance/VramManager, or constructs EngineRuntime (engine plugin owns
+# the single runtime/memory service and passes an opaque pointer at create).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$ROOT/../.." && pwd)"
+OUT_DIR="${1:-$ROOT/build/clevis-plugin}"
+mkdir -p "$OUT_DIR"
+P0_ENV="${SHALLOW_P0_ENV:-/home/wpp/shallow-infra-p0/env.sh}"
+if [[ -f "$P0_ENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$P0_ENV"
+fi
+
+CLEVIS_CLI="${CLEVIS_CLI:-}"
+if [[ -z "$CLEVIS_CLI" ]]; then CLEVIS_CLI="$(command -v clevis || true)"; fi
+if [[ -z "$CLEVIS_CLI" ]]; then
+  CLEVIS_CLI="$(find "${CLEVIS_REPO:-/home/wpp/nexus/clevis}" -path '*/target/release/clevis' -type f -perm -u+x 2>/dev/null | head -1 || true)"
+fi
+if [[ -n "$CLEVIS_CLI" && -x "$CLEVIS_CLI" ]]; then
+  TMP_SDK="$(mktemp -d)"
+  "$CLEVIS_CLI" sdk generate "$ROOT" --lang cpp --mode server --out "$TMP_SDK" >/dev/null
+  cp "$TMP_SDK/include/shallow_infra_model_qwen4.hpp" "$ROOT/generated/cpp/"
+  rm -rf "$TMP_SDK"
+else
+  echo "note: no Clevis CLI found; using checked-in generated header" >&2
+fi
+
+ENGINE_CORE_DIR="${ENGINE_CORE_DIR:-$REPO/build/engine}"
+if [[ ! -f "$ENGINE_CORE_DIR/libshallow_infra_engine_core.so" ]]; then
+  echo "building engine core..."
+  bash "$REPO/engine/build_engine_core.sh" "$ENGINE_CORE_DIR" >/dev/null
+fi
+MEM_INC="$REPO/memory/include"
+KERNEL_INC="$REPO/plugins/shallow-infra-backend-mi50/cpp"
+TMP_OBJ="$(mktemp -d)"
+trap 'rm -rf "$TMP_OBJ"' EXIT
+
+CXXFLAGS=(-O3 -std=c++17 -fPIC -fvisibility=hidden -Wall -Wextra
+  -Wno-unused-parameter -I"$ROOT/generated/cpp" -I"$ROOT/cpp"
+  -I"$ROOT/cpp/model" -I"$REPO/engine" -I"$MEM_INC" -I"$KERNEL_INC")
+g++ "${CXXFLAGS[@]}" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
+OBJS=("$TMP_OBJ/entry.o")
+for src in "$ROOT/cpp/model_qwen4.cpp" "$ROOT"/cpp/model/*.cpp; do
+  base="$(basename "${src%.cpp}")"
+  obj="$TMP_OBJ/${base}.o"
+  g++ "${CXXFLAGS[@]}" -fopenmp -c "$src" -o "$obj"
+  OBJS+=("$obj")
+done
+g++ -shared -O3 -fopenmp -o "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so" \
+  "${OBJS[@]}" -Wl,--no-as-needed -L"$ENGINE_CORE_DIR" -lshallow_infra_engine_core \
+  -Wl,-rpath,"$ENGINE_CORE_DIR"
+ls -lh "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so"
+
+# Gate: model plugin must not own memory/runtime.
+if nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so" | \
+     grep -Eq 'MemoryInstance|VramManager|CBackend|si_memory_instance_create'; then
+  echo "ERROR: model plugin defines memory/runtime symbols" >&2; exit 1
+fi
+if nm -D "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so" | \
+     grep -Eq 'EngineRuntimeC|EngineRuntimeD|VramManagerC|si_memory_instance_create'; then
+  echo "ERROR: model plugin constructs EngineRuntime/VramManager or creates MemoryInstance" >&2; exit 1
+fi

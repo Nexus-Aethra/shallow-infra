@@ -149,8 +149,8 @@ void require(bool condition, const std::string & message) {
 
 int main(int argc, char ** argv) {
     const std::string so_path = argc > 1 ? argv[1] :
-        "/home/wpp/si-wt/w5/plugins/shallow-infra-qwen4-core/build/clevis-plugin/"
-        "libclevis_shallow_infra_qwen4_core.so";
+        "/home/wpp/si-wt/w5/plugins/shallow-infra-engine/build/clevis-plugin/"
+        "libclevis_shallow_infra_engine.so";
     const std::string model_dir = argc > 2 ? argv[2] :
         "/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL";
     const std::string expected_text =
@@ -185,7 +185,7 @@ int main(int argc, char ** argv) {
                                  config.size());
     require(instance != nullptr, "plugin create failed");
 
-    const std::string service = "/shallow-infra/qwen4-core";
+    const std::string service = "/shallow-infra/engine";
     const std::string request_json =
         "{\"prompt\":\"The capital of France is\",\"max_tokens\":16,\"gpu\":true}";
     std::vector<uint8_t> payload(request_json.begin(), request_json.end());

@@ -2,6 +2,7 @@
 // Built on the target machine with:
 //   hipcc -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 ...
 #include <hip/hip_runtime.h>
+#include "mi50_card_api.h"
 
 #include <algorithm>
 #include <cmath>
@@ -95,9 +96,15 @@ bool check_gfx906_device(hipDeviceProp_t& prop, int& device_count, std::string& 
         error = "no HIP device found (hipGetDeviceCount == 0)";
         return false;
     }
-    err = hipGetDeviceProperties(&prop, 0);
+    const int card_index = si_hip_gfx906_device_index();
+    err = hipSetDevice(card_index);
     if (err != hipSuccess) {
-        error = "hipGetDeviceProperties(0) failed: " + hip_error_string(err);
+        error = "hipSetDevice(" + std::to_string(card_index) + ") failed: " + hip_error_string(err);
+        return false;
+    }
+    err = hipGetDeviceProperties(&prop, card_index);
+    if (err != hipSuccess) {
+        error = "hipGetDeviceProperties(" + std::to_string(card_index) + ") failed: " + hip_error_string(err);
         return false;
     }
     if (prop.warpSize != 64) {
@@ -146,16 +153,18 @@ extern "C" int si_hip_gfx906_info_json(char* out, size_t cap) {
     std::snprintf(
         body,
         sizeof(body),
-        "{\"ok\":true,\"plugin\":\"shallow-infra-backend-hip-gfx906\","
-        "\"backend\":\"hip-gfx906\",\"compiled_for\":\"gfx906\","
+        "{\"ok\":true,\"plugin\":\"shallow-infra-backend-mi50\","
+        "\"backend\":\"mi50-gfx906\",\"compiled_for\":\"gfx906\","
         "\"hip_version\":%d,\"runtime_version\":%d,"
-        "\"device_count\":%d,\"device\":0,\"device_name\":\"%s\","
+        "\"device_count\":%d,\"device\":%d,\"card_index\":%d,\"device_name\":\"%s\","
         "\"gcn_arch\":\"%s\",\"warp_size\":%d,\"cu_count\":%d,"
         "\"hbm_total_bytes\":%llu,\"hbm_free_bytes\":%llu,"
         "\"hbm_meminfo_ok\":%s,\"gfx906_target\":true}",
         HIP_VERSION,
         runtime_version,
         device_count,
+        si_hip_gfx906_device_index(),
+        si_hip_gfx906_device_index(),
         json_escape(prop.name).c_str(),
         json_escape(prop.gcnArchName).c_str(),
         prop.warpSize,
@@ -174,7 +183,7 @@ extern "C" int si_hip_gfx906_smoke_json(const char* /*payload*/, char* out, size
         return write_error(out, cap, "smoke.device", error);
     }
 
-    hipError_t err = hipSetDevice(0);
+    hipError_t err = hipSetDevice(si_hip_gfx906_device_index());
     if (err != hipSuccess) {
         return write_error(out, cap, "smoke.set_device", hip_error_string(err));
     }

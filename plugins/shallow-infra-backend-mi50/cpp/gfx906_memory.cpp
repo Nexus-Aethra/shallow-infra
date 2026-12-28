@@ -16,15 +16,29 @@
 // engine objects can include it.  Return convention: 0 = success, negative =
 // error; event_query additionally returns 1=complete / 0=not ready.
 #include "gfx906_memory_abi.h"
+#include "mi50_card_api.h"
 
 #include "shallow_infra/memory/backend.hpp"
 
 #include <hip/hip_runtime.h>
+#include <atomic>
 
 namespace {
 
 inline int hip_rc(hipError_t err) {
     return err == hipSuccess ? 0 : -static_cast<int>(err);
+}
+
+std::atomic<int> g_device_index{0};
+
+inline int apply_device() {
+    const int idx = g_device_index.load(std::memory_order_relaxed);
+    thread_local int last = -1;
+    if (last == idx) return 0;
+    const hipError_t err = hipSetDevice(idx);
+    if (err != hipSuccess) return hip_rc(err);
+    last = idx;
+    return 0;
 }
 
 inline hipStream_t as_stream(void * s) { return reinterpret_cast<hipStream_t>(s); }
@@ -34,11 +48,22 @@ inline hipEvent_t as_event(void * e) { return reinterpret_cast<hipEvent_t>(e); }
 
 extern "C" {
 
+int si_hip_gfx906_set_device(int device_index) {
+    if (device_index < 0) return -1;
+    g_device_index.store(device_index, std::memory_order_relaxed);
+    return 0;
+}
+
+int si_hip_gfx906_device_index(void) {
+    return g_device_index.load(std::memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // Physical HBM
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_mem_alloc(void ** out_ptr, size_t bytes) {
+    if (apply_device() != 0) return -1;
     if (out_ptr == nullptr || bytes == 0) return -1;
     void * ptr = nullptr;
     const hipError_t err = hipMalloc(&ptr, bytes);
@@ -53,6 +78,7 @@ int si_hip_gfx906_mem_free(void * ptr, size_t /*bytes*/) {
 }
 
 int si_hip_gfx906_mem_info(size_t * free_bytes, size_t * total_bytes) {
+    if (apply_device() != 0) return -1;
     if (free_bytes == nullptr || total_bytes == nullptr) return -1;
     size_t fb = 0, tb = 0;
     const hipError_t err = hipMemGetInfo(&fb, &tb);
@@ -123,6 +149,7 @@ int si_hip_gfx906_mem_memset(void * dst_dev, int value, size_t bytes, void * str
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_stream_create(void ** out_stream, int non_blocking) {
+    if (apply_device() != 0) return -1;
     if (out_stream == nullptr) return -1;
     hipStream_t s = nullptr;
     const unsigned flags = non_blocking ? hipStreamNonBlocking : hipStreamDefault;
@@ -156,6 +183,7 @@ int si_hip_gfx906_device_sync(void) {
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_event_create(void ** out_event, int blocking_sync) {
+    if (apply_device() != 0) return -1;
     if (out_event == nullptr) return -1;
     unsigned flags = hipEventDisableTiming;
     if (blocking_sync) flags |= hipEventBlockingSync;

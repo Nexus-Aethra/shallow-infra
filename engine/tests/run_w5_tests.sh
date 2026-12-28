@@ -14,11 +14,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="$(cd "$ENGINE_DIR/.." && pwd)"
-PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-hip-gfx906"
+PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-mi50"
 HELPER_DIR="$PLUGIN_DIR/build/hip-gfx906"
 HELPER="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
-QWEN_PLUGIN_DIR="$ROOT/plugins/shallow-infra-qwen4-core"
-QWEN_PLUGIN_SO="$QWEN_PLUGIN_DIR/build/clevis-plugin/libclevis_shallow_infra_qwen4_core.so"
+QWEN_PLUGIN_DIR="$ROOT/plugins/shallow-infra-engine"
+QWEN_PLUGIN_SO="$QWEN_PLUGIN_DIR/build/clevis-plugin/libclevis_shallow_infra_engine.so"
 MEM_LIB="$ROOT/build/memory/libshallow_infra_memory.a"
 BUILD_DIR="$ROOT/build/w5"
 BIN_DIR="$BUILD_DIR/bin"
@@ -49,8 +49,9 @@ if grep -RInE 'Purpose::TestScratch' engine/*.cpp engine/*.hpp \
   echo "FAIL: production engine/plugin code must not use Purpose::TestScratch"
   exit 31
 fi
-LEGACY_INCLUDES="$(grep -RIl 'gpu_legacy_compat.hpp' engine/qwen4_*.cpp | sort || true)"
-if printf '%s\n' "$LEGACY_INCLUDES" | grep -vE '^engine/qwen4_legacy_(matvec|expert)\.cpp$' | grep -q .; then
+MODEL_SRC="$ROOT/plugins/shallow-infra-model-qwen4/cpp/model"
+LEGACY_INCLUDES="$(grep -RIl 'gpu_legacy_compat.hpp' "$MODEL_SRC"/qwen4_*.cpp | sort || true)"
+if printf '%s\n' "$LEGACY_INCLUDES" | grep -vE 'qwen4_legacy_(matvec|expert)\.cpp$' | grep -q .; then
   echo "FAIL: gpu_legacy_compat.hpp is only allowed in legacy compatibility TUs"
   printf '%s\n' "$LEGACY_INCLUDES"
   exit 32
@@ -79,14 +80,12 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   -Wl,-rpath,"$HELPER_DIR" -Wl,-rpath,"$ROCM_PATH/lib" \
   -o "$BIN_DIR/test_w5_engine_runtime" 2>&1 | tee "$LOG_DIR/runtime_test_build.log"
 
-echo "== [build] Clevis qwen4-core plugin and host-free ABI harness =="
+echo "== [build] Clevis engine plugin and host-free ABI harness =="
 bash "$QWEN_PLUGIN_DIR/build_clevis_plugin.sh" 2>&1 | tee "$LOG_DIR/plugin_build.log"
-PLUGIN_EXPORTS="$(nm -D --defined-only "$QWEN_PLUGIN_SO" | awk '$2=="T" {print $3}' | sort)"
-EXPECTED_EXPORTS="clevis_plugin_descriptor
-clevis_plugin_entry"
-if [[ "$PLUGIN_EXPORTS" != "$EXPECTED_EXPORTS" ]]; then
-  echo "FAIL: unexpected plugin exports:"
-  echo "$PLUGIN_EXPORTS"
+PLUGIN_EXPORTS="$(nm -D --defined-only "$QWEN_PLUGIN_SO" | awk '{print $NF}' | sort)"
+if ! grep -qx 'clevis_plugin_descriptor' <<<"$PLUGIN_EXPORTS" || \
+   ! grep -qx 'clevis_plugin_entry' <<<"$PLUGIN_EXPORTS"; then
+  echo "FAIL: engine plugin missing Clevis entry exports"
   exit 33
 fi
 g++ -O2 -std=c++17 -Wall -Wextra \

@@ -245,3 +245,19 @@ typedef struct BackendApiV1 {
 8. **旧单体 qwen4 插件迁移退出时点**：新三件套与旧插件并行切换策略、旧 RPC API 是否保留兼容 facade、既有 `plugin.clevis` 是否在 P4 重写或新增。
 9. **Tokenizer/资源文件归属**：Tokenizer 是模型插件附带、engine 通用服务还是独立资源插件；模型权重文件路径/manifest 由谁解析（建议 engine 拥有加载，模型提供逻辑 tensor/布局映射）。
 10. **Windows/macOS 动态库**：backend 插件导出符号可见性/调用约定与 Linux 差异（参考 Clevis `doc/windows-support.md`）；是否首版 Linux 优先。
+---
+
+## 10. 实现落点（2026-12-28 拆分首版）
+
+本次已把旧的 `shallow-infra-qwen4-core` 单体插件拆成三插件 + 通用 engine core 共享库：
+
+| 组件 | 目录 | 产物 / ABI | 所有权 |
+|---|---|---|---|
+| 通用 engine 核心 | `engine/`（去掉 `qwen4*`） | `engine/build_engine_core.sh` → `build/engine/libshallow_infra_engine_core.so` | `EngineRuntime`、`VramManager` legacy 兼容对象、session/expert/page/scheduler；链接 `libshallow_infra_memory.so.0` 与 per-card MI50 backend plugin |
+| engine 插件 | `plugins/shallow-infra-engine/` | `libclevis_shallow_infra_engine.so`，服务 `/shallow-infra/engine` | 进程内唯一 engine 实例；`dlopen` model 插件走 `si_model_qwen4_*` 纯 C ABI；通过 backend plugin 绑定 `card=<n>` |
+| Qwen4 模型插件 | `plugins/shallow-infra-model-qwen4/`（`cpp/model/qwen4*`） | `libclevis_shallow_infra_model_qwen4.so`；`model_qwen4_api.h` 导出 `si_model_qwen4_*` | 只拥有 GGUF/Tokenizer/Qwen4Engine/层图/状态/量化描述；接收 engine 传入的 opaque `EngineRuntime*`，不构造 runtime、不碰 memory/backend |
+| MI50 每卡后端插件 | `plugins/shallow-infra-backend-mi50/`（原 `...-hip-gfx906`） | `libclevis_shallow_infra_backend_mi50.so`；编译内置全部 `gfx906_*.cpp`，导出 `si_hip_gfx906_*` + `si_mi50_card_*`；`card=<n>`/`SI_MI50_CARD_INDEX` | 每物理卡一个插件实例，拥有 raw device/copy/event/kernel C ABI；不链接 memory、不做逻辑页/驱逐策略 |
+
+`bundle.clevis` 已改为列出上述三个插件；CPU-only 合同门禁为
+`plugins/shallow-infra-engine/tests/run_split_contract.sh`（构建四件产物、检查 manifest/NEEDED 边界、
+dlopen 三插件、模型插件不构造 EngineRuntime/VramManager、后端不嵌入 memory）。

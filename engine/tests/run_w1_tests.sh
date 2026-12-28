@@ -24,7 +24,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="$(cd "$ENGINE_DIR/.." && pwd)"
-PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-hip-gfx906"
+PLUGIN_DIR="$ROOT/plugins/shallow-infra-backend-mi50"
 MEM_DIR="$ROOT/memory"
 BUILD_DIR="$ROOT/build/w1"
 LOG_DIR="$BUILD_DIR/logs"

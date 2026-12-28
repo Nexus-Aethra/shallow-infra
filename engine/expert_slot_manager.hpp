@@ -1,7 +1,7 @@
 // Shallow Infra — Qwen4 expert slot / residency state machine (C++17).
 //
 // Faithful, dependency-free port of the qwen4-core Rust `ParameterManager`
-// (plugins/shallow-infra-qwen4-core/src/param.rs).  It is the *policy* layer for
+// (plugins/shallow-infra-engine/src/param.rs).  It is the *policy* layer for
 // the GPU expert slot pool:
 //
 //   Free -> Loading -> Ready -> InUse -> Ready

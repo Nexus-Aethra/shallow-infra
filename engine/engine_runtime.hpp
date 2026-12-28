@@ -4,7 +4,7 @@
 //   * the single si::memory::VramManager used by standalone engine and the
 //     qwen4-core Clevis plugin;
 //   * the gfx906 IMemoryBackend factory result (physical HIP allocation stays
-//     inside plugins/shallow-infra-backend-hip-gfx906);
+//     inside plugins/shallow-infra-backend-mi50);
 //   * the DeviceBackend v2 GpuHandle and shared ICopyBackend;
 //   * W4 PageManagers / SessionManager / ExpertCache / PredictorBridge.
 //

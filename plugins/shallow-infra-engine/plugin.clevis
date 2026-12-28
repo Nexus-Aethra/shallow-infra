@@ -1,0 +1,20 @@
+plugin shallow-infra-engine 0.1.0
+description Shallow Infra engine plugin (single owner): process-wide EngineRuntime, memory service/VRAM manager, session/expert/KV/GDN/indexer scheduling, model-plugin orchestration and MI50 per-card backend binding
+mount /shallow-infra/engine
+state 1
+concurrency 2
+
+provide /shallow-infra/engine 1 {
+  description Shallow Infra engine control-plane RPCs (model/backend execution is reached through direct C ABI from this engine)
+  rpc info(bytes) -> bytes
+  rpc state(bytes) -> bytes
+  rpc reset(bytes) -> bytes
+  rpc begin_step(bytes) -> bytes
+  rpc end_step(bytes) -> bytes
+  rpc step(bytes) -> bytes
+  rpc kv_tentative(bytes) -> bytes
+  rpc hip_info(bytes) -> bytes
+  rpc nexus_map_attach(bytes) -> bytes
+  rpc nexus_map_detach(bytes) -> bytes
+  rpc upload_complete(bytes) -> bytes
+}

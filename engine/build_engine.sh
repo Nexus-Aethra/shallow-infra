@@ -13,7 +13,7 @@
 #
 # Helper library resolution order:
 #   1. $SHALLOW_HIP_RUNTIME
-#   2. this worktree's plugin build: plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906
+#   2. this worktree's plugin build: plugins/shallow-infra-backend-mi50/build/hip-gfx906
 #   3. shared runtime dir: /home/wpp/shallow-infra-runtime/hip-gfx906
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -25,7 +25,7 @@ if [[ -f /home/wpp/shallow-infra-p0/env.sh ]]; then
   # shellcheck disable=SC1091
   source /home/wpp/shallow-infra-p0/env.sh
 fi
-WT_HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906"
+WT_HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-mi50/build/hip-gfx906"
 if [[ -n "${SHALLOW_HIP_RUNTIME:-}" ]]; then
   HIP_RT="$SHALLOW_HIP_RUNTIME"
 elif [[ -f "$WT_HELPER_DIR/libshallow_infra_hip_gfx906.so" ]]; then
@@ -35,7 +35,7 @@ else
 fi
 HELPER="$HIP_RT/libshallow_infra_hip_gfx906.so"
 if [[ ! -f "$HELPER" ]]; then
-  echo "missing gfx906 helper: $HELPER (build it with plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh)" >&2
+  echo "missing gfx906 helper: $HELPER (build it with plugins/shallow-infra-backend-mi50/build_hip_gfx906.sh)" >&2
   exit 1
 fi
 for sym in si_hip_gfx906_gemv_q8_0_f32 si_hip_gfx906_gemv_q4_K_f32 si_hip_gfx906_gemv_q5_K_f32 si_hip_gfx906_gemv_q6_K_f32; do
@@ -46,7 +46,8 @@ for sym in si_hip_gfx906_gemv_q8_0_f32 si_hip_gfx906_gemv_q4_K_f32 si_hip_gfx906
 done
 echo "using gfx906 helper: $HELPER"
 
-KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/cpp"
+KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-mi50/cpp"
+MODEL_SRC="$WT_ROOT/plugins/shallow-infra-model-qwen4/cpp/model"
 MEM_INC="$WT_ROOT/memory/include"
 # Build the unique shared shallow-infra-memory library (P0-1; no .a).
 bash "$WT_ROOT/memory/build_memory.sh" "$WT_ROOT/build/memory"
@@ -61,11 +62,19 @@ for src in *.cpp; do
   obj="$OBJ/$name.o"
   rm -f "$obj"
   if [[ "$src" == "gpu_hip.cpp" ]]; then
-    "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
+    "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
     g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
-      -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
+      -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   fi
+  OBJS+=("$obj")
+done
+for src in "$MODEL_SRC"/qwen4*.cpp; do
+  name="$(basename "${src%.cpp}")"
+  obj="$OBJ/$name.o"
+  rm -f "$obj"
+  g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
+    -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   OBJS+=("$obj")
 done
 g++ -O3 -fopenmp "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" \

@@ -1,7 +1,7 @@
 // Shallow Infra gfx906 HIP helper — physical device memory & transfer C ABI.
 //
 // FROZEN ABI (Organizer, 2026-12-27, branch gpu/execution-chain).
-// Implemented in plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp
+// Implemented in plugins/shallow-infra-backend-mi50/cpp/gfx906_memory.cpp
 // (compiled into libshallow_infra_hip_gfx906.so).  THIS helper file is the
 // ONLY place in the whole stack allowed to call hipMalloc / hipFree /
 // hipMemGetInfo / hipHostMalloc and raw hip stream/event/copy APIs for the

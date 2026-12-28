@@ -2,7 +2,7 @@
 // attention GPU wrappers.
 //
 // The wrappers in gpu_qsa_indexer.* / gpu_qsa_attention.* are thin, asynchronous
-// adapters over the C ABI in plugins/shallow-infra-backend-hip-gfx906/cpp/
+// adapters over the C ABI in plugins/shallow-infra-backend-mi50/cpp/
 // gfx906_qsa_*_abi.h.  They take the frozen si::GpuHandle, pass
 // gpu_compute_stream(h) as the opaque stream, and never synchronize or perform
 // implicit H2D/D2H.  Every shape comes from runtime arguments (typically

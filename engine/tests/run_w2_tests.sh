@@ -30,7 +30,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"  # engine/tests
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WT_DIR="$(cd "$ENGINE_DIR/.." && pwd)"
-PLUGIN_DIR="$WT_DIR/plugins/shallow-infra-backend-hip-gfx906"
+PLUGIN_DIR="$WT_DIR/plugins/shallow-infra-backend-mi50"
 HELPER_DIR="$PLUGIN_DIR/build/hip-gfx906"
 HELPER_LIB="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
 BUILD_DIR="$WT_DIR/build/w2-test"

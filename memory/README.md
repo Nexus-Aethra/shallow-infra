@@ -12,8 +12,8 @@ operator plugins MUST NOT statically or dynamically embed a memory library imple
 call `si_memory_instance_create` / `si_memory_instance_destroy`.  They may only consume the
 engine-injected handle/function table or resolve consumer C ABI symbols (`si_memory_instance_get`
 yielding the host's same token, and `si_*` operations) against the one shared object.  In this
-repo `plugins/shallow-infra-qwen4-core` is the single engine plugin (embeds `engine/`);
-`plugins/shallow-infra-backend-hip-gfx906` is a hardware/operator executor plugin whose build must
+repo `plugins/shallow-infra-engine` is the single engine plugin (embeds `engine/`);
+`plugins/shallow-infra-backend-mi50` is a hardware/operator executor plugin whose build must
 not reference the memory library.  The cross-DSO gate models host/engine as creator/owner and the
 plugin as a consume-only executor.
 
@@ -139,7 +139,7 @@ bash memory/tests/run_tests.sh   # plain + ASan/UBSan + throwing + concurrent + 
 `si_memory_instance_get`).  Never embed a static archive into engine and plugin: each embedded
 copy duplicates `MemoryInstance`/`VramManager` and breaks the process-wide singleton.  The C++
 symbols are hidden in the `.so` (exports `si_*` only); `si_*` is the cross-DSO surface.
-- Old standalone engine (`engine/build_engine.sh`) / `shallow-infra-qwen4-core` dynamic-link
+- Old standalone engine (`engine/build_engine.sh`) / `shallow-infra-engine` dynamic-link
   `libshallow_infra_memory.so.0` (NEEDED) and compile ONLY the deprecated legacy C++
   `VramManager` compatibility object (`vram_manager.cpp`, residency/migration methods marked
   `[[deprecated]]`); they do NOT embed `MemoryInstance`/C ABI registries/adapters into plugin
@@ -150,7 +150,7 @@ symbols are hidden in the `.so` (exports `si_*` only); `si_*` is the cross-DSO s
   exact token, and `nm`/`readelf` verify the plugin has no embedded singleton/global registry and
   `NEEDED` is `libshallow_infra_memory.so.0`.
 
-Backends: `plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp` implements
+Backends: `plugins/shallow-infra-backend-mi50/cpp/gfx906_memory.cpp` implements
 `IMemoryBackend` and exports `si_hip_gfx906_memory_backend()` (`gfx906_memory_abi.h`).
 
 Design: `docs/design/09_MEMORY_CORE_ABI_V0.md` (layering diagram, ABI 0.1.0, lifecycle/handle/
