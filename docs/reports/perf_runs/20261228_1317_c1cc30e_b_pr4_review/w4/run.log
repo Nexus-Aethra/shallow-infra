@@ -1,0 +1,24 @@
+==> building shallow-infra-memory static library
+built: /home/wpp/si-wt/gpu-audit/.review-b2/memory/build/libshallow_infra_memory.a
+==> compiling gpu_hip.cpp (thin C ABI + si::memory wrapper, g++)
+==> build test_session_state
+==> run test_session_state (CPU)
+  [qwen4] bytes/session device = 629446656 (600.29 MiB); attention page = 65536 B; indexer pool/page = 51200000 B
+test_session_state: OK (115 checks)
+==> build test_page_manager
+==> run test_page_manager (CPU)
+test_page_manager: OK (207 checks)
+==> build test_expert_cache
+==> run test_expert_cache (CPU)
+test_expert_cache: OK (153 checks)
+==> build test_predictor_bridge
+==> run test_predictor_bridge (CPU)
+test_predictor_bridge: OK (86 checks)
+==> build test_vram_w4_integration
+==> run test_vram_w4_integration (CPU)
+[w4-vram] alloc_slot failed on 'w4_expert_gate_L0' hint=0
+test_vram_w4_integration: OK (500 checks)
+==> build test_w7_expert_sync
+==> run test_w7_expert_sync (CPU)
+test_w7_expert_sync: OK (802 checks)
+W4_TESTS: ALL PASSED

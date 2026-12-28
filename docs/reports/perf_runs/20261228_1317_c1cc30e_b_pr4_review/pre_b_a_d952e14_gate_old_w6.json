@@ -1,0 +1,77 @@
+{
+  "verdict": "FAIL",
+  "rows": [
+    {
+      "name": "decode 时延",
+      "ref": "433.7",
+      "cur": "394.5",
+      "delta": "-9.0%",
+      "thr": "≤ +15%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "每 forward host_syncs",
+      "ref": "2396",
+      "cur": "531.5",
+      "delta": "-77.8%",
+      "thr": "≤ +10%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "每 forward H2D 字节",
+      "ref": "5e+08",
+      "cur": "5.006e+08",
+      "delta": "+0.1%",
+      "thr": "≤ +10%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "每 forward D2H 字节",
+      "ref": "7.606e+07",
+      "cur": "7.32e+07",
+      "delta": "-3.8%",
+      "thr": "≤ +10%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "每 forward 专家 demand load",
+      "ref": "158.1",
+      "cur": "74.45",
+      "delta": "-52.9%",
+      "thr": "≤ +15%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "每 forward 专家驱逐",
+      "ref": "140.9",
+      "cur": "0.55",
+      "delta": "-99.6%",
+      "thr": "≤ +15%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "VRAM 峰值",
+      "ref": "3.848e+09",
+      "cur": "9.798e+09",
+      "delta": "+154.6%",
+      "thr": "≤ +5%",
+      "verdict": "FAIL"
+    },
+    {
+      "name": "cleanup 残留 event",
+      "ref": "1700",
+      "cur": "140",
+      "delta": "-91.8%",
+      "thr": "≤ +10%",
+      "verdict": "PASS"
+    },
+    {
+      "name": "cleanup 残留 lease",
+      "ref": "2515",
+      "cur": "1.108e+04",
+      "delta": "+340.4%",
+      "thr": "≤ +10%",
+      "verdict": "FAIL"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+B2 driver pid=541286 EV=/home/wpp/si-wt/gpu-audit/docs/reports/perf_runs/20261228_1317_c1cc30e_b_pr4_review
+=== STAGE w1 start 13:18:38 ===
+=== STAGE w1 rc=0 end 13:20:03 ===
+=== STAGE w2 start 13:20:03 ===
+=== STAGE w2 rc=0 end 13:21:35 ===
+=== STAGE w3 start 13:21:35 ===
+=== STAGE w3 rc=0 end 13:23:22 ===
+=== STAGE w4 start 13:23:22 ===
+=== STAGE w4 rc=0 end 13:26:24 ===
+=== STAGE w5_def start 13:26:24 ===
+=== STAGE w5_def rc=0 end 13:32:16 ===
+=== STAGE w5_async start 13:32:16 ===
+=== STAGE w5_async rc=0 end 13:38:04 ===
+=== STAGE harness_def start 13:38:05 ===
+=== STAGE harness_def rc=1 end 13:38:05 ===
+=== STAGE harness_async start 13:38:05 ===
+=== STAGE harness_async rc=1 end 13:38:05 ===

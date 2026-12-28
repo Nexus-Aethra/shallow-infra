@@ -1,0 +1,4 @@
+  File "/home/wpp/si-wt/gpu-audit/.review-b2/engine/tests/perf/run_perf.sh", line 95
+    --quick) MODE="quick"; REPS=1; DO_SWEEP=0; DO_ONCE=0; shift ;;
+           ^
+SyntaxError: closing parenthesis ')' does not match opening parenthesis '[' on line 93

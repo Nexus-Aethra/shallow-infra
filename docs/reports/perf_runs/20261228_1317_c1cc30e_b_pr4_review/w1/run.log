@@ -1,0 +1,582 @@
+== [1/4] helper .so (gfx906_memory C ABI + IMemoryBackend factory) ==
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:184:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  184 |         hipStreamSynchronize(ex->compute_stream);
+      |         ^~~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:187:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  187 |         hipStreamSynchronize(ex->copy_stream);
+      |         ^~~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:191:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  191 |             hipEventDestroy(ex->events[i]);
+      |             ^~~~~~~~~~~~~~~ ~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:196:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  196 |         hipStreamDestroy(ex->compute_stream);
+      |         ^~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:200:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  200 |         hipStreamDestroy(ex->copy_stream);
+      |         ^~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:203:40: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  203 |     if (ex->d_weight_slots != nullptr) hipFree(ex->d_weight_slots);
+      |                                        ^~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:205:43: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  205 |         if (ex->d_slot_map[i] != nullptr) hipFree(ex->d_slot_map[i]);
+      |                                           ^~~~~~~ ~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:206:43: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  206 |         if (ex->h_slot_map[i] != nullptr) hipHostFree(ex->h_slot_map[i]);
+      |                                           ^~~~~~~~~~~ ~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:207:46: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  207 |         if (ex->d_assignments[i] != nullptr) hipFree(ex->d_assignments[i]);
+      |                                              ^~~~~~~ ~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:208:46: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  208 |         if (ex->h_assignments[i] != nullptr) hipHostFree(ex->h_assignments[i]);
+      |                                              ^~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:210:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  210 |     if (ex->d_x != nullptr) hipFree(ex->d_x);
+      |                             ^~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:211:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  211 |     if (ex->h_x != nullptr) hipHostFree(ex->h_x);
+      |                             ^~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:212:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  212 |     if (ex->d_y != nullptr) hipFree(ex->d_y);
+      |                             ^~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:213:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  213 |     if (ex->h_y != nullptr) hipHostFree(ex->h_y);
+      |                             ^~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:301:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  301 |             hipHostUnregister(ptr);
+      |             ^~~~~~~~~~~~~~~~~ ~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:572:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  572 |         hipGetLastError();
+      |         ^~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:578:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  578 |             hipGetLastError();
+      |             ^~~~~~~~~~~~~~~
+17 warnings generated when compiling for gfx906.
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:184:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  184 |         hipStreamSynchronize(ex->compute_stream);
+      |         ^~~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:187:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  187 |         hipStreamSynchronize(ex->copy_stream);
+      |         ^~~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:191:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  191 |             hipEventDestroy(ex->events[i]);
+      |             ^~~~~~~~~~~~~~~ ~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:196:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  196 |         hipStreamDestroy(ex->compute_stream);
+      |         ^~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:200:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  200 |         hipStreamDestroy(ex->copy_stream);
+      |         ^~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:203:40: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  203 |     if (ex->d_weight_slots != nullptr) hipFree(ex->d_weight_slots);
+      |                                        ^~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:205:43: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  205 |         if (ex->d_slot_map[i] != nullptr) hipFree(ex->d_slot_map[i]);
+      |                                           ^~~~~~~ ~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:206:43: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  206 |         if (ex->h_slot_map[i] != nullptr) hipHostFree(ex->h_slot_map[i]);
+      |                                           ^~~~~~~~~~~ ~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:207:46: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  207 |         if (ex->d_assignments[i] != nullptr) hipFree(ex->d_assignments[i]);
+      |                                              ^~~~~~~ ~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:208:46: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  208 |         if (ex->h_assignments[i] != nullptr) hipHostFree(ex->h_assignments[i]);
+      |                                              ^~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:210:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  210 |     if (ex->d_x != nullptr) hipFree(ex->d_x);
+      |                             ^~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:211:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  211 |     if (ex->h_x != nullptr) hipHostFree(ex->h_x);
+      |                             ^~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:212:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  212 |     if (ex->d_y != nullptr) hipFree(ex->d_y);
+      |                             ^~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:213:29: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  213 |     if (ex->h_y != nullptr) hipHostFree(ex->h_y);
+      |                             ^~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:301:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  301 |             hipHostUnregister(ptr);
+      |             ^~~~~~~~~~~~~~~~~ ~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:572:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  572 |         hipGetLastError();
+      |         ^~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_executor.cpp:578:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  578 |             hipGetLastError();
+      |             ^~~~~~~~~~~~~~~
+17 warnings generated when compiling for host.
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:203:24: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  203 |         if (h2d_start) hipEventDestroy(h2d_start);
+      |                        ^~~~~~~~~~~~~~~ ~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:204:22: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  204 |         if (h2d_end) hipEventDestroy(h2d_end);
+      |                      ^~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:205:27: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  205 |         if (kernel_start) hipEventDestroy(kernel_start);
+      |                           ^~~~~~~~~~~~~~~ ~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:206:25: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  206 |         if (kernel_end) hipEventDestroy(kernel_end);
+      |                         ^~~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:207:24: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  207 |         if (d2h_start) hipEventDestroy(d2h_start);
+      |                        ^~~~~~~~~~~~~~~ ~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:208:22: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  208 |         if (d2h_end) hipEventDestroy(d2h_end);
+      |                      ^~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:209:20: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  209 |         if (dev_a) hipFree(dev_a);
+      |                    ^~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:210:20: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  210 |         if (dev_b) hipFree(dev_b);
+      |                    ^~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:211:20: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  211 |         if (dev_c) hipFree(dev_c);
+      |                    ^~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:241:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  241 |     hipEventRecord(h2d_start, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:246:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  246 |     hipEventRecord(h2d_end, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:247:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  247 |     hipEventSynchronize(h2d_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:254:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  254 |     hipEventRecord(kernel_start, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:257:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  257 |     hipEventRecord(kernel_end, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:258:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  258 |     hipEventSynchronize(kernel_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:264:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  264 |     hipEventRecord(d2h_start, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:266:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  266 |     hipEventRecord(d2h_end, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:267:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  267 |     hipEventSynchronize(d2h_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:276:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  276 |     hipEventElapsedTime(&h2d_ms, h2d_start, h2d_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:277:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  277 |     hipEventElapsedTime(&kernel_ms, kernel_start, kernel_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:278:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  278 |     hipEventElapsedTime(&d2h_ms, d2h_start, d2h_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+21 warnings generated when compiling for gfx906.
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:203:24: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  203 |         if (h2d_start) hipEventDestroy(h2d_start);
+      |                        ^~~~~~~~~~~~~~~ ~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:204:22: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  204 |         if (h2d_end) hipEventDestroy(h2d_end);
+      |                      ^~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:205:27: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  205 |         if (kernel_start) hipEventDestroy(kernel_start);
+      |                           ^~~~~~~~~~~~~~~ ~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:206:25: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  206 |         if (kernel_end) hipEventDestroy(kernel_end);
+      |                         ^~~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:207:24: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  207 |         if (d2h_start) hipEventDestroy(d2h_start);
+      |                        ^~~~~~~~~~~~~~~ ~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:208:22: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  208 |         if (d2h_end) hipEventDestroy(d2h_end);
+      |                      ^~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:209:20: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  209 |         if (dev_a) hipFree(dev_a);
+      |                    ^~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:210:20: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  210 |         if (dev_b) hipFree(dev_b);
+      |                    ^~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:211:20: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  211 |         if (dev_c) hipFree(dev_c);
+      |                    ^~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:241:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  241 |     hipEventRecord(h2d_start, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:246:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  246 |     hipEventRecord(h2d_end, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:247:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  247 |     hipEventSynchronize(h2d_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:254:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  254 |     hipEventRecord(kernel_start, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:257:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  257 |     hipEventRecord(kernel_end, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:258:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  258 |     hipEventSynchronize(kernel_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:264:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  264 |     hipEventRecord(d2h_start, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:266:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  266 |     hipEventRecord(d2h_end, nullptr);
+      |     ^~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:267:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  267 |     hipEventSynchronize(d2h_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:276:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  276 |     hipEventElapsedTime(&h2d_ms, h2d_start, h2d_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:277:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  277 |     hipEventElapsedTime(&kernel_ms, kernel_start, kernel_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_hip.cpp:278:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  278 |     hipEventElapsedTime(&d2h_ms, d2h_start, d2h_end);
+      |     ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+21 warnings generated when compiling for host.
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:708:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  708 |             hipFree(ptr);
+      |             ^~~~~~~ ~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:713:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  713 |             hipFree(ptr);
+      |             ^~~~~~~ ~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:728:31: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  728 |         if (start != nullptr) hipEventDestroy(start);
+      |                               ^~~~~~~~~~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:729:30: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  729 |         if (stop != nullptr) hipEventDestroy(stop);
+      |                              ^~~~~~~~~~~~~~~ ~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:959:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  959 |     hipGetDeviceProperties(&prop, 0);
+      |     ^~~~~~~~~~~~~~~~~~~~~~ ~~~~~~~~
+/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3/include/hip/hip_runtime_api.h:91:32: note: expanded from macro 'hipGetDeviceProperties'
+   91 | #define hipGetDeviceProperties hipGetDevicePropertiesR0600
+      |                                ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1021:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1021 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1027:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1027 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1028:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1028 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1030:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1030 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1066:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1066 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1072:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1072 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1073:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1073 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1075:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1075 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1126:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1126 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1128:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1128 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1129:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1129 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1131:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1131 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1200:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1200 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1207:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1207 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1208:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1208 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1210:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1210 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1274:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1274 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1281:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1281 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1282:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1282 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1284:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1284 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+25 warnings generated when compiling for gfx906.
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:708:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  708 |             hipFree(ptr);
+      |             ^~~~~~~ ~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:713:13: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  713 |             hipFree(ptr);
+      |             ^~~~~~~ ~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:728:31: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  728 |         if (start != nullptr) hipEventDestroy(start);
+      |                               ^~~~~~~~~~~~~~~ ~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:729:30: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  729 |         if (stop != nullptr) hipEventDestroy(stop);
+      |                              ^~~~~~~~~~~~~~~ ~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:959:5: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+  959 |     hipGetDeviceProperties(&prop, 0);
+      |     ^~~~~~~~~~~~~~~~~~~~~~ ~~~~~~~~
+/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3/include/hip/hip_runtime_api.h:91:32: note: expanded from macro 'hipGetDeviceProperties'
+   91 | #define hipGetDeviceProperties hipGetDevicePropertiesR0600
+      |                                ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1021:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1021 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1027:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1027 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1028:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1028 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1030:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1030 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1066:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1066 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1072:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1072 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1073:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1073 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1075:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1075 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1126:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1126 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1128:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1128 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1129:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1129 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1131:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1131 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1200:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1200 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1207:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1207 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1208:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1208 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1210:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1210 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1274:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1274 |         hipEventRecord(ev.start, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1281:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1281 |         hipEventRecord(ev.stop, 0);
+      |         ^~~~~~~~~~~~~~ ~~~~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1282:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1282 |         hipEventSynchronize(ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~
+/home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_kernels.cpp:1284:9: warning: ignoring return value of function declared with 'nodiscard' attribute [-Wunused-result]
+ 1284 |         hipEventElapsedTime(&ms, ev.start, ev.stop);
+      |         ^~~~~~~~~~~~~~~~~~~ ~~~~~~~~~~~~~~~~~~~~~~
+25 warnings generated when compiling for host.
+-rwxrwxr-x 1 wpp wpp 700K Dec 28 13:19 /home/wpp/si-wt/gpu-audit/.review-b2/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906/libshallow_infra_hip_gfx906.so
+-- exported memory symbols --
+0000000000023b70 T si_hip_gfx906_mem_alloc
+0000000000023d30 T si_hip_gfx906_mem_d2d
+0000000000023cf0 T si_hip_gfx906_mem_d2h
+0000000000023bc0 T si_hip_gfx906_mem_free
+0000000000023cb0 T si_hip_gfx906_mem_h2d
+0000000000023c40 T si_hip_gfx906_mem_host_alloc
+0000000000023c90 T si_hip_gfx906_mem_host_free
+0000000000023be0 T si_hip_gfx906_mem_info
+0000000000023d70 T si_hip_gfx906_mem_memset
+0000000000023f70 T si_hip_gfx906_memory_backend
+== [2/4] shallow-infra-memory static library + engine objects ==
+built: /home/wpp/si-wt/gpu-audit/.review-b2/build/w1/memory/libshallow_infra_memory.a
+== [3/4] test binaries ==
+== build test_device_backend ==
+== build test_gemm_ops ==
+== build test_moe_grouped ==
+== build test_vram_manager (CPU, memory/tests) ==
+== build test_vram_residency (CPU, memory/tests) ==
+== [4/4] run under flock: /home/wpp/si-wt/.gpu_test.lock ==
+---- test_vram_manager (CPU, 59 checks) ----
+test_vram_manager: OK (59 checks)
+---- test_vram_residency (CPU, 55 checks) ----
+test_vram_residency: OK (55 checks)
+---- test_device_backend ----
+[test-vram-lane] pools=2 pool_total=1476395008 B usable=16367046623 B
+[vram] using initialised VramManager: pools=2 pool_total=1476395008 B used=0 B live_leases=0
+[meminfo] total=15.984 GiB free=15.965 GiB (17163091968 / 17142120448 B)
+q8_0 gemv m=1 rows=6 cols=64 max_abs=5.960e-08 row_bytes=68
+stats: live=688 peak=65536 h2d=664 d2h=24 uploads=1 compute=2 syncs=1
+test_device_backend: OK
+---- test_gemm_ops ----
+[test-vram-lane] pools=2 pool_total=1476395008 B usable=16367046623 B
+[vram] using initialised VramManager: pools=2 pool_total=1476395008 B used=0 B live_leases=0
+[meminfo] backend memory_info total=15.984 GiB free=15.965 GiB (17163091968 / 17142120448 B)
+[config] tiny-synth: hidden=192 experts=12 topk=3 ff=96
+[GEMM] Q8_0  tiny-ffxh     96x192  m=1  max_abs=4.768e-07 max_rel=3.951e-06
+[GEMM] Q8_0  tiny-ffxh     96x192  m=2  max_abs=9.537e-07 max_rel=1.178e-05
+[GEMM] Q8_0  tiny-ffxh     96x192  m=4  max_abs=9.537e-07 max_rel=2.957e-05
+[GEMM] Q8_0  tiny-ffxh     96x192  m=16 max_abs=9.537e-07 max_rel=6.063e-05
+[GEMM] Q8_0  tiny-ffxh     96x192  m=32 max_abs=9.537e-07 max_rel=2.683e-04
+[GEMM] Q8_0  tiny-192     192x192  m=1  max_abs=9.537e-07 max_rel=1.639e-04
+[GEMM] Q8_0  tiny-192     192x192  m=2  max_abs=9.537e-07 max_rel=3.838e-06
+[GEMM] Q8_0  tiny-192     192x192  m=4  max_abs=9.537e-07 max_rel=8.489e-05
+[GEMM] Q8_0  tiny-192     192x192  m=16 max_abs=9.537e-07 max_rel=1.914e-04
+[GEMM] Q8_0  tiny-192     192x192  m=32 max_abs=9.537e-07 max_rel=4.282e-04
+[GEMM] Q8_0  odd-rows      97x192  m=1  max_abs=5.960e-07 max_rel=4.955e-05
+[GEMM] Q8_0  odd-rows      97x192  m=2  max_abs=9.537e-07 max_rel=4.480e-05
+[GEMM] Q8_0  odd-rows      97x192  m=4  max_abs=9.537e-07 max_rel=1.931e-05
+[GEMM] Q8_0  odd-rows      97x192  m=16 max_abs=9.537e-07 max_rel=2.797e-05
+[GEMM] Q8_0  odd-rows      97x192  m=32 max_abs=9.537e-07 max_rel=2.170e-04
+[GEMM] Q8_0  qwen-style   512x2048 m=1  max_abs=3.815e-06 max_rel=1.852e-05
+[GEMM] Q8_0  qwen-style   512x2048 m=2  max_abs=2.861e-06 max_rel=7.745e-04
+[GEMM] Q8_0  qwen-style   512x2048 m=4  max_abs=3.815e-06 max_rel=2.653e-04
+[GEMM] Q8_0  qwen-style   512x2048 m=16 max_abs=3.815e-06 max_rel=1.445e-03
+[GEMM] Q8_0  qwen-style   512x2048 m=32 max_abs=3.815e-06 max_rel=7.747e-04
+[GEMM] Q4_K  small-k       96x256  m=1  max_abs=1.144e-05 max_rel=7.056e-06
+[GEMM] Q4_K  small-k       96x256  m=2  max_abs=1.526e-05 max_rel=4.811e-07
+[GEMM] Q4_K  small-k       96x256  m=4  max_abs=6.676e-06 max_rel=3.320e-05
+[GEMM] Q4_K  small-k       96x256  m=16 max_abs=1.144e-05 max_rel=2.880e-03
+[GEMM] Q4_K  small-k       96x256  m=32 max_abs=1.526e-05 max_rel=4.340e-04
+[GEMM] Q4_K  small-k2     192x256  m=1  max_abs=1.621e-05 max_rel=3.364e-05
+[GEMM] Q4_K  small-k2     192x256  m=2  max_abs=7.629e-06 max_rel=2.831e-05
+[GEMM] Q4_K  small-k2     192x256  m=4  max_abs=7.629e-06 max_rel=7.022e-04
+[GEMM] Q4_K  small-k2     192x256  m=16 max_abs=1.526e-05 max_rel=3.129e-04
+[GEMM] Q4_K  small-k2     192x256  m=32 max_abs=1.526e-05 max_rel=5.593e-04
+[GEMM] Q4_K  odd-rows-k    97x512  m=1  max_abs=1.526e-05 max_rel=4.115e-06
+[GEMM] Q4_K  odd-rows-k    97x512  m=2  max_abs=1.335e-05 max_rel=3.017e-06
+[GEMM] Q4_K  odd-rows-k    97x512  m=4  max_abs=1.526e-05 max_rel=1.539e-04
+[GEMM] Q4_K  odd-rows-k    97x512  m=16 max_abs=1.526e-05 max_rel=8.327e-05
+[GEMM] Q4_K  odd-rows-k    97x512  m=32 max_abs=1.526e-05 max_rel=1.308e-03
+[GEMM] Q4_K  qwen-style   512x2048 m=1  max_abs=2.480e-05 max_rel=2.277e-05
+[GEMM] Q4_K  qwen-style   512x2048 m=2  max_abs=3.052e-05 max_rel=2.192e-04
+[GEMM] Q4_K  qwen-style   512x2048 m=4  max_abs=3.052e-05 max_rel=5.275e-04
+[GEMM] Q4_K  qwen-style   512x2048 m=16 max_abs=3.052e-05 max_rel=5.471e-03
+[GEMM] Q4_K  qwen-style   512x2048 m=32 max_abs=3.052e-05 max_rel=4.207e-04
+[GEMM] Q5_K  small-k       96x256  m=1  max_abs=1.526e-05 max_rel=1.619e-05
+[GEMM] Q5_K  small-k       96x256  m=2  max_abs=1.526e-05 max_rel=3.302e-05
+[GEMM] Q5_K  small-k       96x256  m=4  max_abs=1.526e-05 max_rel=5.092e-05
+[GEMM] Q5_K  small-k       96x256  m=16 max_abs=1.526e-05 max_rel=4.143e-05
+[GEMM] Q5_K  small-k       96x256  m=32 max_abs=2.289e-05 max_rel=1.138e-04
+[GEMM] Q5_K  small-k2     192x256  m=1  max_abs=3.052e-05 max_rel=6.005e-06
+[GEMM] Q5_K  small-k2     192x256  m=2  max_abs=2.289e-05 max_rel=1.591e-05
+[GEMM] Q5_K  small-k2     192x256  m=4  max_abs=3.052e-05 max_rel=1.285e-04
+[GEMM] Q5_K  small-k2     192x256  m=16 max_abs=1.621e-05 max_rel=2.369e-04
+[GEMM] Q5_K  small-k2     192x256  m=32 max_abs=2.289e-05 max_rel=5.436e-04
+[GEMM] Q5_K  odd-rows-k    97x512  m=1  max_abs=2.289e-05 max_rel=9.421e-06
+[GEMM] Q5_K  odd-rows-k    97x512  m=2  max_abs=2.575e-05 max_rel=1.453e-05
+[GEMM] Q5_K  odd-rows-k    97x512  m=4  max_abs=3.052e-05 max_rel=3.904e-05
+[GEMM] Q5_K  odd-rows-k    97x512  m=16 max_abs=3.052e-05 max_rel=1.446e-04
+[GEMM] Q5_K  odd-rows-k    97x512  m=32 max_abs=3.052e-05 max_rel=6.028e-04
+[GEMM] Q5_K  qwen-style   512x2048 m=1  max_abs=9.155e-05 max_rel=9.796e-06
+[GEMM] Q5_K  qwen-style   512x2048 m=2  max_abs=6.104e-05 max_rel=1.703e-05
+[GEMM] Q5_K  qwen-style   512x2048 m=4  max_abs=6.104e-05 max_rel=2.676e-04
+[GEMM] Q5_K  qwen-style   512x2048 m=16 max_abs=6.104e-05 max_rel=2.751e-03
+[GEMM] Q5_K  qwen-style   512x2048 m=32 max_abs=6.104e-05 max_rel=7.625e-04
+[GEMM] Q6_K  small-k       96x256  m=1  max_abs=1.431e-06 max_rel=1.756e-05
+[GEMM] Q6_K  small-k       96x256  m=2  max_abs=9.537e-07 max_rel=1.035e-05
+[GEMM] Q6_K  small-k       96x256  m=4  max_abs=9.537e-07 max_rel=6.377e-05
+[GEMM] Q6_K  small-k       96x256  m=16 max_abs=1.907e-06 max_rel=6.159e-05
+[GEMM] Q6_K  small-k       96x256  m=32 max_abs=1.431e-06 max_rel=3.062e-04
+[GEMM] Q6_K  small-k2     192x256  m=1  max_abs=1.431e-06 max_rel=1.591e-04
+[GEMM] Q6_K  small-k2     192x256  m=2  max_abs=1.907e-06 max_rel=2.046e-05
+[GEMM] Q6_K  small-k2     192x256  m=4  max_abs=1.192e-06 max_rel=9.146e-05
+[GEMM] Q6_K  small-k2     192x256  m=16 max_abs=1.907e-06 max_rel=2.960e-04
+[GEMM] Q6_K  small-k2     192x256  m=32 max_abs=2.146e-06 max_rel=4.151e-04
+[GEMM] Q6_K  odd-rows-k    97x512  m=1  max_abs=1.907e-06 max_rel=1.257e-05
+[GEMM] Q6_K  odd-rows-k    97x512  m=2  max_abs=1.907e-06 max_rel=1.382e-05
+[GEMM] Q6_K  odd-rows-k    97x512  m=4  max_abs=1.907e-06 max_rel=2.469e-05
+[GEMM] Q6_K  odd-rows-k    97x512  m=16 max_abs=1.907e-06 max_rel=2.794e-04
+[GEMM] Q6_K  odd-rows-k    97x512  m=32 max_abs=2.146e-06 max_rel=3.216e-04
+[GEMM] Q6_K  qwen-style   512x2048 m=1  max_abs=7.629e-06 max_rel=6.948e-05
+[GEMM] Q6_K  qwen-style   512x2048 m=2  max_abs=3.815e-06 max_rel=1.990e-05
+[GEMM] Q6_K  qwen-style   512x2048 m=4  max_abs=3.815e-06 max_rel=3.019e-05
+[GEMM] Q6_K  qwen-style   512x2048 m=16 max_abs=5.722e-06 max_rel=1.965e-03
+[GEMM] Q6_K  qwen-style   512x2048 m=32 max_abs=7.629e-06 max_rel=6.362e-04
+[GEMM] F32   tiny          96x192  m=1  max_abs=2.980e-08 max_rel=3.693e-06
+[GEMM] F32   tiny          96x192  m=4  max_abs=5.960e-08 max_rel=9.954e-06
+[GEMM] F32   qwen-style   512x2048 m=1  max_abs=2.533e-07 max_rel=7.824e-05
+[GEMM] F32   qwen-style   512x2048 m=4  max_abs=2.980e-07 max_rel=6.787e-05
+[GEMM] F16   tiny          96x192  m=1  max_abs=4.470e-08 max_rel=8.467e-06
+[GEMM] F16   tiny          96x192  m=4  max_abs=5.960e-08 max_rel=1.154e-05
+[GEMM] F16   qwen-style   512x2048 m=1  max_abs=2.384e-07 max_rel=1.159e-04
+[GEMM] F16   qwen-style   512x2048 m=4  max_abs=3.576e-07 max_rel=7.747e-05
+[GEMM] BF16  tiny          96x192  m=1  max_abs=4.470e-08 max_rel=9.272e-06
+[GEMM] BF16  tiny          96x192  m=4  max_abs=5.960e-08 max_rel=1.045e-05
+[GEMM] BF16  qwen-style   512x2048 m=1  max_abs=2.384e-07 max_rel=6.880e-05
+[GEMM] BF16  qwen-style   512x2048 m=4  max_abs=2.718e-07 max_rel=2.718e-04
+[neg] alignment/type/arg rejection OK
+[stats] tracked live=0 peak=4235264 B (peak=4.04 MiB); h2d=37906288 d2h=825840 compute=92 host_syncs=184
+[meminfo] backend memory_info total=15.984 GiB free=14.439 GiB (17163091968 / 15504244736 B)
+test_gemm_ops: OK
+---- test_gemm_ops bench ----
+[test-vram-lane] pools=2 pool_total=1476395008 B usable=16367046623 B
+[vram] using initialised VramManager: pools=2 pool_total=1476395008 B used=0 B live_leases=0
+[meminfo] backend memory_info total=15.984 GiB free=15.965 GiB (17163091968 / 17142120448 B)
+[BENCH] m=1  Q8_0  2048x2048  49.36 us/iter  90.6 GB/s (bytes=W+x+y)
+[BENCH] m=1  Q4_K  2048x2048  19.52 us/iter  121.7 GB/s (bytes=W+x+y)
+[BENCH] m=1  Q5_K  2048x2048  20.65 us/iter  140.4 GB/s (bytes=W+x+y)
+[BENCH] m=1  Q6_K  2048x2048  27.39 us/iter  126.2 GB/s (bytes=W+x+y)
+[BENCH] m=16 Q8_0  2048x2048  210.46 us/iter  0.64 TFLOPS  22.4 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=16 Q4_K  2048x2048  213.37 us/iter  0.63 TFLOPS  12.3 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=16 Q5_K  2048x2048  215.96 us/iter  0.62 TFLOPS  14.6 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=16 Q6_K  2048x2048  214.06 us/iter  0.63 TFLOPS  17.3 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=32 Q8_0  2048x2048  388.19 us/iter  0.69 TFLOPS  12.8 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=32 Q4_K  2048x2048  392.91 us/iter  0.68 TFLOPS  7.3 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=32 Q5_K  2048x2048  400.82 us/iter  0.67 TFLOPS  8.5 GB/s (algorithmic bytes=W+x+y)
+[BENCH] m=32 Q6_K  2048x2048  400.01 us/iter  0.67 TFLOPS  9.9 GB/s (algorithmic bytes=W+x+y)
+[meminfo] backend memory_info total=15.984 GiB free=14.441 GiB (17163091968 / 15506341888 B)
+---- test_moe_grouped ----
+[test-vram-lane] pools=2 pool_total=1476395008 B usable=16367046623 B
+[vram] using initialised VramManager: pools=2 pool_total=1476395008 B used=0 B live_leases=0
+[meminfo] total=15.984 GiB free=15.965 GiB (17163091968 / 17142120448 B)
+[config] tiny-synth 12 experts top3 hidden=192 ff=96
+[config] qwen-style 256 experts top8 hidden=2048 ff=512
+[MOE] Q8_0 tiny  E=12 K=3 H=192 F=96 slots=5 nt=1  active=3 skip=0 max_abs=3.815e-06 scale_rel=2.069e-07
+[MOE] Q8_0 tiny  E=12 K=3 H=192 F=96 slots=5 nt=4  active=9 skip=3 max_abs=2.861e-06 scale_rel=1.827e-07
+[MOE] Q8_0 tiny  E=12 K=3 H=192 F=96 slots=5 nt=16 active=35 skip=13 max_abs=2.861e-06 scale_rel=1.362e-07
+[MOE] Q8_0 tiny all-absent nt=4 max_abs=0.000e+00 (expect 0)
+[MOE] Q4_K small E=12 K=3 H=768 F=256 slots=5 nt=4 max_abs=3.815e-06 scale_rel=2.106e-07
+[MOE] Q4_K qwen E=256 K=8 H=2048 F=512 slots=16 nt=1  active=5 skip=3 max_abs=2.742e-06 scale_rel=6.963e-07
+[MOE] Q4_K qwen E=256 K=8 H=2048 F=512 slots=16 nt=4  active=20 skip=12 max_abs=1.526e-05 scale_rel=2.236e-07
+[MOE] Q4_K qwen E=256 K=8 H=2048 F=512 slots=16 nt=16 active=93 skip=35 max_abs=1.221e-04 scale_rel=1.991e-07
+[MOE] Q8_0 qwen E=256 K=8 H=2048 F=512 slots=32 nt=4 active=20 skip=12 max_abs=1.221e-04 scale_rel=2.152e-07
+[neg] moe stride/type/dim/null rejection OK
+[stats] tracked live=0 peak=107021568 B (peak=102.06 MiB); h2d=195084552 d2h=236288 compute=10 host_syncs=19
+[meminfo] total=15.984 GiB free=14.441 GiB (17163091968 / 15506341888 B)
+test_moe_grouped: OK
+---- test_moe_grouped bench ----
+[test-vram-lane] pools=2 pool_total=1476395008 B usable=16367046623 B
+[vram] using initialised VramManager: pools=2 pool_total=1476395008 B used=0 B live_leases=0
+[meminfo] total=15.984 GiB free=15.965 GiB (17163091968 / 17142120448 B)
+[BENCH] MOE Q4_K  nt=16 top8 slots=16 H=2048 F=512  3556.10 us/call  63.7 GB/s (assigned-slot basis, 1769472 B/assign)
+[BENCH] MOE Q8_0  nt=16 top8 slots=16 H=2048 F=512  2340.67 us/call  182.8 GB/s (assigned-slot basis, 3342336 B/assign)
+[meminfo] total=15.984 GiB free=14.441 GiB (17163091968 / 15506341888 B)
+
+== hygiene ==
+-- rocm-smi --showpids (expect: No KFD PIDs) --
+
+
+============================ ROCm System Management Interface ============================
+===================================== KFD Processes ======================================
+No KFD PIDs currently running
+==========================================================================================
+================================== End of ROCm SMI Log ===================================
+-- port 8080 (expect empty) --
+8080 not listening
+-- shallow-infra-engine processes (expect none) --
+no shallow-infra-engine process
+W1 test runner: ALL GREEN

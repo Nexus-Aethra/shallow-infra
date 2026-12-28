@@ -1,0 +1,95 @@
+[vram] using initialised VramManager: pools=28 pool_total=169872768 B used=0 B live_leases=0
+[w5-runtime] spec=tiny-synth family=synthetic layers=6 hidden=192
+[w5-runtime] backend=hip-gfx906 free=17142120448 total=17163091968 usable_plan=16635482079 reserve=536870912
+[w5-runtime] pool layout (name purpose kind bytes used live):
+  - w4_gdn_L0 purpose=3 kind=1 bytes=28672 used=28672 live=1
+  - w4_gdn_L1 purpose=3 kind=1 bytes=28672 used=28672 live=1
+  - w4_gdn_L3 purpose=3 kind=1 bytes=28672 used=28672 live=1
+  - w4_indexer_L4 purpose=4 kind=1 bytes=1728 used=1728 live=1
+  - w4_gdn_L5 purpose=3 kind=1 bytes=28672 used=28672 live=1
+  - w4_indexer_mtp purpose=4 kind=1 bytes=1728 used=1728 live=1
+  - w4_mtp_state purpose=6 kind=1 bytes=3072 used=3072 live=1
+  - w4_control purpose=9 kind=0 bytes=12032 used=8192 live=24
+  - workspace_activations purpose=5 kind=0 bytes=134217728 used=0 live=0
+  - upload_staging purpose=7 kind=0 bytes=33554432 used=0 live=0
+  - w4_mtp_tentative purpose=6 kind=0 bytes=155648 used=0 live=0
+  - w4_expert_gate_L0 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_up_L0 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_down_L0 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_gate_L1 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_up_L1 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_down_L1 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_gate_L2 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_up_L2 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_down_L2 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_gate_L3 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_up_L3 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_down_L3 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_gate_L4 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_up_L4 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_expert_down_L4 purpose=1 kind=1 bytes=117504 used=0 live=0
+  - w4_kv_L2 purpose=2 kind=1 bytes=32768 used=0 live=0
+  - w4_kv_L4 purpose=2 kind=1 bytes=16384 used=0 live=0
+[w5-runtime] manager used=129408 peak=129408 live_leases=31 retired=0
+  OK: EngineRuntime owns GpuHandle
+  OK: two tiny-synth attention PageManagers
+  OK: SessionManager and ExpertCache constructed
+== W1 F32 identity matmul through EngineRuntime GpuHandle ==
+  OK: allocate/upload F32 matmul buffers
+  OK: gpu_matmul F32 identity launch
+  OK: gpu_compute_sync after matmul
+  OK: download matmul result
+  max_abs=0
+  OK: F32 identity result matches CPU
+== W3 RMSNorm device op ==
+  OK: allocate/upload RMSNorm buffers
+  OK: gpu_rmsnorm_f32 launch
+  OK: sync RMSNorm
+  OK: download RMSNorm result
+  max_abs=0
+  OK: RMSNorm matches CPU reference
+== model-agnostic GpuChainRunner tiny-synth logits boundary ==
+  OK: tiny-synth spec provides hidden and vocab geometry
+  OK: GpuChainRunner uploads tiny-synth F32 output projection
+  OK: GpuChainRunner.matvec produces tiny-synth logits
+  logits max_abs=8.38190317e-09
+  OK: tiny-synth chain logits match CPU reference
+  OK: chain counter records one W1 matvec
+  OK: chain records host staging bytes
+== W4 PageManager COW + SessionManager tentative rollback/commit ==
+  OK: tiny-synth attention layer 2 PageManager exists
+  OK: W4 session 0 allocated
+  OK: GpuChainRunner binds W4 interleaved K/V pool
+  OK: W4 KV geometry follows tiny-synth config
+  OK: ensureTokens(0,8) maps a logical page
+  OK: flush block table and complete copies
+  OK: block table has physical page before COW
+  OK: session beginTentative
+  OK: cowTouchPage allocates/remaps a physical page
+  OK: block table points at COW page
+  OK: session rollbackTentative
+  OK: sync rollback copies
+  OK: rollback restores original block-table mapping
+  OK: second beginTentative for commit
+  OK: second COW touch succeeds
+  OK: session commitTentative
+  OK: sync commit boundary
+  OK: tentative shadow arena has no live bytes after commit
+  manager live_leases=32 used_bytes=137600 peak_bytes=910368
+== F-FINAL-02 allocation-pressure reap respects event fences ==
+  OK: fence test has GpuHandle
+  OK: fence test fills formal workspace/staging pools
+  OK: retire a workspace lease behind an event unknown to this handle
+  OK: pending-fence lease is retired but not live
+  OK: gpu_poll_reap_ready does not reap an event that is not ready
+  OK: pending-fence lease remains queryable after poll
+  OK: allocation pressure does not recycle fenced lease
+  OK: fenced lease remains after gpu_alloc failure retry
+  OK: record and complete a real event
+  OK: real completed event reports ready
+  OK: retire a second lease behind the completed event
+  OK: gpu_poll_reap_ready reaps fence-ready lease
+  OK: ready-fence lease is discarded after reap
+  OK: unready-fence lease is still retained after ready-event reap
+{"memory":{"usable_bytes":16635482079,"reserve_bytes":536870912,"pool_total_bytes":169872768,"used_bytes":141696,"peak_bytes":167909760,"live_leases":32,"retired_leases":1,"alloc_calls":41037,"release_calls":40984,"reap_calls":61,"pools":[{"name":"w4_gdn_L0","purpose":3,"kind":1,"capacity_bytes":28672,"used_bytes":28672,"live_leases":1},{"name":"w4_gdn_L1","purpose":3,"kind":1,"capacity_bytes":28672,"used_bytes":28672,"live_leases":1},{"name":"w4_gdn_L3","purpose":3,"kind":1,"capacity_bytes":28672,"used_bytes":28672,"live_leases":1},{"name":"w4_indexer_L4","purpose":4,"kind":1,"capacity_bytes":1728,"used_bytes":1728,"live_leases":1},{"name":"w4_gdn_L5","purpose":3,"kind":1,"capacity_bytes":28672,"used_bytes":28672,"live_leases":1},{"name":"w4_indexer_mtp","purpose":4,"kind":1,"capacity_bytes":1728,"used_bytes":1728,"live_leases":1},{"name":"w4_mtp_state","purpose":6,"kind":1,"capacity_bytes":3072,"used_bytes":3072,"live_leases":1},{"name":"w4_control","purpose":9,"kind":0,"capacity_bytes":12032,"used_bytes":8192,"live_leases":24},{"name":"workspace_activations","purpose":5,"kind":0,"capacity_bytes":134217728,"used_bytes":4096,"live_leases":0},{"name":"upload_staging","purpose":7,"kind":0,"capacity_bytes":33554432,"used_bytes":0,"live_leases":0},{"name":"w4_mtp_tentative","purpose":6,"kind":0,"capacity_bytes":155648,"used_bytes":0,"live_leases":0},{"name":"w4_expert_gate_L0","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_up_L0","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_down_L0","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_gate_L1","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_up_L1","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_down_L1","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_gate_L2","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_up_L2","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_down_L2","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_gate_L3","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_up_L3","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_down_L3","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_gate_L4","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_up_L4","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_expert_down_L4","purpose":1,"kind":1,"capacity_bytes":117504,"used_bytes":0,"live_leases":0},{"name":"w4_kv_L2","purpose":2,"kind":1,"capacity_bytes":32768,"used_bytes":8192,"live_leases":1},{"name":"w4_kv_L4","purpose":2,"kind":1,"capacity_bytes":16384,"used_bytes":0,"live_leases":0}]},"gpu":{"device_bytes_live":0,"device_bytes_peak":772768,"h2d_bytes":1041544,"d2h_bytes":5536,"copy_ops":77,"compute_ops":7,"host_syncs":60,"events_live":7,"upload_count":0},"predictor":{"submitted":0,"consumed":0,"published":0,"hits":0,"compared":0,"dropped":0,"confidence_filtered":0,"prefetch_hits":0,"prefetch_loads":0,"prediction_hits":0,"prefetch_dropped":0,"thread_running":false},"expert_cache":{"demand_hits":0,"demand_loads":0,"prefetch_hits":0,"prefetch_loads":0,"prediction_hits":0,"prediction_resident_rate":0,"evictions":0,"evicted_next":0,"evict_async_markers":0,"skipped":0,"prefetch_dropped":0,"prefetch_candidates":0,"prefetch_throttled":0,"throttled_prefill":0,"throttled_cap":0,"throttled_watermark":0,"h2d_bytes":0,"h2d_bytes_prefill":0,"h2d_bytes_decode":0,"prefill_plans":0,"decode_plans":0,"prefill_mode":false,"slots_per_layer":6,"num_layers":5,"total_slots":30,"layer_poll_calls":3,"poll_all_calls":0,"global_poll_calls":3,"global_poll_ns":4540,"forward_boundaries":0,"poll_dedup_global":false,"async_demand_loads":0,"async_demand_wait_events":0,"async_demand_finalized":0,"demand_miss_wait_slots":0,"demand_miss_wait_ns":0,"slot_map_uploads":0,"assignment_uploads":0,"device_bytes":141696},"async":{"schema":"shallow-infra-async/v1","scope":"total","scope_note":"B-line expert-cache milestone; whole-run cumulative. decode_tokens=null so the gate uses stderr decode_n; breakdown is total-scope upper bound until A-line phase signal + layer_* d2h counters land.","decode_tokens":null,"host_syncs_total":60,"host_syncs_decode":null,"host_syncs_prefill":null,"host_sync_breakdown":{"expert_demand_load":0,"expert_evict_slot_reuse":0,"expert_broker_batch_poll":0,"slotmap_assign_sync":0,"other":0},"demand_miss":{"count":0,"wait_ms_total":0,"wait_ms_max":0,"steady_state_count":0,"steady_state_wait_ms":0,"warmup_tokens":5,"async_loads":0,"blocking_loads":0,"pin_drain_syncs":0,"async_finalized":0},"eviction":{"host_drained_count":0,"async_marker_count":0,"host_drain_wait_ms":0,"host_syncs":0,"host_polls":0},"h2d_bytes_decode":0,"d2h_bytes_decode":null,"prefetch":{"hits":0,"loads":0,"dropped":0,"yield":0,"async":true},"events_live_slope":null,"predictor":{"kind":"none","params":0,"probs_d2h_per_token":null},"b_line_counters":{"demand_blocking_syncs":0,"demand_blocking_wait_ns":0,"demand_pin_drain_wait_ns":0,"demand_miss_wait_slots":0,"demand_miss_wait_ns":0,"evict_host_drained_invocations":0,"evict_host_drain_ns":0,"slotmap_drain_syncs":0,"batch_poll_calls":0}},"page_cache":{"cow_pages":2,"tentative_begins":4,"tentative_rollbacks":2,"h2d_bytes":0,"d2h_bytes":0,"truncations":0}}
+W5_RUNTIME_TEST: ALL PASSED

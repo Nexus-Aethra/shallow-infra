@@ -1,0 +1,11 @@
+{
+  "exit_code": 0,
+  "samples": 16,
+  "vram_first_bytes": 90603520,
+  "vram_peak_bytes": 12183490560,
+  "vram_last_bytes": 12183490560,
+  "vram_peak_mib": 11619.1,
+  "vram_peak_over_first_mib": 11532.7,
+  "vram_last_over_first_mib": 11532.7
+}
+probe dir: /home/wpp/si-wt/gpu-audit/.review-b2/docs/reports/perf_runs/vram_probe_20261228_134324

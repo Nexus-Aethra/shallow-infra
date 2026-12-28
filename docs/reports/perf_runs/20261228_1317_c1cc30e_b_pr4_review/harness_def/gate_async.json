@@ -1,0 +1,222 @@
+{
+  "schema": "shallow-infra-async-gate/v1",
+  "verdict": "FAIL",
+  "rows": [
+    {
+      "name": "P0 宿主阻塞模式（demand/evict 内 eventSync+poll）",
+      "ref": "",
+      "cur": "2 处 active: ASYNC-001 engine/expert_slot_pool.cpp:394; ASYNC-001 engine/expert_cache.cpp:232",
+      "threshold": "ASYNC-001/002 清零；allowlist 必须写明理由/owner/过期",
+      "verdict": "FAIL",
+      "detail": "git c1cc30e1d898928659a4baa68c853e8fcf6ffbcd, untracked=17；完整证据见 async_static.md"
+    },
+    {
+      "name": "P1 逐层同步/host-probs 边界清单",
+      "ref": "",
+      "cur": "52 处 active（ASYNC-003 engine/qwen4_moe.cpp:20 moe_h2d_sync; ASYNC-003 engine/qwen4_moe.cpp:30 moe_compute_sync; ASYNC-003 engine/qwen4_moe.cpp:35 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:36 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:38 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:64 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:65 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:79 moe_compute_sync）",
+      "threshold": "decode 热路径上的逐层 D2H/compute sync 必须由 runtime boundary 对账清零或入 allowlist",
+      "verdict": "WARN",
+      "detail": "静态清单不等于运行时阻塞；需与 host_sync_breakdown 对账"
+    },
+    {
+      "name": "P2 其余宿主同步清单（expert 子系统 / MTP adapter teardown 等）",
+      "ref": "",
+      "cur": "14 处 active（ASYNC-007 engine/expert_slot_pool.cpp:132; ASYNC-007 engine/expert_slot_pool.cpp:145; ASYNC-007 engine/expert_slot_pool.cpp:422; ASYNC-007 engine/expert_slot_pool.cpp:463; ASYNC-007 engine/expert_slot_pool.cpp:493; ASYNC-007 engine/expert_slot_pool.cpp:520）",
+      "threshold": "逐一确认是否在 decode 热路径；prefill/容量增长/teardown 路径可 allowlist",
+      "verdict": "WARN",
+      "detail": ""
+    },
+    {
+      "name": "decode 阻塞类 host_syncs/token（boundary 全口径）",
+      "ref": "",
+      "cur": "99.267（1489/15 tok；host-visible 合计 99.267/tok）",
+      "threshold": "≤ 1.0/token，且仅 logits 边界可宿主同步",
+      "verdict": "FAIL",
+      "detail": "blocking 明细: expert_demand_load=1489, expert_evict_slot_reuse=0, other=0, slotmap_assign_sync=0"
+    },
+    {
+      "name": "logits/sampling 边界 host_syncs/token",
+      "ref": "",
+      "cur": "0.000（0）",
+      "threshold": "≤ 1.0/token（每 token 一次采样边界）",
+      "verdict": "PASS",
+      "detail": "breakdown 无 logits 键"
+    },
+    {
+      "name": "token 边界 broker 批量 poll/token（非阻塞 drain，软限）",
+      "ref": "",
+      "cur": "0.000（0）",
+      "threshold": "≤ 2.0/token（软限 WARN；不得在 demand/evict 内逐个 poll）",
+      "verdict": "PASS",
+      "detail": "expert_broker_batch_poll=0"
+    },
+    {
+      "name": "host_syncs 总量 / 每 forward（连续性对照）",
+      "ref": "",
+      "cur": "42589 / 2129.4",
+      "threshold": "与旧门口径一致，仅作趋势对照",
+      "verdict": "PASS",
+      "detail": "旧 w6 门阈值冻结，由 gate_old_w6 独立判定"
+    },
+    {
+      "name": "稳态 demand_miss 宿主等待次数（warmup 除外）",
+      "ref": "",
+      "cur": "steady=531, total_miss=1489, blocking_loads=1489, async_loads=0",
+      "threshold": "steady_state_count=0（demand 不得 eventSync+poll）",
+      "verdict": "FAIL",
+      "detail": "wait_ms_total=391.38, wait_ms_max=0.59281"
+    },
+    {
+      "name": "稳态 demand_miss 等待 ms/token",
+      "ref": "",
+      "cur": "15.8049（steady_wait_ms=237.1/15 tok）",
+      "threshold": "≤ 1.0 ms/token",
+      "verdict": "FAIL",
+      "detail": ""
+    },
+    {
+      "name": "demand miss/token（预测器质量目标，非阻塞）",
+      "ref": "",
+      "cur": "99.27/token（count=1489）",
+      "threshold": "设计目标 ≈ 10/token；超出说明预取/预测质量不足，应改进 21M MLP 与 prefetch 策略",
+      "verdict": "WARN",
+      "detail": "miss 只影响性能；正确性不依赖预测器，miss 走异步高优预取"
+    },
+    {
+      "name": "阻塞式 demand load 计数（含 warmup）",
+      "ref": "",
+      "cur": "1489",
+      "threshold": "稳态应为 0；warmup 可计但需单列",
+      "verdict": "WARN",
+      "detail": ""
+    },
+    {
+      "name": "eviction 宿主排空次数（eventSync+poll 复用槽位）",
+      "ref": "",
+      "cur": "host_drained=0, async_marker=11, wait_ms=0",
+      "threshold": "host_drained_count=0；evict 走 compute marker + copy stream wait / EVICTING 延迟回收",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "H2D bytes/token（decode 分口径）",
+      "ref": "672882881 B/tok",
+      "cur": "464.65 MiB/token vs ref 641.71（粗上界，-27.6%）",
+      "threshold": "同口径对比，超 +15% WARN（预取策略可改变流量）",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "prefetch yield/hits/loads/dropped",
+      "ref": "",
+      "cur": "yield=0.2341, hits=472, loads=2016, dropped=0",
+      "threshold": "yield 需显著高于 a7c2 的 0.2341（预测器/调度改进）；dropped 需可解释",
+      "verdict": "PASS",
+      "detail": "yield=命中的有效预取/预取 load 数；dropped 为置信门丢弃，需报告原因"
+    },
+    {
+      "name": "events_live 斜率≈0（N sweep 复用容量门序列）",
+      "ref": "",
+      "cur": "slope=+0.0000/tok, range=0, values=[140, 140, 140, 140, 140]",
+      "threshold": "|slope|≤0.1, range≤2",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "lease 无增长/无泄漏（复用容量门结论，不重复判定）",
+      "ref": "",
+      "cur": "capacity_gate=PASS",
+      "threshold": "容量门硬顶/归还口径独立冻结",
+      "verdict": "PASS",
+      "detail": "详见 gate_capacity.md；异步门不修改其阈值"
+    },
+    {
+      "name": "decode TPS 对 a7c2 before 基线回归",
+      "ref": "2.500 TPS",
+      "cur": "2.550 TPS vs ref 2.500（+2.0%）",
+      "threshold": "回落 >10% FAIL（不设绝对 TPS 地板）",
+      "verdict": "PASS",
+      "detail": "2.5 TPS 是假异步/宿主阻塞链产物，不是 MI50 上限；阶段3 目标是消除阻塞链后实测提升"
+    },
+    {
+      "name": "ids 精确对拍（跨轮 + expected）",
+      "ref": "",
+      "cur": "runs=3, cross-rep=same, expected=match",
+      "threshold": "必须逐 token 完全一致（异步预取不得影响正确性）",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "text 精确对拍（stdout sha 跨轮 + 期望片段）",
+      "ref": "",
+      "cur": "cross-rep=same; sha16=['264a18a0c0e4c3ef']; expected-text match",
+      "threshold": "stdout 文本必须与基线逐字一致；异步只允许改变时序",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "物理 VRAM 峰值 (1Hz rocm-smi)",
+      "ref": "",
+      "cur": "11.347 GiB",
+      "threshold": "≤ 14 GiB",
+      "verdict": "PASS",
+      "detail": "samples=16"
+    },
+    {
+      "name": "套件后 VRAM 回到基线 (before→after)",
+      "ref": "",
+      "cur": "delta=0 B (0.0 MiB)",
+      "threshold": "|delta|≤256 MiB；历史空闲基线 88,506,368 B±驱动底噪",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "预测器形态（仍是 host probs TopKArgmax）",
+      "ref": "",
+      "cur": "kind=TopKArgmaxPredictor, params=0, probs_d2h/tok=None",
+      "threshold": "需替换为 21M MLP sidecar/更强可验证模型并去逐层 submitHostProbs",
+      "verdict": "WARN",
+      "detail": ""
+    }
+  ],
+  "warnings": [
+    "P1 逐层同步/host-probs 边界清单: 52 处 active（ASYNC-003 engine/qwen4_moe.cpp:20 moe_h2d_sync; ASYNC-003 engine/qwen4_moe.cpp:30 moe_compute_sync; ASYNC-003 engine/qwen4_moe.cpp:35 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:36 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:38 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:64 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:65 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:79 moe_compute_sync）",
+    "P2 其余宿主同步清单（expert 子系统 / MTP adapter teardown 等）: 14 处 active（ASYNC-007 engine/expert_slot_pool.cpp:132; ASYNC-007 engine/expert_slot_pool.cpp:145; ASYNC-007 engine/expert_slot_pool.cpp:422; ASYNC-007 engine/expert_slot_pool.cpp:463; ASYNC-007 engine/expert_slot_pool.cpp:493; ASYNC-007 engine/expert_slot_pool.cpp:520）",
+    "demand miss/token（预测器质量目标，非阻塞）: 99.27/token（count=1489）",
+    "阻塞式 demand load 计数（含 warmup）: 1489",
+    "预测器形态（仍是 host probs TopKArgmax）: kind=TopKArgmaxPredictor, params=0, probs_d2h/tok=None"
+  ],
+  "static_summary": {
+    "verdict": "BLOCKED",
+    "total": 68,
+    "active": 68,
+    "allowlisted": 0,
+    "by_severity": {
+      "P0": 2,
+      "P2": 14,
+      "P1": 52
+    },
+    "git_head": "c1cc30e1d898928659a4baa68c853e8fcf6ffbcd",
+    "git_dirty": false,
+    "untracked_count": 17
+  },
+  "breakdown_per_token": {
+    "expert_broker_batch_poll": 0.0,
+    "expert_demand_load": 99.26666666666667,
+    "expert_evict_slot_reuse": 0.0,
+    "other": 0.0,
+    "slotmap_assign_sync": 0.0
+  },
+  "config": {
+    "host_syncs_decode_per_token_hard": 1.0,
+    "broker_poll_per_token_soft": 2.0,
+    "steady_wait_ms_per_token": 1.0,
+    "target_demand_miss_per_token": 10.0,
+    "h2d_regress_warn_tol": 0.15,
+    "tps_regress_fail_tol": 0.1,
+    "vram_peak_limit_gib": 14.0,
+    "vram_delta_after_suite_mib": 256,
+    "events_slope_abs_per_token": 0.1,
+    "events_range_tol": 2
+  }
+}
