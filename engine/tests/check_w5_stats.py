@@ -39,6 +39,7 @@ def check_normal(stats_path, expected_ids=None):
     ec = runtime.get("expert_cache", {})
     expert = d.get("expert", {})
     cum = expert.get("cumulative", {}) if isinstance(expert, dict) else {}
+    epred = expert.get("predictor", {}) if isinstance(expert, dict) else {}
 
     # The actual-expert feedback closure (evaluateActualExperts) must be live:
     # the sidecar compares every MoE layer's predicted top-k against the real
@@ -96,12 +97,90 @@ def check_normal(stats_path, expected_ids=None):
     else:
         assert rate == 0.0, f"prefetch_hit_rate must be 0 with zero loads, got {rate}"
 
-    # Planning funnel: prediction_hits + prefetch_loads + prefetch_dropped are
-    # the three mutually exclusive outcomes of each predicted non-current
-    # candidate (the identity is unit-tested deterministically; here we only
-    # guard non-negativity and that the funnel never shrinks below the loads).
-    funnel = prediction_hits + loads + dropped
+    # Planning funnel.  Legacy binaries only emit the three original outcomes;
+    # W9 admission adds prefetch_throttled + prefetch_candidates so the exact
+    # identity becomes candidates == hits + loads + dropped + throttled.
+    throttled = _u(ec, "prefetch_throttled")
+    candidates = _u(ec, "prefetch_candidates")
+    funnel = prediction_hits + loads + dropped + throttled
     assert funnel >= loads
+    if candidates > 0:
+        assert candidates == funnel, (
+            f"planning funnel mismatch: candidates={candidates} != "
+            f"prediction_hits({prediction_hits})+loads({loads})+"
+            f"dropped({dropped})+throttled({throttled})={funnel}")
+        # Throttle reason breakdown must sum to the total.
+        tb = (_u(ec, "throttled_prefill") + _u(ec, "throttled_cap") +
+              _u(ec, "throttled_watermark"))
+        assert tb == throttled, (
+            f"throttle breakdown {tb} != throttled total {throttled}")
+
+    # ---- W9-01 runtime schema alignment with expert.cumulative -----------
+    # The runtime.expert_cache block must carry the same headline counters as
+    # the authoritative top-level block instead of drifting to a flat schema.
+    rt_pred_hits = _u(ec, "prediction_hits")
+    if rt_pred_hits:
+        assert rt_pred_hits == prediction_hits, (
+            f"runtime.ec.prediction_hits {rt_pred_hits} != "
+            f"expert.cumulative.prediction_hits {prediction_hits}")
+    slots = _u(ec, "slots_per_layer")
+    num_layers = _u(ec, "num_layers")
+    total_slots = _u(ec, "total_slots")
+    if slots > 0:
+        assert num_layers > 0, "num_layers missing alongside slots_per_layer"
+        assert total_slots == slots * num_layers, (
+            f"total_slots {total_slots} != slots {slots} * layers {num_layers}")
+    if "dropped" in pred or "dropped" in epred:
+        rt_pred_dropped = _u(pred, "dropped")
+        top_pred_dropped = _u(epred, "dropped")
+        if top_pred_dropped:
+            assert rt_pred_dropped == top_pred_dropped, (
+                f"runtime.predictor.dropped {rt_pred_dropped} != "
+                f"expert.predictor.dropped {top_pred_dropped}")
+    # runtime.predictor aliases for the W9 fields.
+    assert _u(pred, "prefetch_dropped") == dropped
+    assert _u(pred, "prediction_hits") == prediction_hits
+
+    # W9 phase-tagged expert H2D bytes must partition the expert-tier total.
+    h2d_pre = _u(ec, "h2d_bytes_prefill")
+    h2d_dec = _u(ec, "h2d_bytes_decode")
+    h2d_total = _u(ec, "h2d_bytes")
+    if h2d_pre + h2d_dec > 0 or "h2d_bytes_prefill" in ec:
+        assert h2d_pre + h2d_dec == h2d_total, (
+            f"phase H2D {h2d_pre}+{h2d_dec} != expert h2d_bytes {h2d_total}")
+
+    # W9-B/A2 async demand lifecycle (additive; default-off path must stay at
+    # zero and the counters must be internally coherent when enabled).
+    a_loads = _u(ec, "async_demand_loads")
+    a_waits = _u(ec, "async_demand_wait_events")
+    a_final = _u(ec, "async_demand_finalized")
+    a_wait_slots = _u(ec, "demand_miss_wait_slots")
+    a_wait_ns = _u(ec, "demand_miss_wait_ns")
+    for k in ("async_demand_loads", "async_demand_wait_events",
+              "async_demand_finalized", "demand_miss_wait_slots",
+              "demand_miss_wait_ns"):
+        assert k in ec, f"expert_cache.{k} missing (stale engine binary?)"
+    assert a_final >= a_loads, (
+        f"async_demand_finalized {a_final} < loads {a_loads}; "
+        "issued async demand slots must all finalize")
+    assert a_waits >= a_loads * 3 or a_loads == 0, (
+        "each async demand slot arms 3 matrix waits (gate/up/down)")
+    if a_loads == 0 and a_final == 0:
+        # Default-off legacy path: no async lifecycle counters at all.
+        assert a_waits == 0 and a_wait_slots == 0 and a_wait_ns == 0, (
+            "async counters non-zero while async_demand_loads=0")
+    # After the compute fence + endStep, steady-state finalization must not
+    # host-block; any counted wait is recorded with positive nanoseconds.
+    if a_wait_slots > 0:
+        assert a_wait_ns > 0, "demand_miss_wait_slots>0 but wait_ns=0"
+
+    # W9-02 poll instrumentation: the per-layer poll path runs 40x/forward and
+    # each legacy poll performs a global broker sweep in VRAM mode.
+    assert _u(ec, "layer_poll_calls") > 0
+    assert _u(ec, "global_poll_calls") > 0
+    assert _u(ec, "global_poll_ns") >= 0
+    assert _u(ec, "forward_boundaries") >= 0
+    assert _u(ec, "prefill_plans") + _u(ec, "decode_plans") > 0
 
     # ---- Core runtime invariants ------------------------------------------
     # runtime.statsJson() nests gpu/memory/page_cache under "runtime" and has
@@ -113,21 +192,32 @@ def check_normal(stats_path, expected_ids=None):
     assert isinstance(runtime.get("memory"), dict)
     assert isinstance(runtime.get("page_cache"), dict)
 
-    ex_pred = expert.get("predictor", {}) if isinstance(expert, dict) else {}
     print("W5_STATS_OK", json.dumps({
         "predictor_compared": compared,
         "predictor_hits": hits,
-        "predictor_dropped": _u(ex_pred, "dropped"),
+        "predictor_dropped": _u(epred, "dropped"),
         "prefetch_loads": loads,
         "prefetch_hits_strict": strict_hits,
         "prediction_hits_resident": prediction_hits,
         "prefetch_dropped": dropped,
+        "prefetch_throttled": throttled,
+        "prefetch_candidates": candidates,
         "planning_funnel": funnel,
         "prefetch_yield_rate": round(rate, 4),
         "prediction_resident_rate": cum.get("prediction_resident_rate"),
         "demand_hits": _u(ec, "demand_hits"),
         "demand_loads": _u(ec, "demand_loads"),
         "evictions": _u(ec, "evictions"),
+        "slots_per_layer": slots,
+        "total_slots": total_slots,
+        "h2d_bytes_prefill": _u(ec, "h2d_bytes_prefill"),
+        "h2d_bytes_decode": _u(ec, "h2d_bytes_decode"),
+        "global_poll_calls": _u(ec, "global_poll_calls"),
+        "global_poll_ns": _u(ec, "global_poll_ns"),
+        "async_demand_loads": a_loads,
+        "async_demand_finalized": a_final,
+        "demand_miss_wait_slots": a_wait_slots,
+        "demand_miss_wait_ns": a_wait_ns,
     }, ensure_ascii=False))
     if loads == 0:
         print("W5_STATS_INFO: no prefetch H2D issued this workload; "

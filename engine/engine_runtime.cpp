@@ -658,13 +658,25 @@ std::string EngineRuntime::statsJson() const {
         << ",\"host_syncs\":" << gs.host_syncs
         << ",\"events_live\":" << gs.events_live
         << ",\"upload_count\":" << gs.upload_count << "}";
-    uint64_t expert_prefetch_hits = 0;
-    uint64_t expert_prefetch_loads = 0;
+    // W9-01: runtime.expert_cache / runtime.predictor blocks are kept in the
+    // same schema as the authoritative top-level expert.cumulative block
+    // (qwen4_stats.cpp).  The legacy flat keys remain as compatibility aliases
+    // (check_w5_stats.py asserts they match); only this stats/serialization
+    // block is touched — capacity/budget logic is unchanged.
+    ExpertCache::GlobalStats es{};
+    bool have_es = false;
     if (experts_) {
-        const auto es = experts_->globalStats();
-        expert_prefetch_hits = es.prefetch_hits;
-        expert_prefetch_loads = es.prefetch_loads;
+        es = experts_->globalStats();
+        have_es = true;
     }
+    const uint64_t expert_prefetch_hits = es.prefetch_hits;
+    const uint64_t expert_prefetch_loads = es.prefetch_loads;
+    const uint64_t prediction_planning_total =
+        es.prediction_hits + es.prefetch_loads + es.prefetch_dropped;
+    const double prediction_resident_rate = prediction_planning_total
+        ? static_cast<double>(es.prediction_hits) /
+              static_cast<double>(prediction_planning_total)
+        : 0.0;
     if (predictor_) {
         const auto ps = predictor_->stats();
         out << ",\"predictor\":{\"submitted\":" << ps.submitted
@@ -672,24 +684,146 @@ std::string EngineRuntime::statsJson() const {
             << ",\"published\":" << ps.published
             << ",\"hits\":" << ps.hits
             << ",\"compared\":" << ps.compared
+            << ",\"dropped\":" << ps.dropped
+            << ",\"confidence_filtered\":" << ps.confidence_filtered
             << ",\"prefetch_hits\":" << expert_prefetch_hits
             << ",\"prefetch_loads\":" << expert_prefetch_loads
+            << ",\"prediction_hits\":" << es.prediction_hits
+            << ",\"prefetch_dropped\":" << es.prefetch_dropped
             << ",\"thread_running\":" << (ps.thread_running ? "true" : "false") << "}";
     }
-    if (experts_) {
-        const auto es = experts_->globalStats();
+    if (have_es) {
+        const int slots_per_layer = experts_->config().slots_per_layer;
+        const size_t num_layers = experts_->layerIds().size();
         out << ",\"expert_cache\":{\"demand_hits\":" << es.demand_hits
             << ",\"demand_loads\":" << es.demand_loads
             << ",\"prefetch_hits\":" << es.prefetch_hits
             << ",\"prefetch_loads\":" << es.prefetch_loads
+            << ",\"prediction_hits\":" << es.prediction_hits
+            << ",\"prediction_resident_rate\":" << prediction_resident_rate
             << ",\"evictions\":" << es.evictions
             << ",\"evicted_next\":" << es.evicted_next
             << ",\"skipped\":" << es.skipped
             << ",\"prefetch_dropped\":" << es.prefetch_dropped
+            << ",\"prefetch_candidates\":" << es.prefetch_candidates
+            << ",\"prefetch_throttled\":" << es.prefetch_throttled
+            << ",\"throttled_prefill\":" << es.throttled_prefill
+            << ",\"throttled_cap\":" << es.throttled_cap
+            << ",\"throttled_watermark\":" << es.throttled_watermark
             << ",\"h2d_bytes\":" << es.h2d_bytes
+            << ",\"h2d_bytes_prefill\":" << es.h2d_bytes_prefill
+            << ",\"h2d_bytes_decode\":" << es.h2d_bytes_decode
+            << ",\"prefill_plans\":" << es.prefill_plans
+            << ",\"decode_plans\":" << es.decode_plans
+            << ",\"prefill_mode\":" << (es.prefill_mode ? "true" : "false")
+            << ",\"slots_per_layer\":" << slots_per_layer
+            << ",\"num_layers\":" << num_layers
+            << ",\"total_slots\":" << static_cast<uint64_t>(slots_per_layer) *
+                                      static_cast<uint64_t>(num_layers)
+            << ",\"layer_poll_calls\":" << es.layer_poll_calls
+            << ",\"poll_all_calls\":" << es.poll_all_calls
+            << ",\"global_poll_calls\":" << es.global_poll_calls
+            << ",\"global_poll_ns\":" << es.global_poll_ns
+            << ",\"forward_boundaries\":" << es.forward_boundaries
+            << ",\"poll_dedup_global\":" << (es.poll_dedup_global ? "true" : "false")
+            << ",\"async_demand_loads\":" << es.demand_async_loads
+            << ",\"async_demand_wait_events\":" << es.demand_async_wait_events
+            << ",\"async_demand_finalized\":" << es.demand_async_finalized
+            << ",\"demand_miss_wait_slots\":" << es.demand_miss_wait_slots
+            << ",\"demand_miss_wait_ns\":" << es.demand_miss_wait_ns
             << ",\"slot_map_uploads\":" << es.slot_map_uploads
             << ",\"assignment_uploads\":" << es.assignment_uploads
             << ",\"device_bytes\":" << es.device_bytes << "}";
+    }
+    // D shallow-infra-async/v1 milestone block (STAGE3_PERF_GATE_PLAN.md §契约).
+    // Scope: whole-process cumulative.  decode_tokens is intentionally null:
+    // until the A-line setPrefillMode phase signal is wired into qwen4_moe,
+    // this cache labels every forward "decode" (decode_plans=40*20 on the
+    // canonical run), while the gate's decode denominator is the stderr-derived
+    // 15 decode forwards.  Per-token breakdown values are therefore total-scope
+    // upper bounds; do not treat them as decode-scoped measurements.
+    if (have_es) {
+        const auto ms_f = [](uint64_t ns) -> double {
+            return static_cast<double>(ns) / 1.0e6;
+        };
+        const uint64_t demand_wait_ns_total =
+            es.demand_blocking_wait_ns + es.demand_pin_drain_wait_ns +
+            es.demand_miss_wait_ns;
+        const uint64_t evict_host_drain_ops =
+            es.evict_host_drain_syncs + es.evict_host_drain_polls;
+        const uint64_t expert_demand_blocking_ops =
+            es.demand_blocking_loads + es.demand_pin_drain_syncs;
+        const double prefetch_yield =
+            es.prefetch_loads ? static_cast<double>(es.prefetch_hits) /
+                                     static_cast<double>(es.prefetch_loads)
+                               : 0.0;
+        const char * pred_kind = "none";
+        uint64_t pred_params = 0;
+        if (predictor_) {
+            pred_kind = predictor_->probabilityPredictorKind();
+            pred_params = predictor_->probabilityPredictorParams();
+        }
+        out << ",\"async\":{"
+            << "\"schema\":\"shallow-infra-async/v1\","
+            << "\"scope\":\"total\","
+            << "\"scope_note\":\"B-line expert-cache milestone; whole-run cumulative. decode_tokens=null so the gate uses stderr decode_n; breakdown is total-scope upper bound until A-line phase signal + layer_* d2h counters land.\","
+            << "\"decode_tokens\":null,"
+            << "\"host_syncs_total\":" << gs.host_syncs
+            << ",\"host_syncs_decode\":null"
+            << ",\"host_syncs_prefill\":null"
+            << ",\"host_sync_breakdown\":{"
+            << "\"expert_demand_load\":" << expert_demand_blocking_ops
+            << ",\"expert_evict_slot_reuse\":" << evict_host_drain_ops
+            << ",\"expert_broker_batch_poll\":" << es.batch_poll_calls
+            << ",\"slotmap_assign_sync\":" << es.slotmap_drain_syncs
+            << ",\"other\":0"
+            << "},"
+            << "\"demand_miss\":{"
+            << "\"count\":" << es.demand_loads
+            << ",\"wait_ms_total\":" << ms_f(demand_wait_ns_total)
+            << ",\"wait_ms_max\":" << ms_f(es.demand_wait_ns_max)
+            << ",\"steady_state_count\":" << es.demand_steady_blocking
+            << ",\"steady_state_wait_ms\":" << ms_f(es.demand_steady_wait_ns)
+            << ",\"warmup_tokens\":5"
+            << ",\"async_loads\":" << es.demand_async_loads
+            << ",\"blocking_loads\":" << es.demand_blocking_loads
+            << ",\"pin_drain_syncs\":" << es.demand_pin_drain_syncs
+            << ",\"async_finalized\":" << es.demand_async_finalized
+            << "},"
+            << "\"eviction\":{"
+            << "\"host_drained_count\":" << evict_host_drain_ops
+            << ",\"async_marker_count\":0"
+            << ",\"host_drain_wait_ms\":" << ms_f(es.evict_host_drain_ns)
+            << ",\"host_syncs\":" << es.evict_host_drain_syncs
+            << ",\"host_polls\":" << es.evict_host_drain_polls
+            << "},"
+            << "\"h2d_bytes_decode\":" << es.h2d_bytes_decode
+            << ",\"d2h_bytes_decode\":null,"
+            << "\"prefetch\":{"
+            << "\"hits\":" << es.prefetch_hits
+            << ",\"loads\":" << es.prefetch_loads
+            << ",\"dropped\":" << es.prefetch_dropped
+            << ",\"yield\":" << prefetch_yield
+            << ",\"async\":true"
+            << "},"
+            << "\"events_live_slope\":null,"
+            << "\"predictor\":{"
+            << "\"kind\":\"" << pred_kind << "\""
+            << ",\"params\":" << pred_params
+            << ",\"probs_d2h_per_token\":null"
+            << "},"
+            << "\"b_line_counters\":{"
+            << "\"demand_blocking_syncs\":" << es.demand_blocking_syncs
+            << ",\"demand_blocking_wait_ns\":" << es.demand_blocking_wait_ns
+            << ",\"demand_pin_drain_wait_ns\":" << es.demand_pin_drain_wait_ns
+            << ",\"demand_miss_wait_slots\":" << es.demand_miss_wait_slots
+            << ",\"demand_miss_wait_ns\":" << es.demand_miss_wait_ns
+            << ",\"evict_host_drained_invocations\":" << es.evict_host_drained
+            << ",\"evict_host_drain_ns\":" << es.evict_host_drain_ns
+            << ",\"slotmap_drain_syncs\":" << es.slotmap_drain_syncs
+            << ",\"batch_poll_calls\":" << es.batch_poll_calls
+            << "}}"
+            ;
     }
     uint64_t pm_cow_pages = 0, pm_begins = 0, pm_rollbacks = 0;
     uint64_t pm_h2d = 0, pm_d2h = 0, pm_truncations = 0;

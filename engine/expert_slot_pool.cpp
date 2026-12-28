@@ -7,6 +7,7 @@
 #include "vram_pool_names.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -51,6 +52,9 @@ ExpertCache::ExpertCache(ExpertCacheConfig cfg, GpuHandle * gpu, mem::VramManage
         initPool(*p);
         pools_[layer] = std::move(p);
     }
+    first_layer_id_ = *std::min_element(cfg_.layer_ids.begin(), cfg_.layer_ids.end());
+    applyEnvPolicy();
+    prefill_mode_ = cfg_.prefill_steps > 0;
 }
 
 ExpertCache::ExpertCache(ExpertCacheConfig cfg, std::shared_ptr<ICopyBackend> backend,
@@ -77,14 +81,59 @@ ExpertCache::ExpertCache(ExpertCacheConfig cfg, std::shared_ptr<ICopyBackend> ba
         initPool(*p);
         pools_[layer] = std::move(p);
     }
+    first_layer_id_ = *std::min_element(cfg_.layer_ids.begin(), cfg_.layer_ids.end());
+    applyEnvPolicy();
+    prefill_mode_ = cfg_.prefill_steps > 0;
+}
+
+// W9-09/W9-02 ops knobs.  Env only overrides explicit config when present;
+// unknown values are ignored so a typo never changes admission behavior.
+void ExpertCache::applyEnvPolicy() {
+    auto envInt = [](const char * name, int & dst) {
+        const char * s = std::getenv(name);
+        if (s && *s) dst = std::atoi(s);
+    };
+    envInt("SI_W5_EXPERT_PREFILL_STEPS", cfg_.prefill_steps);
+    envInt("SI_W5_EXPERT_PREFILL_MAX", cfg_.prefill_max_prefetch_per_plan);
+    envInt("SI_W5_EXPERT_DECODE_MAX", cfg_.decode_max_prefetch_per_plan);
+    envInt("SI_W5_EXPERT_PREFETCH_MIN_FREE", cfg_.prefetch_min_free_slots);
+    const char * dedup = std::getenv("SI_W5_EXPERT_POLL_DEDUP");
+    if (dedup && (*dedup == '1' || *dedup == 't' || *dedup == 'T' ||
+                  *dedup == 'o' || *dedup == 'O'))
+        cfg_.poll_dedup_global = true;
+    const char * async_demand = std::getenv("SI_W5_EXPERT_ASYNC_DEMAND");
+    if (async_demand && (*async_demand == '1' || *async_demand == 't' ||
+                         *async_demand == 'T' || *async_demand == 'o' ||
+                         *async_demand == 'O'))
+        cfg_.async_demand_loads = true;
+    if (cfg_.prefill_steps < 0) cfg_.prefill_steps = 0;
+    if (cfg_.prefetch_min_free_slots < 0) cfg_.prefetch_min_free_slots = 0;
 }
 
 ExpertCache::~ExpertCache() {
-    be_->copySync(); // drain prefetch H2D before releasing leases
+    // W9-03/P3 teardown guard: fence 0 lease releases below require BOTH streams
+    // to be idle.  This is teardown-only (never on the token hot path), so the
+    // blocking sync is acceptable; a failure is logged because a destructor
+    // must not throw, but the subsequent copySync still drains the copy stream.
+    if (!be_->computeSync())
+        std::fprintf(stderr,
+                     "[ExpertCache] WARNING: computeStream sync failed during teardown\n");
+    if (!be_->copySync())
+        std::fprintf(stderr,
+                     "[ExpertCache] WARNING: copyStream sync failed during teardown\n");
     for (auto & kv : pools_) {
         LayerPool & p = *kv.second;
         // Release every occupied slot's matrix leases (fence 0: drained).
         for (ESlot & s : p.slots) {
+            // W9-B/A2: copySync above drained every copy; release any residual
+            // async-demand / prefetch event handles so the backend event table
+            // returns to zero at teardown (events_live hygiene).
+            for (uint64_t ev : s.events) {
+                be_->eventSync(ev);
+                be_->eventRelease(ev);
+            }
+            s.events.clear();
+            s.demand_async = false;
             broker_.deactivate(s.lease_gate);
             broker_.deactivate(s.lease_up);
             broker_.deactivate(s.lease_down);
@@ -233,6 +282,14 @@ void ExpertCache::setVictimPolicy(ExpertVictimPolicy policy) {
     victim_policy_ = std::move(policy);
 }
 
+void ExpertCache::recordDemandWait(ExpertLayerStats & s, uint64_t ns, bool steady) {
+    if (ns > s.demand_wait_ns_max) s.demand_wait_ns_max = ns;
+    if (steady) {
+        ++s.demand_steady_blocking;
+        s.demand_steady_wait_ns += ns;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Uploads / completion
 // ---------------------------------------------------------------------------
@@ -303,16 +360,46 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
         task.demand = demand;
         plan.tasks.push_back(task);
         p.stats.h2d_bytes += bytes;
+        // W9-09: tag expert-tier H2D by the phase in which it was issued so
+        // prefill/decode copy volume can be compared without A-line changes.
+        if (prefill_mode_) p.stats.h2d_bytes_prefill += bytes;
+        else p.stats.h2d_bytes_decode += bytes;
     }
     s.demand = demand;
+    if (demand && cfg_.async_demand_loads) {
+        // W9-B/A2: non-blocking demand issue.  The three H2D copies stay in
+        // flight on the copy stream; waitForCompute() enqueues compute-stream
+        // event waits before the grouped MoE kernel, and endStep()/
+        // drainDemandLoads() finalize the slot after the compute fence.
+        // pins=1 + Loading keep the slot out of chooseVictim() while in flight.
+        s.demand_async = true;
+        s.compute_wait_armed = false;
+        s.pins = 1;
+        s.state = ExpertSlotState::Loading;
+        ++p.stats.demand_async_loads;
+        return;
+    }
+    // Legacy synchronous demand path (default) and the prefetch path.
+    s.demand_async = false;
+    s.compute_wait_armed = false;
     if (demand) {
-        // Demand load: block at the token boundary so the kernel can run.
+        // Legacy synchronous demand path (default; A2 async path returns above).
+        // D async/v1 milestone timing: host-blocked eventSync + broker poll.
+        const bool steady = inSteadyState();
+        const auto wait_t0 = std::chrono::steady_clock::now();
         for (uint64_t ev : s.events) {
             be_->eventSync(ev);
+            ++p.stats.demand_blocking_syncs;
             be_->eventRelease(ev);
         }
         s.events.clear();
         broker_.poll(); // finish LOADING -> Ready transitions
+        const uint64_t wait_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - wait_t0).count());
+        ++p.stats.demand_blocking_loads;
+        p.stats.demand_blocking_wait_ns += wait_ns;
+        recordDemandWait(p.stats, wait_ns, steady);
         if (broker_.vram()) {
             broker_.activate(s.lease_gate);
             broker_.activate(s.lease_up);
@@ -334,26 +421,81 @@ void ExpertCache::completeSlot(LayerPool & p, ESlot & s) {
     (void)p;
 }
 
-bool ExpertCache::poll(int layer) {
-    if (broker_.vram()) broker_.poll();
-    bool all_ready = true;
-    auto pollOne = [&](LayerPool & p) {
-        for (ESlot & s : p.slots) {
-            if (s.state != ExpertSlotState::Loading) continue;
-            bool done = true;
-            for (uint64_t ev : s.events)
-                if (!be_->eventReady(ev)) { done = false; break; }
-            if (done) completeSlot(p, s);
-            else all_ready = false;
+size_t ExpertCache::pollPoolSlots(LayerPool & p) {
+    size_t completed = 0;
+    for (ESlot & s : p.slots) {
+        if (s.state != ExpertSlotState::Loading) continue;
+        // W9-B/A2: step-owned async-demand slots are finalized by
+        // endStep()/drainDemandLoads() after the compute fence; the prefetch
+        // reaper must not release their events while the compute dependency
+        // may still be enqueued.
+        if (s.demand_async) continue;
+        bool done = true;
+        for (uint64_t ev : s.events)
+            if (!be_->eventReady(ev)) { done = false; break; }
+        if (done) {
+            completeSlot(p, s);
+            ++completed;
         }
+    }
+    return completed;
+}
+
+bool ExpertCache::poll(int layer) {
+    ++layer_poll_calls_;
+    observeLayerCall(layer);
+    // W9-02: the global broker sweep is idempotent housekeeping (lease
+    // transitions/reap).  Legacy behavior sweeps on every per-layer poll;
+    // SI_W5_EXPERT_POLL_DEDUP=1 / cfg.poll_dedup_global collapses the 40
+    // sweeps/forward to the first poll of each forward.  Completion-driven
+    // broker_.poll() calls in completeSlot()/issueExpertLoad() are unchanged,
+    // so event/lease reaping for finished copies is unaffected.
+    bool do_global = true;
+    if (cfg_.poll_dedup_global) {
+        do_global = !global_poll_done_this_forward_;
+        if (do_global) global_poll_done_this_forward_ = true;
+    }
+    if (do_global && broker_.vram()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        broker_.poll();
+        global_poll_ns_ += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        ++global_poll_calls_;
+    }
+    auto hasLoading = [](const LayerPool & p) {
+        for (const ESlot & s : p.slots)
+            if (s.state == ExpertSlotState::Loading) return true;
+        return false;
     };
     if (layer < 0) {
-        for (auto & kv : pools_) pollOne(*kv.second);
-    } else {
-        LayerPool * p = pool(layer);
-        if (p) pollOne(*p);
+        for (auto & kv : pools_) pollPoolSlots(*kv.second);
+        for (auto & kv : pools_)
+            if (hasLoading(*kv.second)) return false;
+        return true;
     }
-    return all_ready;
+    LayerPool * p = pool(layer);
+    if (!p) return true;
+    pollPoolSlots(*p);
+    return !hasLoading(*p);
+}
+
+size_t ExpertCache::pollGlobal() {
+    ++poll_all_calls_;
+    // One global sweep (always, regardless of dedup flag) then every layer's
+    // Loading slots.  This is the recommended token-boundary call for A line.
+    size_t completed = 0;
+    if (broker_.vram()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        broker_.poll();
+        global_poll_ns_ += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        ++global_poll_calls_;
+        global_poll_done_this_forward_ = true;
+    }
+    for (auto & kv : pools_) completed += pollPoolSlots(*kv.second);
+    return completed;
 }
 
 uint64_t ExpertCache::waitForCompute(int layer) {
@@ -362,9 +504,11 @@ uint64_t ExpertCache::waitForCompute(int layer) {
     uint64_t n = 0;
     for (ESlot & s : p->slots) {
         if (s.state != ExpertSlotState::Loading) continue;
+        bool count_demand = s.demand_async && !s.compute_wait_armed;
         for (uint64_t ev : s.events) {
             if (be_->eventWaitCompute(ev)) {
                 ++n;
+                if (count_demand) ++p->stats.demand_async_wait_events;
                 continue;
             }
             // Fail closed (W7-08): an event-wait failure must not silently let
@@ -375,14 +519,115 @@ uint64_t ExpertCache::waitForCompute(int layer) {
                     "ExpertCache: prefetch event wait failed at layer " +
                     std::to_string(p->layer));
             ++n;
+            if (count_demand) ++p->stats.demand_async_wait_events;
         }
+        if (count_demand) s.compute_wait_armed = true;
     }
     return n;
 }
 
+size_t ExpertCache::drainDemandLoads(int layer) {
+    // Default-off gate: with the legacy synchronous path there are no
+    // demand_async slots, so return before any scan/poll to keep the old
+    // endStep behaviour byte-for-byte equivalent (SI_W5_EXPERT_ASYNC_DEMAND=1
+    // is the only mode that finalizes here).
+    if (!cfg_.async_demand_loads) return 0;
+    // Two phases so the VramBroker global sweep runs at most once per
+    // boundary regardless of how many async-demand slots are pending (W9-02
+    // sweep-storm avoidance).
+    struct Pending {
+        LayerPool * p;
+        ESlot * s;
+    };
+    std::vector<Pending> pending;
+    auto collect = [&](LayerPool & p) {
+        for (ESlot & s : p.slots)
+            if (s.demand_async) pending.push_back({&p, &s});
+    };
+    if (layer < 0) {
+        for (auto & kv : pools_) collect(*kv.second);
+    } else {
+        LayerPool * p = pool(layer);
+        if (!p) return 0;
+        collect(*p);
+    }
+    if (pending.empty()) return 0;
+
+    // Phase 1: fail-closed readiness drain.  The compute-stream fence
+    // (gpu_compute_sync) precedes endStep on the normal path, so events are
+    // normally already complete and the probe never host-blocks.  Events are
+    // NOT released here: VramLeaseBroker::poll() queries the same event ids
+    // through eventReady(), and gpu_event_ready() returns false for a released
+    // (erased) handle, which would leave the leases stuck in LOADING.
+    for (Pending & q : pending) {
+        LayerPool & p = *q.p;
+        ESlot & s = *q.s;
+        bool waited = false;
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t ev : s.events) {
+            if (!be_->eventReady(ev)) {
+                waited = true;
+                if (!be_->eventSync(ev))
+                    throw std::runtime_error(
+                        "ExpertCache: async demand H2D drain failed at layer " +
+                        std::to_string(p.layer) + " expert " +
+                        std::to_string(s.expert));
+            }
+        }
+        if (waited) {
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            ++p.stats.demand_miss_wait_slots;
+            p.stats.demand_miss_wait_ns += ns;
+            recordDemandWait(p.stats, ns, inSteadyState());
+        }
+    }
+
+    // Phase 2: exactly one broker sweep while every event handle is still
+    // valid; poll_transitions() observes completion and moves all LOADING
+    // leases to Ready.  This is the single token-boundary batch poll.
+    if (broker_.vram()) {
+        broker_.poll();
+        ++batch_poll_calls_; // D async/v1 expert_broker_batch_poll
+    }
+
+    // Phase 3: release copy events, then mirror the legacy demand
+    // activate/deactivate lease bookkeeping per slot (Ready -> Active ->
+    // Ready; activate is fail-closed here because the phase-2 sweep had
+    // every event live and complete).
+    for (Pending & q : pending) {
+        LayerPool & p = *q.p;
+        ESlot & s = *q.s;
+        for (uint64_t ev : s.events) be_->eventRelease(ev);
+        s.events.clear();
+        if (broker_.vram()) {
+            if (!broker_.activate(s.lease_gate) ||
+                !broker_.activate(s.lease_up) ||
+                !broker_.activate(s.lease_down))
+                throw std::runtime_error(
+                    "ExpertCache: async demand lease activate failed at layer " +
+                    std::to_string(p.layer));
+            broker_.deactivate(s.lease_gate);
+            broker_.deactivate(s.lease_up);
+            broker_.deactivate(s.lease_down);
+        }
+        s.demand_async = false;
+        s.compute_wait_armed = false;
+        s.demand_activated = true;
+        s.state = ExpertSlotState::Ready;
+        s.pins = 0;
+        ++p.stats.demand_async_finalized;
+    }
+    return pending.size();
+}
+
 void ExpertCache::endStep() {
+    // Step-owned async-demand slots first (one batched broker sweep).
+    drainDemandLoads(-1);
     for (auto & kv : pools_) {
-        for (ESlot & s : kv.second->slots) {
+        LayerPool & p = *kv.second;
+        for (ESlot & s : p.slots) {
             if (s.state == ExpertSlotState::InUse) {
                 if (broker_.vram()) {
                     broker_.deactivate(s.lease_gate);
@@ -404,7 +649,10 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
     if (!p) return 0;
     const int target = 1 - p->map_active;
     if (p->map_event[target] != 0) {
-        if (!be_->eventReady(p->map_event[target])) be_->eventSync(p->map_event[target]);
+        if (!be_->eventReady(p->map_event[target])) {
+            be_->eventSync(p->map_event[target]);
+            ++p->stats.slotmap_drain_syncs;
+        }
         be_->eventRelease(p->map_event[target]);
         p->map_event[target] = 0;
     }
@@ -415,6 +663,57 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
     p->map_active = target;
     ++p->stats.slot_map_uploads;
     return ev;
+}
+
+uint64_t ExpertCache::flushSlotMapAsyncFenced(int layer,
+                                              uint64_t consumer_compute_event) {
+    LayerPool * p = pool(layer);
+    if (!p) return 0;
+    const int target = 1 - p->map_active;
+    if (p->map_event[target] != 0) {
+        if (consumer_compute_event != 0) {
+            // W9-B/A1: the target buffer is still the one a prior compute
+            // kernel may be reading.  Order the copy stream behind that
+            // kernel's marker instead of host-syncing the old upload event.
+            // The old upload event is FIFO-before the wait on the same copy
+            // stream, so releasing its host handle here cannot race the DMA.
+            if (!be_->eventWaitCopy(consumer_compute_event)) {
+                // Fail closed: without a copy-stream wait primitive we must
+                // not overwrite a buffer the compute stream may still read.
+                if (!be_->eventSync(consumer_compute_event))
+                    throw std::runtime_error(
+                        "ExpertCache: fenced slot_map consumer wait failed at layer " +
+                        std::to_string(p->layer));
+            }
+            be_->eventRelease(p->map_event[target]);
+            p->map_event[target] = 0;
+        } else {
+            // No consumer marker supplied: legacy host-drain semantics.
+            if (!be_->eventReady(p->map_event[target])) {
+                be_->eventSync(p->map_event[target]);
+                ++p->stats.slotmap_drain_syncs;
+            }
+            be_->eventRelease(p->map_event[target]);
+            p->map_event[target] = 0;
+        }
+    }
+    const size_t bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
+    const uint64_t ev = be_->h2dAsync(p->map_dev[target], p->map_host.data(), bytes);
+    if (!ev) return 0;
+    p->map_event[target] = ev;
+    p->map_active = target;
+    ++p->stats.slot_map_uploads;
+    return ev;
+}
+
+int ExpertCache::slotMapActive(int layer) const {
+    const LayerPool * p = pool(layer);
+    return p ? p->map_active : 0;
+}
+uint64_t ExpertCache::slotMapBufferEvent(int layer, int buffer) const {
+    const LayerPool * p = pool(layer);
+    if (!p || buffer < 0 || buffer > 1) return 0;
+    return p->map_event[buffer];
 }
 
 const int32_t * ExpertCache::slotMapDevice(int layer) const {
@@ -465,7 +764,12 @@ void ExpertCache::ensureAssignmentCapacity(LayerPool & p, int n_tokens) {
     // reported ready by poll_reap().  Capacity growth only happens on larger
     // prefill batches, so this one boundary wait is not on the decode path.
     if (p.assign_event) {
-        be_->eventSync(p.assign_event);
+        // W9-03: a failed drain must not be ignored — retiring/reusing the
+        // assignment buffers while an upload may still be in flight would be a
+        // use-after-free race.  Fail closed (same contract as W7-08).
+        if (!be_->eventSync(p.assign_event))
+            throw std::runtime_error(
+                "ExpertCache: assignment capacity drain eventSync failed");
         be_->eventRelease(p.assign_event);
         p.assign_event = 0;
     }
@@ -649,7 +953,42 @@ ExpertCache::GlobalStats ExpertCache::globalStats() const {
         g.h2d_bytes += s.h2d_bytes;
         g.slot_map_uploads += s.slot_map_uploads;
         g.assignment_uploads += s.assignment_uploads;
+        g.prefetch_candidates += s.prefetch_candidates;
+        g.prefetch_throttled += s.prefetch_throttled;
+        g.throttled_prefill += s.throttled_prefill;
+        g.throttled_cap += s.throttled_cap;
+        g.throttled_watermark += s.throttled_watermark;
+        g.h2d_bytes_prefill += s.h2d_bytes_prefill;
+        g.h2d_bytes_decode += s.h2d_bytes_decode;
+        g.demand_async_loads += s.demand_async_loads;
+        g.demand_async_wait_events += s.demand_async_wait_events;
+        g.demand_async_finalized += s.demand_async_finalized;
+        g.demand_miss_wait_slots += s.demand_miss_wait_slots;
+        g.demand_miss_wait_ns += s.demand_miss_wait_ns;
+        g.demand_blocking_loads += s.demand_blocking_loads;
+        g.demand_blocking_syncs += s.demand_blocking_syncs;
+        g.demand_blocking_wait_ns += s.demand_blocking_wait_ns;
+        g.demand_pin_drain_syncs += s.demand_pin_drain_syncs;
+        g.demand_pin_drain_wait_ns += s.demand_pin_drain_wait_ns;
+        g.demand_wait_ns_max = std::max(g.demand_wait_ns_max, s.demand_wait_ns_max);
+        g.demand_steady_blocking += s.demand_steady_blocking;
+        g.demand_steady_wait_ns += s.demand_steady_wait_ns;
+        g.evict_host_drained += s.evict_host_drained;
+        g.evict_host_drain_syncs += s.evict_host_drain_syncs;
+        g.evict_host_drain_polls += s.evict_host_drain_polls;
+        g.evict_host_drain_ns += s.evict_host_drain_ns;
+        g.slotmap_drain_syncs += s.slotmap_drain_syncs;
     }
+    g.batch_poll_calls = batch_poll_calls_;
+    g.layer_poll_calls = layer_poll_calls_;
+    g.poll_all_calls = poll_all_calls_;
+    g.global_poll_calls = global_poll_calls_;
+    g.global_poll_ns = global_poll_ns_;
+    g.forward_boundaries = forward_boundaries_;
+    g.prefill_plans = prefill_plans_;
+    g.decode_plans = decode_plans_;
+    g.prefill_mode = prefill_mode_;
+    g.poll_dedup_global = cfg_.poll_dedup_global;
     return g;
 }
 

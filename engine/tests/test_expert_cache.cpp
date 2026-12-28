@@ -643,10 +643,157 @@ void test_prefetch_hit_vs_prediction_semantics() {
     W4_CHECK_EQ(g.prefetch_hits, uint64_t(1));
     W4_CHECK_EQ(g.prediction_hits, uint64_t(1));
     W4_CHECK(g.prefetch_hits <= g.prefetch_loads);
-    // Planning funnel: prediction_hits(1) + loads(2) + dropped(0) == 3
-    // predicted non-current candidates across the two prediction plans.
-    W4_CHECK_EQ(g.prediction_hits + g.prefetch_loads + g.prefetch_dropped,
-               uint64_t(3));
+    // Planning funnel: prediction_hits(1) + loads(2) + dropped(0) +
+    // throttled(0) == candidates(3) predicted non-current candidates.
+    W4_CHECK_EQ(g.prefetch_candidates, uint64_t(3));
+    W4_CHECK_EQ(g.prediction_hits + g.prefetch_loads + g.prefetch_dropped +
+                    g.prefetch_throttled,
+               g.prefetch_candidates);
+}
+
+// W9-09: prefill phase skip/cap, decode cap and free-slot watermark gates.
+// The funnel identity must hold for every admission outcome, and throttling
+// must never touch demand loads or the slot_map contract.
+void test_prefill_throttle_and_admission_gates() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+
+    // --- (a) auto prefill window + skip-all prefetch during prefill --------
+    {
+        ExpertCacheConfig cfg = makeCfg(6);
+        cfg.prefill_steps = 10; // every plan in this test is "prefill"
+        cfg.prefill_max_prefetch_per_plan = -1; // skip all speculative loads
+        ExpertCache cache(cfg, be);
+        std::vector<HostTier> tiers(5);
+        for (int l = 0; l < 5; ++l) {
+            tiers[l] = makeTier(cache, 12);
+            cache.setHostSource(l, tiers[l].src);
+        }
+        W4_CHECK(cache.prefillMode());
+        std::vector<uint16_t> cur = {1, 2, 3};
+        std::vector<uint16_t> pred = {4, 5, 6}; // all missing, non-current
+        LayerExpertPlan p1 = cache.planLayer(0, cur, &pred);
+        W4_CHECK_EQ(p1.demand_loads, size_t(3));
+        W4_CHECK_EQ(p1.prefetch_loads, size_t(0));
+        W4_CHECK_EQ(p1.prefetch_throttled, size_t(3));
+        W4_CHECK_EQ(p1.prefetch_candidates, size_t(3));
+        W4_CHECK_EQ(p1.prediction_hits + p1.prefetch_loads + p1.prefetch_dropped +
+                        p1.prefetch_throttled,
+                    p1.prefetch_candidates);
+        W4_CHECK(cache.poll(0));
+        cache.endStep();
+
+        // Explicit phase switch to decode restores prefetch admission.
+        cache.setPrefillMode(false);
+        W4_CHECK(!cache.prefillMode());
+        std::vector<uint16_t> pred2 = {7, 8};
+        LayerExpertPlan p2 = cache.planLayer(0, cur, &pred2);
+        W4_CHECK_EQ(p2.prefetch_loads, size_t(2));
+        W4_CHECK_EQ(p2.prefetch_throttled, size_t(0));
+        W4_CHECK(cache.poll(0));
+        cache.endStep();
+
+        const auto g = cache.globalStats();
+        W4_CHECK_EQ(g.prefetch_throttled, uint64_t(3));
+        W4_CHECK_EQ(g.throttled_prefill, uint64_t(3));
+        W4_CHECK_EQ(g.prefetch_candidates, uint64_t(5));
+        W4_CHECK_EQ(g.prediction_hits + g.prefetch_loads + g.prefetch_dropped +
+                        g.prefetch_throttled,
+                    g.prefetch_candidates);
+        W4_CHECK(g.h2d_bytes_prefill > 0); // demand H2D still tagged prefill
+        W4_CHECK(g.h2d_bytes_decode > 0);
+        W4_CHECK_EQ(g.prefill_plans + g.decode_plans, uint64_t(2));
+    }
+
+    // --- (b) decode per-plan cap admits only the top-ranked candidates ----
+    {
+        ExpertCacheConfig cfg = makeCfg(8);
+        cfg.prefill_steps = 0;
+        cfg.decode_max_prefetch_per_plan = 1;
+        ExpertCache cache(cfg, be);
+        std::vector<HostTier> tiers(5);
+        for (int l = 0; l < 5; ++l) {
+            tiers[l] = makeTier(cache, 12);
+            cache.setHostSource(l, tiers[l].src);
+        }
+        cache.setPrefillMode(false);
+        std::vector<uint16_t> cur = {0, 1, 2};
+        std::vector<uint16_t> pred = {3, 4, 5, 6}; // rank order preserved
+        LayerExpertPlan p = cache.planLayer(0, cur, &pred);
+        W4_CHECK_EQ(p.prefetch_loads, size_t(1));
+        W4_CHECK_EQ(p.prefetch_throttled, size_t(3));
+        W4_CHECK_EQ(cache.slotOfExpert(0, 3) >= 0, true); // top-ranked loaded
+        W4_CHECK_EQ(cache.slotOfExpert(0, 4), -1);
+        W4_CHECK_EQ(cache.slotOfExpert(0, 5), -1);
+        W4_CHECK_EQ(cache.slotOfExpert(0, 6), -1);
+        const auto g = cache.globalStats();
+        W4_CHECK_EQ(g.throttled_cap, uint64_t(3));
+        W4_CHECK_EQ(g.prefetch_candidates, uint64_t(4));
+        W4_CHECK_EQ(g.prediction_hits + g.prefetch_loads + g.prefetch_dropped +
+                        g.prefetch_throttled,
+                    g.prefetch_candidates);
+    }
+
+    // --- (c) free-slot watermark reserves headroom for demand -------------
+    {
+        ExpertCacheConfig cfg = makeCfg(4);
+        cfg.prefill_steps = 0;
+        cfg.prefetch_min_free_slots = 2; // free <= 2 -> skip prefetch
+        ExpertCache cache(cfg, be);
+        std::vector<HostTier> tiers(5);
+        for (int l = 0; l < 5; ++l) {
+            tiers[l] = makeTier(cache, 12);
+            cache.setHostSource(l, tiers[l].src);
+        }
+        cache.setPrefillMode(false);
+        std::vector<uint16_t> cur = {0, 1}; // 2 slots occupied (InUse)
+        std::vector<uint16_t> pred = {2, 3}; // 2 free slots, at watermark
+        LayerExpertPlan p = cache.planLayer(0, cur, &pred);
+        W4_CHECK_EQ(p.demand_loads, size_t(2));
+        W4_CHECK_EQ(p.prefetch_loads, size_t(0));
+        W4_CHECK_EQ(p.prefetch_throttled, size_t(2));
+        const auto g = cache.globalStats();
+        W4_CHECK_EQ(g.throttled_watermark, uint64_t(2));
+        cache.endStep();
+    }
+}
+
+// W9-09: automatic prefill window inferred from layer-wrap observation, and
+// W9-02 pollGlobal()/poll counters.
+void test_forward_boundary_and_poll_global() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    ExpertCacheConfig cfg = makeCfg(6); // 5 MoE layers
+    cfg.prefill_steps = 2;
+    ExpertCache cache(cfg, be);
+    std::vector<HostTier> tiers(5);
+    for (int l = 0; l < 5; ++l) {
+        tiers[l] = makeTier(cache, 12);
+        cache.setHostSource(l, tiers[l].src);
+    }
+    W4_CHECK(cache.prefillMode());
+    auto oneForward = [&]() {
+        for (int l = 0; l < 5; ++l) {
+            std::vector<uint16_t> cur = {static_cast<uint16_t>(l % 12),
+                                         static_cast<uint16_t>((l + 1) % 12),
+                                         static_cast<uint16_t>((l + 2) % 12)};
+            cache.planLayer(l, cur, nullptr);
+            cache.poll(l);
+        }
+    };
+    oneForward(); // F1 prefill
+    W4_CHECK(cache.prefillMode());
+    oneForward(); // F2 prefill
+    W4_CHECK(cache.prefillMode());
+    oneForward(); // F3 decode (wrap after F2)
+    W4_CHECK(!cache.prefillMode());
+
+    const auto g = cache.globalStats();
+    W4_CHECK_EQ(g.forward_boundaries, uint64_t(2));
+    W4_CHECK_EQ(g.prefill_plans, uint64_t(10));
+    W4_CHECK_EQ(g.decode_plans, uint64_t(5));
+    W4_CHECK(g.layer_poll_calls >= 15);
+    const size_t completed = cache.pollGlobal(); // mock: no broker sweep
+    (void)completed;
+    W4_CHECK_EQ(cache.globalStats().poll_all_calls, uint64_t(1));
 }
 
 } // namespace
@@ -659,6 +806,8 @@ int main(int argc, char ** argv) {
     test_assignments_and_args();
     test_slot_map_double_buffer_inflight();
     test_prefetch_hit_vs_prediction_semantics();
+    test_prefill_throttle_and_admission_gates();
+    test_forward_boundary_and_poll_global();
     if (const char * g = std::getenv("W4_GPU_TEST")) {
         if (g[0] == '1') gpu_smoke();
     }

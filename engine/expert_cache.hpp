@@ -69,6 +69,43 @@ struct ExpertCacheConfig {
     int assignment_capacity_tokens = 0;
     // Demand may evict a next-predicted non-current slot when no other victim.
     bool allow_evict_next_predicted = true;
+
+    // ---- W9-09 prefill throttling / W9-admission policy --------------------
+    // All knobs default to the legacy behavior (no phase gating, unlimited
+    // speculative prefetch).  They are read from SI_W5_EXPERT_* env vars in the
+    // constructors so ops/GPU sweeps can tune them without touching the A-line
+    // qwen4_moe.cpp call site; the production integration should drive phase
+    // explicitly via setPrefillMode() (see coordination note in the W9 report).
+    //
+    // Leading token-forwards treated as prefill when the caller does not drive
+    // setPrefillMode().  0 disables automatic phase inference.  Env:
+    // SI_W5_EXPERT_PREFILL_STEPS.
+    int prefill_steps = 0;
+    // Per-plan speculative-prefetch load cap while in prefill mode.
+    //   0 = unlimited (legacy); -1 = issue NO prefetches during prefill;
+    //   N>0 = at most N prefetch loads per layer plan in prefill mode.
+    // Env: SI_W5_EXPERT_PREFILL_MAX.
+    int prefill_max_prefetch_per_plan = 0;
+    // Same per-plan cap for decode mode (0 = unlimited).
+    // Env: SI_W5_EXPERT_DECODE_MAX.
+    int decode_max_prefetch_per_plan = 0;
+    // Slot-reserve watermark: when free slots in a layer pool are <= this,
+    // speculative prefetch is skipped (demand loads still proceed and may
+    // evict).  0 disables.  Env: SI_W5_EXPERT_PREFETCH_MIN_FREE.
+    int prefetch_min_free_slots = 0;
+    // W9-02: deduplicate the global VramBroker poll() sweep to once per
+    // forward (per-layer poll(layer) otherwise sweeps the whole broker 40
+    // times/forward).  Default false keeps the legacy call frequency.
+    // Env: SI_W5_EXPERT_POLL_DEDUP=1.
+    bool poll_dedup_global = false;
+    // W9-B/A2 (stage-3 true-async prerequisite): when true, demand-miss H2D
+    // copies are issued async and the compute stream waits via
+    // eventWaitCompute; issueExpertLoad never host-blocks on the three matrix
+    // events.  The slot stays Loading with pins=1 until endStep()/
+    // drainDemandLoads() finalizes it after the compute fence.  Default false
+    // preserves the legacy synchronous demand path byte-for-byte.
+    // Env: SI_W5_EXPERT_ASYNC_DEMAND=1 (accepts 1/t/T/o/O).
+    bool async_demand_loads = false;
 };
 
 // Host-side read-only expert tier for one layer.  Each matrix is a contiguous
@@ -126,6 +163,14 @@ struct LayerExpertPlan {
     size_t evicted_next = 0;
     size_t skipped = 0;
     size_t prefetch_dropped = 0;
+    // W9 admission funnel (deduped predicted non-current candidates):
+    //   prefetch_candidates == prediction_hits + prefetch_loads
+    //                          + prefetch_dropped + prefetch_throttled.
+    size_t prefetch_candidates = 0;
+    // Candidates that were missing resident but deliberately not loaded by an
+    // admission gate (prefill phase cap/skip, per-plan cap, free-slot watermark).
+    // Distinct from prefetch_dropped, which means no evictable slot existed.
+    size_t prefetch_throttled = 0;
     uint64_t slot_map_event = 0; // last flush event (0 if not flushed)
 };
 
@@ -164,9 +209,33 @@ struct ExpertLayerStats {
     uint64_t prefetch_hits = 0, prefetch_loads = 0;
     uint64_t prediction_hits = 0;
     uint64_t evictions = 0, evicted_next = 0, skipped = 0, prefetch_dropped = 0;
+    uint64_t prefetch_candidates = 0, prefetch_throttled = 0;
+    uint64_t throttled_prefill = 0, throttled_cap = 0, throttled_watermark = 0;
+    // Expert-tier H2D bytes tagged by the phase in which the load was issued.
+    uint64_t h2d_bytes_prefill = 0, h2d_bytes_decode = 0;
     uint64_t h2d_bytes = 0;
     uint64_t slot_map_uploads = 0;
     uint64_t assignment_uploads = 0;
+    // W9-B/A2 async demand lifecycle (zero when async_demand_loads=false).
+    uint64_t demand_async_loads = 0;       // demand-miss slots issued async
+    uint64_t demand_async_wait_events = 0; // matrix event waits armed on compute stream
+    uint64_t demand_async_finalized = 0;  // slots finalized by endStep/drainDemandLoads
+    uint64_t demand_miss_wait_slots = 0;  // finalize-time host drains (not ready yet)
+    uint64_t demand_miss_wait_ns = 0;     // host nanoseconds spent in those drains
+    // D shallow-infra-async/v1 milestone counters (whole-run cumulative).
+    uint64_t demand_blocking_loads = 0;    // legacy synchronous demand issues
+    uint64_t demand_blocking_syncs = 0;    // eventSync calls inside those issues
+    uint64_t demand_blocking_wait_ns = 0;  // timed issue eventSync+poll wait
+    uint64_t demand_pin_drain_syncs = 0;   // planLayer Loading-pin drain eventSync calls
+    uint64_t demand_pin_drain_wait_ns = 0;
+    uint64_t demand_wait_ns_max = 0;       // max single demand host wait (issue/finalize)
+    uint64_t demand_steady_blocking = 0;   // blocking demand ops after warmup forwards
+    uint64_t demand_steady_wait_ns = 0;
+    uint64_t evict_host_drained = 0;       // evictSlot invocations that host-drained
+    uint64_t evict_host_drain_syncs = 0;
+    uint64_t evict_host_drain_polls = 0;
+    uint64_t evict_host_drain_ns = 0;
+    uint64_t slotmap_drain_syncs = 0;      // legacy busy map-event sync in flushSlotMapAsync
     size_t resident = 0;
     size_t slots_free = 0, slots_loading = 0, slots_ready = 0, slots_in_use = 0;
 };
@@ -209,17 +278,52 @@ public:
                               const std::vector<uint16_t> * predicted = nullptr);
 
     // Promote Loading -> Ready for completed copies.  layer < 0 = all layers.
+    // NOTE (W9-02): poll(layer) also performs one global VramBroker sweep for
+    // backward compatibility; the A-line per-layer loop calls this 40x/forward.
+    // Prefer pollGlobal() once per token (see coordination note).
     bool poll(int layer = -1);
+    // W9-02: one global broker sweep + Loading->Ready scan across EVERY layer.
+    // Token-boundary replacement for the 40x poll(il) global sweep; returns the
+    // number of slots transitioned to Ready (0 when nothing was ready).
+    size_t pollGlobal();
+    // W9-09: explicit prefill/decode phase signal.  Safe to call once per
+    // token at the token boundary (A-line integration point):
+    //   cache->setPrefillMode(pos < prompt_len);
+    // Once called, automatic prefill_steps inference is disabled.  The phase
+    // only gates speculative prefetch admission; demand loads are unaffected,
+    // so toggling it can never change numerical results.
+    void setPrefillMode(bool is_prefill);
+    bool prefillMode() const { return prefill_mode_; }
+    // W9-09 alternative for callers that only know token boundaries: advance
+    // the forward epoch and set the phase of the new forward explicitly.
+    void noteForwardBoundary(bool is_prefill);
     // Enqueue compute-stream waits for in-flight copies of a layer (non-blocking
     // host call); W5 invokes this before gpu_moe_grouped.
     uint64_t waitForCompute(int layer);
-    // Release InUse pins at the token boundary (InUse -> Ready).
+    // Release InUse pins at the token boundary (InUse -> Ready).  Also
+    // finalizes step-owned async-demand slots (see drainDemandLoads).
     void endStep();
+    // W9-B/A2: explicit token-boundary finalization for async-demand slots.
+    // Drains (fail-closed; eventSync only if still in flight), releases copy
+    // events, batch-advances the VramBroker, performs activate/deactivate
+    // lease bookkeeping and clears pins.  Call AFTER the compute-stream fence
+    // when the caller's pipeline replaces endStep().  layer<0 = all layers.
+    // Idempotent; returns the number of slots finalized by this call.
+    size_t drainDemandLoads(int layer = -1);
 
     // ---- device slot_map double buffer ----
     uint64_t flushSlotMapAsync(int layer);
+    // W9-B/A1: fenced variant.  Before overwriting the non-active double
+    // buffer, orders the copy stream behind consumer_compute_event (a
+    // compute-stream marker recorded after the kernel that last consumed that
+    // target buffer); a zero marker falls back to the legacy host drain.
+    uint64_t flushSlotMapAsyncFenced(int layer, uint64_t consumer_compute_event);
     const int32_t * slotMapDevice(int layer) const;
     uint64_t slotMapEvent(int layer) const;
+    // Active double-buffer index (0/1) and the live upload event of a specific
+    // buffer (0 when none).  Used by A-line generation/fence bookkeeping.
+    int slotMapActive(int layer) const;
+    uint64_t slotMapBufferEvent(int layer, int buffer) const;
     bool pollSlotMap(int layer);
     const std::vector<int32_t> & slotMapHost(int layer) const;
 
@@ -256,6 +360,38 @@ public:
         uint64_t prefetch_dropped = 0, h2d_bytes = 0;
         uint64_t slot_map_uploads = 0, assignment_uploads = 0;
         uint64_t device_bytes = 0;
+        // W9 admission funnel + phase-tagged H2D.
+        uint64_t prefetch_candidates = 0, prefetch_throttled = 0;
+        uint64_t throttled_prefill = 0, throttled_cap = 0, throttled_watermark = 0;
+        uint64_t h2d_bytes_prefill = 0, h2d_bytes_decode = 0;
+        uint64_t prefill_plans = 0, decode_plans = 0;
+        // W9-02 global poll instrumentation (CPU sweep cost quantification).
+        uint64_t layer_poll_calls = 0, poll_all_calls = 0;
+        uint64_t global_poll_calls = 0, global_poll_ns = 0;
+        uint64_t forward_boundaries = 0;
+        bool prefill_mode = false;
+        bool poll_dedup_global = false;
+        // W9-B/A2 async demand lifecycle.
+        uint64_t demand_async_loads = 0;
+        uint64_t demand_async_wait_events = 0;
+        uint64_t demand_async_finalized = 0;
+        uint64_t demand_miss_wait_slots = 0;
+        uint64_t demand_miss_wait_ns = 0;
+        // D shallow-infra-async/v1 milestone aggregates.
+        uint64_t demand_blocking_loads = 0;
+        uint64_t demand_blocking_syncs = 0;
+        uint64_t demand_blocking_wait_ns = 0;
+        uint64_t demand_pin_drain_syncs = 0;
+        uint64_t demand_pin_drain_wait_ns = 0;
+        uint64_t demand_wait_ns_max = 0;
+        uint64_t demand_steady_blocking = 0;
+        uint64_t demand_steady_wait_ns = 0;
+        uint64_t evict_host_drained = 0;
+        uint64_t evict_host_drain_syncs = 0;
+        uint64_t evict_host_drain_polls = 0;
+        uint64_t evict_host_drain_ns = 0;
+        uint64_t slotmap_drain_syncs = 0;
+        uint64_t batch_poll_calls = 0; // token-boundary drainDemandLoads sweeps
     };
     GlobalStats globalStats() const;
 
@@ -276,6 +412,13 @@ private:
         uint64_t lease_gate = 0;      // VramManager leases per matrix
         uint64_t lease_up = 0;
         uint64_t lease_down = 0;
+        // W9-B/A2: demand load issued async (step-owned until endStep/drain).
+        bool demand_async = false;
+        // True once the lease activate/deactivate bookkeeping ran at finalize.
+        bool demand_activated = false;
+        // True once waitForCompute armed the compute-stream dependency for
+        // this slot's events (avoids double-counting the idempotent re-arm).
+        bool compute_wait_armed = false;
     };
     struct LayerPool {
         int layer = 0;
@@ -312,16 +455,45 @@ private:
     uint64_t step_ = 0;
     ExpertVictimPolicy victim_policy_;
 
+    // W9-09 phase / forward-boundary state (main inference thread only).
+    bool prefill_mode_ = false;
+    bool phase_explicit_ = false; // set by setPrefillMode/noteForwardBoundary
+    uint64_t forward_boundaries_ = 0;
+    int first_layer_id_ = 0;
+    int last_observed_layer_ = -1;
+    bool saw_higher_layer_ = false;
+    // W9-02 dedup state.
+    bool global_poll_done_this_forward_ = false;
+    uint64_t layer_poll_calls_ = 0, poll_all_calls_ = 0;
+    uint64_t global_poll_calls_ = 0, global_poll_ns_ = 0;
+    uint64_t batch_poll_calls_ = 0; // drainDemandLoads token-boundary sweeps
+    uint64_t prefill_plans_ = 0, decode_plans_ = 0;
+    // D async/v1 warmup window: the first kWarmupForwards forwards fill the
+    // slot pool (5 prefill forwards in the canonical prompt); blocking demand
+    // ops after that are classified steady-state.  Heuristic, documented in
+    // W9B report; phase-explicit tagging replaces it once A wires setPrefillMode.
+    static constexpr uint64_t kWarmupForwards = 5;
+    bool inSteadyState() const { return forward_boundaries_ >= kWarmupForwards; }
+    // Record one demand-path host wait (issue sync or finalize drain): total,
+    // max and steady-state split.
+    static void recordDemandWait(ExpertLayerStats & s, uint64_t ns, bool steady);
+
     LayerPool * pool(int layer);
     const LayerPool * pool(int layer) const;
     void initPool(LayerPool & p);
     int findFreeSlot(const LayerPool & p) const;
+    int countFreeSlots(const LayerPool & p) const;
     int chooseVictim(LayerPool & p, const std::vector<uint16_t> & current,
                       const std::vector<uint16_t> & predicted, bool demand);
     void issueExpertLoad(LayerPool & p, int expert, int slot, bool demand,
                          LayerExpertPlan & plan);
     void completeSlot(LayerPool & p, ESlot & s);
     void ensureAssignmentCapacity(LayerPool & p, int n_tokens);
+    // W9-09: shared layer-call observer for poll()/planLayer() wrap detection.
+    void observeLayerCall(int layer);
+    void onForwardWrap();
+    void applyEnvPolicy();
+    size_t pollPoolSlots(LayerPool & p);
     static std::vector<uint16_t> dedup(const std::vector<uint16_t> & in);
 };
 
