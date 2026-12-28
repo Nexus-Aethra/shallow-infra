@@ -141,4 +141,9 @@ bool ModelMemoryService::shutdown() {
     return true;
 }
 
+bool ModelMemoryService::memsetDevice(void * device_ptr, int value, size_t bytes) {
+    if (!initialized() || !backend_ || !device_ptr || bytes == 0) return false;
+    return backend_->memset_device(device_ptr, value, bytes, copy_stream_);
+}
+
 } // namespace si

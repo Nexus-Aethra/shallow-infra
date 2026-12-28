@@ -6,6 +6,17 @@ OUT="${TMPDIR:-/tmp}/si-model-slot-tests"
 mkdir -p "$OUT"
 CXX="${CXX:-g++}"
 
+NEXUSDB_REAL_LIB="${NEXUSDB_LIB:-}"
+if [[ -z "$NEXUSDB_REAL_LIB" ]]; then
+  for cand in \
+    /home/wpp/nexus/NexusDB/target/release/libnexusdb.so \
+    /home/wpp/nexus/NexusDB/target/debug/libnexusdb.so \
+    /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/release/libnexusdb.so \
+    /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/debug/libnexusdb.so; do
+    if [[ -f "$cand" ]]; then NEXUSDB_REAL_LIB="$cand"; break; fi
+  done
+fi
+
 run_suite() {
   local tag="$1"; shift
   local extra=("$@")
@@ -30,6 +41,18 @@ run_suite() {
     "$ROOT/engine/tests/test_model_slots.cpp" "$ROOT/engine/model_slot.cpp" \
     -o "$dir/test_model_slots"
   "$dir/test_model_slots"
+
+  if [[ -n "$NEXUSDB_REAL_LIB" ]]; then
+    "$CXX" "${flags[@]}" -I"$ROOT/engine" -I"$ROOT/memory/include" -I"$ROOT/memory/tests" \
+      "$ROOT/engine/tests/test_nexusdb_model_slot_authority.cpp" \
+      "$ROOT/engine/nexusdb_model_slot_authority.cpp" \
+      "$ROOT/engine/model_slot.cpp" "$ROOT/engine/model_memory_service.cpp" \
+      "$ROOT/memory/src/vram_manager.cpp" "$ROOT/memory/src/nexusdb_adapter.cpp" -ldl \
+      -o "$dir/test_nexusdb_model_slot_authority"
+    NEXUSDB_LIB="$NEXUSDB_REAL_LIB" "$dir/test_nexusdb_model_slot_authority"
+  else
+    echo "test_nexusdb_model_slot_authority: SKIPPED (no libnexusdb.so; set NEXUSDB_LIB)" >&2
+  fi
 }
 
 run_suite plain

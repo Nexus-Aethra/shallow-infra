@@ -130,6 +130,7 @@ struct SlotReservationLedger {
     uint64_t object_id_base = 0;
     uint64_t hbm_bytes_reserved = 0;
     std::vector<uint64_t> object_ids;
+    std::vector<uint64_t> lease_ids; // VramManager leases held by the authority
     std::vector<NonExpertParamRegion> non_expert_regions;
     std::vector<ExpertLayerRuntime> expert_layers;
     StateNamespaceReservation state;
