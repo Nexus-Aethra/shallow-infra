@@ -12,7 +12,7 @@
 #include "../gpu.hpp"
 #include "../quant.hpp"
 #include "../model_spec.hpp"
-#include "../../plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_gemm_abi.h"
+#include "../../plugins/shallow-infra-backend-mi50/cpp/gfx906_gemm_abi.h"
 
 #include <algorithm>
 #include <chrono>

@@ -19,7 +19,7 @@ mkdir -p "$RUN_DIR"
 
 # shellcheck disable=SC1091
 source /home/wpp/shallow-infra-p0/env.sh 2>/dev/null || true
-HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906"
+HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-mi50/build/hip-gfx906"
 export LD_LIBRARY_PATH="$HELPER_DIR:/home/wpp/shallow-infra-runtime/hip-gfx906:${LD_LIBRARY_PATH:-}"
 export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
 

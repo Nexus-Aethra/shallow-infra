@@ -1,0 +1,13 @@
+plugin shallow-infra-backend-mi50 0.1.0
+description Shallow Infra MI50 (gfx906) per-card hardware backend plugin: one instance per physical card, owns that card's raw device memory/copy/event/kernel C ABI
+mount /shallow-infra/backend-mi50
+state 1
+concurrency 2
+
+provide /shallow-infra/backend-mi50 1 {
+  description MI50 per-card backend probe, kernel execution and validation interface
+  rpc info(bytes) -> bytes
+  rpc smoke(bytes) -> bytes
+  rpc microbench(bytes) -> bytes
+  rpc executor_selftest(bytes) -> bytes
+}

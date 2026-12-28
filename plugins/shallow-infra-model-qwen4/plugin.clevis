@@ -1,0 +1,11 @@
+plugin shallow-infra-model-qwen4 0.1.0
+description Shallow Infra Qwen4-35B-A3B model plugin: model implementation/layer graph/state layout descriptor; loaded by the single engine plugin via pure C ABI (does not own memory or create EngineRuntime/VramManager)
+mount /shallow-infra/model-qwen4
+state 1
+concurrency 2
+
+provide /shallow-infra/model-qwen4 1 {
+  description Qwen4 model descriptor and control-plane metadata (hot path is direct pure C ABI si_model_qwen4_*)
+  rpc info(bytes) -> bytes
+  rpc describe(bytes) -> bytes
+}

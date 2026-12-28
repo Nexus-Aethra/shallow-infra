@@ -21,8 +21,8 @@ if [[ -f /home/wpp/shallow-infra-p0/env.sh ]]; then
   source /home/wpp/shallow-infra-p0/env.sh
 fi
 ROCM_LIB="${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib"
-KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/cpp"
-HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906"
+KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-mi50/cpp"
+HELPER_DIR="$WT_ROOT/plugins/shallow-infra-backend-mi50/build/hip-gfx906"
 HELPER="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
 GPU_OBJ="$WT_ROOT/build/w4/gpu_hip.o"
 MEM_LIB="$WT_ROOT/memory/build/libshallow_infra_memory.a"
@@ -36,7 +36,7 @@ fi
 
 if [[ ! -f "$HELPER" ]] || ! nm -D "$HELPER" 2>/dev/null | grep -q "si_hip_gfx906_memory_backend"; then
   echo "==> building gfx906 helper library (missing or stale: memory ABI symbol absent)"
-  bash "$WT_ROOT/plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh"
+  bash "$WT_ROOT/plugins/shallow-infra-backend-mi50/build_hip_gfx906.sh"
 fi
 
 echo "==> compiling gpu_hip.cpp (thin C ABI + si::memory wrapper, g++)"

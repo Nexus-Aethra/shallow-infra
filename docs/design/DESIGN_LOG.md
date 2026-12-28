@@ -98,3 +98,11 @@
 
 - 旧分支 `gpu/stage3-p0-demand`（worktree `/home/wpp/si-wt/stage3-p0-demand`）已停止并忽略：干净停在 `a1625bc`，无改动、无 commit、无 push、无 PR。
 - 合并记录：PR #1 `a7c2f36`、PR #2 `c98d945`、PR #3 `ab51578`、PR #5 `48baab3`、PR #4 `a1625bc`（均 MERGED，阶段 2 完成）。
+## D-012 三插件拆分首版（2026-12-28）
+
+- 旧 `shallow-infra-qwen4-core` 单体拆为 `shallow-infra-engine`（唯一 engine/memory owner）、
+  `shallow-infra-model-qwen4`（Qwen4 实现 + `si_model_qwen4_*` 纯 C ABI）、
+  `shallow-infra-backend-mi50`（MI50/gfx906 每卡插件，`card=<n>`，内置 `si_hip_gfx906_*`）。
+- 通用 engine core 独立为 `libshallow_infra_engine_core.so`；model 插件只 NEEDED engine core，
+  backend 不链接 memory；engine 插件通过 `dlopen` 加载 model 插件并通过 pure C ABI 调用热路径。
+- 验收：`plugins/shallow-infra-engine/tests/run_split_contract.sh`（CPU-only 合同门禁）。

@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$ENGINE_DIR/.." && pwd)"
-PLUGIN_DIR="$ROOT_DIR/plugins/shallow-infra-backend-hip-gfx906"
+PLUGIN_DIR="$ROOT_DIR/plugins/shallow-infra-backend-mi50"
 HIP_DIR="$PLUGIN_DIR/build/hip-gfx906"
 LOCK_FILE="/home/wpp/si-wt/.gpu_test.lock"
 BUILD_DIR="$(mktemp -d /tmp/w3-build.XXXXXX)"

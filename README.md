@@ -30,7 +30,7 @@ Qwen4-35B-A3B's Q4_K_XL weights alone are **33.74 GiB**; its 256-expert MoE rout
 - A **native C++17 inference engine** — our own GGUF reader, quantization kernels, tokenizer, Qwen4 forward pass, paged state, and GPU runner. No `llama.cpp` under the hood.
 - A **GPU-resident execution design** — activations, router top-k, page tables, and segment tables stay on device; CPU predictor work overlaps with GPU compute; host boundaries collapse toward one visible sync per token.
 - An **explicit virtual VRAM layer** — HBM, host RAM, and NexusDB's page store managed as three tiers under one logical catalog, with fail-closed swap interfaces instead of hidden policy.
-- A **plugin architecture with one owner** — the engine plugin owns scheduling and memory; model adapters describe shapes; hardware backends provide raw device operations and kernels.
+- A **plugin architecture with one owner** — `shallow-infra-engine` owns the single runtime, memory service and scheduling; `shallow-infra-model-qwen4` owns Qwen4 implementation/descriptors; `shallow-infra-backend-mi50` is one per-card MI50/gfx906 device+kernel plugin.
 
 > **Shallow** means close to the metal — not a thin wrapper around someone else's runtime.
 
@@ -61,7 +61,8 @@ Qwen4-35B-A3B's Q4_K_XL weights alone are **33.74 GiB**; its 256-expert MoE rout
 - **Engine plugin — single owner.** Holds the one process-wide `MemoryInstance` / `VramManager`, owns scheduling and the event graph, drives continuous execution, and publishes active page / segment tables at token boundaries.
 - **Model adapter.** Qwen4-35B-A3B's `ModelSpec`, layer graph, state layout, quantization layout, and MTP metadata. It *describes*; it never owns memory.
 - **Memory service.** `libshallow_infra_memory.so.0` — HBM physical page pool, double-buffered `DevicePageTable` / `SegmentTable`, single HBM ledger, and a thin `VramBackendAdapter` for raw device copies and fences.
-- **Hardware backend.** The gfx906 HIP executor: QSA / GDN / MoE kernels plus `IMemoryBackend` raw allocation, copy, event, stream, and device-pointer operations. No global memory policy here.
+- **Per-card MI50 backend plugin (`shallow-infra-backend-mi50`).** One plugin instance per physical card (`card=<n>`), compiled with the gfx906 HIP executor: QSA / GDN / MoE kernels plus raw device allocation, copy, event, stream, and device-pointer C ABI. No global memory policy here.
+- **Model plugin (`shallow-infra-model-qwen4`).** Owns Qwen4 GGUF/tokenizer/layer graph/state and quant layout; exposes a pure C ABI (`si_model_qwen4_*`) called directly by the engine plugin.
 - **NexusDB vram_engine (Rust).** The single logical-page and tier authority: HBM ↔ Host RAM ↔ Store placement, UlaCache associations, residency catalog, generation / lease / COW / savepoint / quotas.
 - **Clevis.** Pure C++ plugins on strict HostApi v11 / ABI v6; the engine plugin is the composition root, model and backend plugins are executors loaded by it.
 
@@ -119,7 +120,7 @@ The memory system is deliberately split into **mechanism here, policy outside**.
 | **QSA sparse indexer** | Real-tensor binding, boundary tests through 4096, and a 2246-token cross-check against a read-only CPU oracle: 10/10 layers match at the dense boundary, 6/6 positions match logits argmax. |
 | **Predictor-driven expert cache** | Dynamic GPU slots, `Free / Loading / Ready / InUse` state machine, current ∪ next protection, async copy-stream completion, external predictor injection; LRU only as a fallback tie-break. |
 | **MTP speculative decoding** | `blk.40` + `nextn.*`; transactional snapshot / rollback; greedy-equivalent with D=3/4. Correctness-first — batching is still needed before it accelerates. |
-| **Clevis integration** | Pure C++ plugins on strict HostApi v11 / ABI v6; engine plugin + gfx906 backend plugin; E2E RPC generates 16 tokens matching the CPU baseline. |
+| **Clevis integration** | Pure C++ plugins on strict HostApi v11 / ABI v6; single engine plugin + Qwen4 model plugin + per-card MI50 backend plugin; E2E RPC generates 16 tokens matching the CPU baseline. |
 | **Virtual VRAM core** | NexusDB `vram_engine` (Rust, `si_vram_*` C ABI) + `shallow-infra-memory` (C++ HBM adapter, `si_*` C ABI): page promote/demote, segment load/retire, device PTE / segment tables, cross-DSO single-instance gate. |
 | **Design archive** | 10 stage-3 design documents (`docs/design/00`–`09`) consolidated into `main`, plus reproducible reports and evidence under `docs/reports/`. |
 
@@ -127,7 +128,28 @@ The memory system is deliberately split into **mechanism here, policy outside**.
 
 ## Quick start
 
-> Requirements for the GPU path: ROCm 6.3.3 / HIP toolchain and a built `shallow-infra-backend-hip-gfx906` helper; CPU builds need only a C++17 toolchain. Model weights are not bundled — point the engine at a local Qwen4 GGUF directory.
+> Requirements for the GPU path: ROCm 6.3.3 / HIP toolchain and a built per-card `shallow-infra-backend-mi50` plugin; CPU builds need only a C++17 toolchain. Model weights are not bundled — point the engine at a local Qwen4 GGUF directory.
+
+### Plugin split (three plugins, one engine owner)
+
+```bash
+# Build the per-card MI50 backend plugin (one instance per physical card; card=<n>)
+bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh
+# Build the model-agnostic engine core shared library
+bash engine/build_engine_core.sh
+# Build the Qwen4 model plugin (pure C ABI si_model_qwen4_*)
+bash plugins/shallow-infra-model-qwen4/build_clevis_plugin.sh
+# Build the single engine plugin (owns EngineRuntime/memory/scheduling; loads model plugin via C ABI)
+bash plugins/shallow-infra-engine/build_clevis_plugin.sh
+# CPU-only split contract smoke (manifest/linkage/ownership/dlopen)
+bash plugins/shallow-infra-engine/tests/run_split_contract.sh
+```
+
+`bundle.clevis` lists the three plugins. Deploy **one `backend-mi50` instance per engine/vkernel
+process** with the same `card=<n>` (or `SI_MI50_CARD_INDEX`) on both the backend plugin and engine
+plugin; a conflicting explicit card is rejected at startup. Point `shallow-infra-engine` at the model
+plugin with `SI_MODEL_PLUGIN_PATH`. The engine is the only component that constructs
+`EngineRuntime`/`VramManager`; model and backend plugins never embed memory or create a `MemoryInstance`.
 
 ```bash
 # 1) Build the native engine
@@ -160,7 +182,7 @@ Useful knobs for the GPU expert cache: `SI_GPU_EXPERT_CACHE_MB`, `SI_GPU_EXPERT_
 shallow-infra/
 ├── engine/        C++17 inference engine — GGUF, quant, tokenizer, Qwen4 forward, GPU runner
 ├── memory/        HBM / device adapter — VramManager, page pool, PTE + segment tables, pure C ABI
-├── plugins/       Clevis plugins — qwen4-core engine plugin, gfx906 HIP backend
+├── plugins/       Clevis plugins — shallow-infra-engine (single owner), shallow-infra-model-qwen4 (model), shallow-infra-backend-mi50 (per-card backend)
 ├── pocs/          Standalone mechanism prototypes (state paging)
 ├── configs/       Runtime and model configuration
 └── docs/
@@ -203,7 +225,7 @@ Related projects: **[NexusDB](https://github.com/Nexus-Aethra/NexusDB)** — emb
 - [ ] Eliminate layer-local host synchronization and wire explicit swap into live inference
 - [ ] CPU predictor sidecar prefetch + double-buffered active tables on the production path
 - [ ] MTP batched verification and real speedup
-- [ ] Remove legacy `VramManager` compatibility object from the qwen4-core plugin
+- [ ] Remove legacy `VramManager` compatibility object from the engine plugin
 - [ ] Hit the **60+ tok/s** single-MI50 decode target (and prove it with repeatable benchmarks)
 
 ---

@@ -2,7 +2,7 @@
 //
 // FROZEN INTERFACE (Organizer, 2026-12-27, branch gpu/execution-chain).
 // Implementation: engine/gpu_hip.cpp (owner: W1) + kernel sources in
-// plugins/shallow-infra-backend-hip-gfx906/cpp/ (owner: W1, plus package files
+// plugins/shallow-infra-backend-mi50/cpp/ (owner: W1, plus package files
 // of W2/W3).  QSA / GDN / vector modules build on this contract only.
 //
 // Rules:

@@ -16,7 +16,7 @@
 //   * depends ONLY on IMemoryBackend (alloc/free/copy/event/mem_info) and
 //     PoolSpec/StateLayout descriptors — no model constants, no HIP headers;
 //   * physical HBM allocation lives in the backend implementation
-//     (e.g. plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp);
+//     (e.g. plugins/shallow-infra-backend-mi50/cpp/gfx906_memory.cpp);
 //   * same-process direct calls, zero RPC, zero hot-path overhead;
 //   * ONE VramManager may exist per process: MemoryInstance owns the single
 //     instance and injects it into the device adapters (VramPagePool /

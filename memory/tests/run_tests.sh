@@ -195,8 +195,8 @@ if [ "${SI_MEM_SKIP_BUILD:-0}" != "1" ]; then
   fi
   # backend/operator plugin build must never link/embed the memory library.
   if grep -nE 'memory/src|vram_manager|libshallow_infra_memory|-lshallow_infra_memory|shallow_infra_memory\.so|memory/build_memory' \
-       plugins/shallow-infra-backend-hip-gfx906/build_clevis_plugin.sh \
-       plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh 2>/dev/null | \
+       plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh \
+       plugins/shallow-infra-backend-mi50/build_hip_gfx906.sh 2>/dev/null | \
        grep -vE '^[0-9]+:[[:space:]]*#' >/dev/null; then
     echo "ERROR: backend/operator plugin build embeds or links the memory library" >&2
     exit 1
