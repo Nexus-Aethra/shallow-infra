@@ -1,0 +1,54 @@
+{
+  "name": "tiny-synth",
+  "family": "synthetic",
+  "n_layers": 6,
+  "hidden": 192,
+  "vocab_size": 1000,
+  "max_seq": 512,
+  "rms_eps": 1e-06,
+  "rope": { "dim": 32, "base": 10000.0 },
+  "attention": {
+    "n_heads": 6,
+    "n_kv_heads": 2,
+    "head_dim": 64,
+    "output_gate": false,
+    "indexer": true,
+    "indexer_heads": 2,
+    "indexer_head_dim": 48,
+    "indexer_top_k": 48,
+    "compress_ratio": 3,
+    "page_tokens": 8,
+    "kv_dtype": 0
+  },
+  "recurrent": {
+    "n_v_heads": 8,
+    "n_k_heads": 4,
+    "head_dim": 32,
+    "state_dim": 24,
+    "conv_k": 3,
+    "group_count": 4,
+    "attn_scale": 0.0,
+    "gated_norm": true
+  },
+  "hc": { "count": 2, "low_rank": 16 },
+  "moe": {
+    "n_experts": 12,
+    "top_k": 3,
+    "expert_ff": 96,
+    "shared_expert": false,
+    "shared_ff": 0,
+    "router_renorm": true,
+    "renorm_floor": 6.103515625e-05
+  },
+  "ple": { "enabled": false, "layer": 0, "ngram": 0, "heads": 0, "head_dim": 0, "conv_k": 0, "eos_id": -1 },
+  "mtp": { "enabled": true, "n_blocks": 1, "first_block": 6, "eh_proj_streams": 2 },
+  "quant": { "weight_type": 12, "activation_dtype": 0, "kv_dtype": 0, "row_alignment": 32 },
+  "layers": [
+    { "kind": "recurrent" },
+    { "kind": "recurrent" },
+    { "kind": "attention", "indexer": false },
+    { "kind": "recurrent" },
+    { "kind": "attention", "indexer": true, "n_kv_heads": 1 },
+    { "kind": "recurrent", "has_moe": false, "expert_ff": 128 }
+  ]
+}

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Build the gfx906 HIP kernel helper library.
+# Compiles every cpp/gfx906_*.cpp source (one file per kernel family: hip probe,
+# quant gemm/gemv, gdn, vec, qsa indexer, qsa attention, executor, ...).
+# Do not pile new kernels into an existing file: add a new gfx906_<topic>.cpp.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -7,12 +11,17 @@ if [[ -f "$P0_ENV" ]]; then
   # shellcheck disable=SC1090
   source "$P0_ENV"
 fi
+REPO="$(cd "$ROOT/../.." && pwd)"
 OUT_DIR="${1:-$ROOT/build/hip-gfx906}"
 mkdir -p "$OUT_DIR"
 export HIPCC="${HIPCC:-hipcc}"
-"$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 \
+shopt -s nullglob
+SRCS=("$ROOT"/cpp/gfx906_*.cpp)
+if [[ ${#SRCS[@]} -eq 0 ]]; then
+  echo "no cpp/gfx906_*.cpp sources found under $ROOT" >&2
+  exit 1
+fi
+"$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 -I"$ROOT/cpp" -I"$REPO/memory/include" \
   -o "$OUT_DIR/libshallow_infra_hip_gfx906.so" \
-  "$ROOT/cpp/gfx906_hip.cpp" \
-  "$ROOT/cpp/gfx906_kernels.cpp" \
-  "$ROOT/cpp/gfx906_executor.cpp"
+  "${SRCS[@]}"
 ls -lh "$OUT_DIR/libshallow_infra_hip_gfx906.so"

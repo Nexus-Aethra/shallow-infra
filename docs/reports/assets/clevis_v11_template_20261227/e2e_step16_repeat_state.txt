@@ -1,0 +1,29 @@
+### begin_step 16:29:26
+{"bytes":182,"ok":true,"payload":"{\"ok\":true,\"step\":\"begin\",\"seq_len\":0,\"scheduling\":\"engine-internal-per-forward\",\"note\":\"begin_step is a compatibility ack; the expert slot state machine is driven inside forward()\"}","payload_hex":"7b226f6b223a747275652c2273746570223a22626567696e222c227365715f6c656e223a302c227363686564756c696e67223a22656e67696e652d696e7465726e616c2d7065722d666f7277617264222c226e6f7465223a22626567696e5f73746570206973206120636f6d7061746962696c6974792061636b3b207468652065787065727420736c6f74207374617465206d616368696e652069732064726976656e20696e7369646520666f72776172642829227d"}
+### step 16 tokens 16:29:27
+[rc=0]
+outer ok= True bytes= 1305
+ok = True
+text =  Paris. The capital of France is not London. Therefore, the capital of France
+ids = [11751, 13, 561, 6511, 314, 9338, 369, 524, 6924, 13, 14833, 11, 279, 6511, 314, 9338]
+seq_len = 20
+elapsed_ms = 4295.59
+ms_per_generated_token = 268.475
+qsa = {"indexer_layers": 10, "queries": 200, "pools_scored": 450, "cells_selected": 2100, "avg_cells_per_query": 10.5, "top_k_cells": 2048, "top_k_override": 0}
+expert = {"enabled": true, "predictor": "recency", "async_prefetch": true, "slots_per_layer": 112, "total_slots": 4480, "free": 2519, "loading": 0, "ready": 1961, "in_use": 0, "resident_experts": 1961, "inflight_uploads": 0, "inflight_bytes": 0, "completed_uploads": 0, "gpu_bytes_used": 6376579072, "gpu_calls_total": 26860, "cpu_calls_total": 1840, "prefetch_k": 16, "steps": 20, "cumulative": {"overlap": 6400, "demand_hits": 4439, "demand_loads": 1961, "demand_hit_rate": 0.6936, "prefetch_hits": 12424, "prefetch_loads": 0, "prefetch_hit_rate": 1.0, "prefetch_dropped": 0, "evictions": 0, "evicted_next_predicted": 0, "inflight_demand_waits": 0}, "last_step": {"step_id": 20, "overlap": 320, "demand_hits": 285, "demand_loads": 35, "prefetch_hits": 640, "prefetch_loads": 0, "prefetch_dropped": 0, "evictions": 0, "evicted_next": 0, "working_set_guard": true}}
+payload keys: ['ok', 'mode', 'sampling', 'prompt_ids', 'ids', 'text', 'generated_tokens', 'requested_max_tokens', 'seq_len', 'elapsed_ms', 'ms_per_generated_token', 'expert', 'qsa']
+control socket: /home/wpp/shallow-infra-runtime/clevis/control.sock
+control token file: /home/wpp/shallow-infra-runtime/clevis/control.sock.token
+loaded services: /shallow-infra/backend-hip-gfx906, /shallow-infra/qwen4-core, /system/cli/grant, /system/cli/reload, /system/cli/revoke, /system/cli/snapshot, /system/cli/status, /system/nexusdb/admin, /system/nexusdb/control, /system/nexusdb/host, /system/nexusdb/kv, /system/nexusdb/record, /system/nexusdb/service, /system/plugin-bridge/control
+### repeat step (idempotency) 16:29:52
+repeat ids match: True [11751, 13, 561, 6511, 314, 9338, 369, 524, 6924, 13, 14833, 11, 279, 6511, 314, 9338]
+repeat text:  Paris. The capital of France is not London. Therefore, the capital of France
+elapsed_ms: 2904.23 ms/tok: 181.514
+### state:
+{"ok":true,"loaded":true,"model_dir":"/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL","seq_len":20,"load_ms":893.091708,"expert":{"enabled":true,"predictor":"recency","async_prefetch":true,"slots_per_layer":112,"total_slots":4480,"free":2519,"loading":0,"ready":1961,"in_use":0,"resident_experts":1961,"inflight_uploads":0,"inflight_bytes":0,"completed_uploads":0,"gpu_bytes_used":6376579072,"gpu_calls_total":53720,"cpu_calls_total":3680,"prefetch_k":16,"steps":40,"cumulative":{"overlap":12800,"demand_hits":10839,"demand_loads":1961,"demand_hit_rate":0.8468,"prefetch_hits":25224,"prefetch_loads":0,"pr
+### final plugin status (states only):
+nexusdb accepting schema 1 services 6
+plugin-bridge accepting schema 1 services 1
+cli-control accepting schema 1 services 5
+shallow-infra-backend-hip-gfx906 accepting schema 1 services 1
+shallow-infra-qwen4-core accepting schema 1 services 1

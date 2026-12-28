@@ -20,7 +20,11 @@ if ! command -v hipcc >/dev/null 2>&1 && [[ -f /home/wpp/shallow-infra-p0/env.sh
   source /home/wpp/shallow-infra-p0/env.sh
 fi
 ROCM_PATH="${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}"
-HIP_RT="${SHALLOW_INFRA_HIP_RT_DIR:-/home/wpp/shallow-infra-runtime/hip-gfx906}"
+WT_HELPER="$REPO/plugins/shallow-infra-backend-hip-gfx906/build/hip-gfx906"
+if [[ ! -f "$WT_HELPER/libshallow_infra_hip_gfx906.so" ]]; then
+  bash "$REPO/plugins/shallow-infra-backend-hip-gfx906/build_hip_gfx906.sh" "$WT_HELPER"
+fi
+HIP_RT="${SHALLOW_INFRA_HIP_RT_DIR:-$WT_HELPER}"
 HIPCC="${HIPCC:-hipcc}"
 CXX="${CXX:-g++}"
 
@@ -42,26 +46,53 @@ else
   echo "note: no Clevis CLI found; using checked-in SDK header" >&2
 fi
 
-CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$ROCM_PATH/include")
+KERNEL_INC="$REPO/plugins/shallow-infra-backend-hip-gfx906/cpp"
+MEMORY_LIB="$REPO/memory"
+CPPFLAGS_COMMON=(-std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -I"$ENGINE" -I"$MEMORY_LIB/include" -I"$KERNEL_INC" -I"$ROCM_PATH/include")
+
+# --- shallow-infra-memory (model-agnostic, backend-agnostic VramManager) ----
+# Every model plugin / standalone engine links the SAME memory library; here it
+# is compiled statically into the .so (PIC, hidden visibility).  EngineRuntime
+# (cpp/clevis_plugin_entry.cpp) owns the VramManager instance; physical HBM
+# allocation comes from the backend helper's IMemoryBackend implementation.
+MEM_OBJS=()
+echo "[1/3] compiling memory/src/*.cpp (shallow-infra-memory)"
+for src in "$MEMORY_LIB"/src/*.cpp; do
+  base="$(basename "$src" .cpp)"
+  "$CXX" -std=c++17 -O3 -fPIC -fvisibility=hidden -fopenmp -Wall -Wextra \
+    -I"$MEMORY_LIB/include" \
+    -c "$src" -o "$OBJ_DIR/mem_${base}.o"
+  MEM_OBJS+=("$OBJ_DIR/mem_${base}.o")
+done
 
 # --- Engine objects (PIC, hidden visibility so they are not exported) -------
-echo "[1/3] compiling qwen4.cpp"
-"$CXX" "${CPPFLAGS_COMMON[@]}" -march=native -funroll-loops -Wall -Wextra \
-  -c "$ENGINE/qwen4.cpp" -o "$OBJ_DIR/qwen4.o"
-
-echo "[2/3] compiling gpu_hip.cpp"
-"$HIPCC" -O3 -fPIC -fvisibility=hidden -std=c++17 -I"$ENGINE" \
-  -c "$ENGINE/gpu_hip.cpp" -o "$OBJ_DIR/gpu_hip.o"
+# Compile the same engine translation units as the standalone binary except
+# main.cpp.  EngineRuntime is the shared composition root; W1-W4 modules are
+# linked into the plugin so it owns one VramManager handle.
+echo "[2/3] compiling engine/*.cpp (except main.cpp)"
+ENGINE_OBJS=()
+shopt -s nullglob
+for src in "$ENGINE"/*.cpp; do
+  base="$(basename "$src" .cpp)"
+  if [[ "$base" == "main" ]]; then
+    continue
+  fi
+  obj="$OBJ_DIR/eng_${base}.o"
+  "$CXX" "${CPPFLAGS_COMMON[@]}" -march=native -funroll-loops -Wall -Wextra -Wno-error \
+    -c "$src" -o "$obj"
+  ENGINE_OBJS+=("$obj")
+done
 
 # --- Plugin entry + link ----------------------------------------------------
 echo "[3/3] compiling entry and linking plugin .so"
-"$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -fopenmp \
+"$CXX" -O2 -std=c++17 -Wall -Wextra -Wno-error -fPIC -fvisibility=hidden -fopenmp \
   -D__HIP_PLATFORM_AMD__ \
-  -I"$ROOT/generated/cpp" -I"$ENGINE" -I"$ROCM_PATH/include" \
+  -I"$ROOT/generated/cpp" -I"$ENGINE" -I"$MEMORY_LIB/include" -I"$KERNEL_INC" \
+  -I"$ROCM_PATH/include" \
   -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$OBJ_DIR/entry.o"
 
 "$CXX" -shared -fPIC -fvisibility=hidden \
-  "$OBJ_DIR/entry.o" "$OBJ_DIR/qwen4.o" "$OBJ_DIR/gpu_hip.o" \
+  "$OBJ_DIR/entry.o" "${ENGINE_OBJS[@]}" "${MEM_OBJS[@]}" \
   -fopenmp -ldl \
   -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
   -L"$ROCM_PATH/lib" -lamdhip64 \

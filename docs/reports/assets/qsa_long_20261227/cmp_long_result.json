@@ -1,0 +1,4987 @@
+{
+  "positions": {
+    "2047": {
+      "n": 2048,
+      "n_pool_full": 512,
+      "n_pool_ceil": 512,
+      "layers": {
+        "3": {
+          "q_cos": 0.9999405118122859,
+          "pool_flat_cos": 0.9998819986736777,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.9990086600483973,
+          "pool_row_cos_med": 0.9999130288784328,
+          "score_cos": 0.999983255012534,
+          "score_pearson": 0.9997439293163242,
+          "eng_score_top": [
+            [
+              11.233,
+              357
+            ],
+            [
+              9.177,
+              511
+            ],
+            [
+              8.88,
+              81
+            ]
+          ],
+          "ora_score_top": [
+            [
+              11.263,
+              357
+            ],
+            [
+              9.196,
+              511
+            ],
+            [
+              8.903,
+              81
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "7": {
+          "q_cos": 0.9997922329355087,
+          "pool_flat_cos": 0.9998814332771656,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.9994708709387662,
+          "pool_row_cos_med": 0.9998983901756255,
+          "score_cos": 0.9999767212244411,
+          "score_pearson": 0.9996093534597621,
+          "eng_score_top": [
+            [
+              12.492,
+              357
+            ],
+            [
+              11.415,
+              81
+            ],
+            [
+              10.742,
+              82
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.485,
+              357
+            ],
+            [
+              11.368,
+              81
+            ],
+            [
+              10.741,
+              82
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "11": {
+          "q_cos": 0.9922412573481068,
+          "pool_flat_cos": 0.9995470001421548,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.997093290436199,
+          "pool_row_cos_med": 0.9996456178726473,
+          "score_cos": 0.9997593051406127,
+          "score_pearson": 0.9940749271706377,
+          "eng_score_top": [
+            [
+              9.652,
+              359
+            ],
+            [
+              9.566,
+              357
+            ],
+            [
+              9.266,
+              511
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.729,
+              359
+            ],
+            [
+              9.589,
+              357
+            ],
+            [
+              9.156,
+              511
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "15": {
+          "q_cos": 0.9894781117038571,
+          "pool_flat_cos": 0.9989894083666426,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.9851491868991198,
+          "pool_row_cos_med": 0.9992491456439012,
+          "score_cos": 0.9991046625921569,
+          "score_pearson": 0.9508995995187169,
+          "eng_score_top": [
+            [
+              9.884,
+              354
+            ],
+            [
+              9.49,
+              175
+            ],
+            [
+              9.326,
+              76
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.89,
+              354
+            ],
+            [
+              9.471,
+              175
+            ],
+            [
+              9.282,
+              313
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "19": {
+          "q_cos": 0.9863843269774311,
+          "pool_flat_cos": 0.9968392952862449,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.9451201352174805,
+          "pool_row_cos_med": 0.9982291863664795,
+          "score_cos": 0.9984724761428693,
+          "score_pearson": 0.9527535881644931,
+          "eng_score_top": [
+            [
+              12.029,
+              279
+            ],
+            [
+              11.464,
+              281
+            ],
+            [
+              11.389,
+              280
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.499,
+              281
+            ],
+            [
+              12.199,
+              280
+            ],
+            [
+              11.865,
+              279
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "23": {
+          "q_cos": 0.9902882251243423,
+          "pool_flat_cos": 0.995696986015258,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.9275410628379701,
+          "pool_row_cos_med": 0.9981014033432244,
+          "score_cos": 0.9995244847250343,
+          "score_pearson": 0.9857858905057865,
+          "eng_score_top": [
+            [
+              13.961,
+              281
+            ],
+            [
+              13.509,
+              280
+            ],
+            [
+              12.461,
+              279
+            ]
+          ],
+          "ora_score_top": [
+            [
+              13.066,
+              281
+            ],
+            [
+              12.588,
+              280
+            ],
+            [
+              11.457,
+              279
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "27": {
+          "q_cos": 0.9833452147230477,
+          "pool_flat_cos": 0.9911283328832874,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.8794407669201451,
+          "pool_row_cos_med": 0.9977830830622751,
+          "score_cos": 0.9985211234393662,
+          "score_pearson": 0.9507399166854335,
+          "eng_score_top": [
+            [
+              14.175,
+              279
+            ],
+            [
+              12.665,
+              281
+            ],
+            [
+              12.091,
+              280
+            ]
+          ],
+          "ora_score_top": [
+            [
+              14.421,
+              279
+            ],
+            [
+              12.936,
+              281
+            ],
+            [
+              12.589,
+              280
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "31": {
+          "q_cos": 0.9900267020400377,
+          "pool_flat_cos": 0.9903349634937807,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.8854046338881101,
+          "pool_row_cos_med": 0.9978254670400832,
+          "score_cos": 0.9988043941406511,
+          "score_pearson": 0.9355750260280801,
+          "eng_score_top": [
+            [
+              13.274,
+              279
+            ],
+            [
+              11.44,
+              393
+            ],
+            [
+              11.359,
+              437
+            ]
+          ],
+          "ora_score_top": [
+            [
+              14.187,
+              279
+            ],
+            [
+              12.023,
+              281
+            ],
+            [
+              11.98,
+              437
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "35": {
+          "q_cos": 0.9734218899112882,
+          "pool_flat_cos": 0.9885219324003208,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.8667752781740169,
+          "pool_row_cos_med": 0.9975882179515166,
+          "score_cos": 0.9975588471419347,
+          "score_pearson": 0.8847512528355023,
+          "eng_score_top": [
+            [
+              12.262,
+              279
+            ],
+            [
+              11.604,
+              0
+            ],
+            [
+              10.528,
+              299
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.666,
+              279
+            ],
+            [
+              11.838,
+              0
+            ],
+            [
+              10.676,
+              313
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "39": {
+          "q_cos": 0.9968991390084814,
+          "pool_flat_cos": 0.9940482816781371,
+          "pool_rows_eng": 512,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 512,
+          "score_rows_compared": 512,
+          "pool_row_cos_min": 0.9244002101833979,
+          "pool_row_cos_med": 0.9985712459411458,
+          "score_cos": 0.9997745274891453,
+          "score_pearson": 0.9898752218333536,
+          "eng_score_top": [
+            [
+              18.479,
+              357
+            ],
+            [
+              16.048,
+              81
+            ],
+            [
+              15.51,
+              0
+            ]
+          ],
+          "ora_score_top": [
+            [
+              18.154,
+              357
+            ],
+            [
+              15.622,
+              81
+            ],
+            [
+              15.149,
+              0
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      },
+      "logits": {
+        "n": 248320,
+        "cos": 0.9971671756244633,
+        "maxabs": 1.7476372718811035,
+        "meanabs": 0.2274935096502304,
+        "eng_argmax": 314,
+        "ora_argmax": 314,
+        "argmax_match": true,
+        "top10_overlap": 8,
+        "eng_margin": 15.346911430358887,
+        "ora_margin": 15.287569046020508,
+        "eng_top5": [
+          [
+            314,
+            29.023
+          ],
+          [
+            279,
+            13.676
+          ],
+          [
+            271,
+            12.024
+          ],
+          [
+            281,
+            11.508
+          ],
+          [
+            383,
+            10.739
+          ]
+        ],
+        "ora_top5": [
+          [
+            314,
+            29.154
+          ],
+          [
+            279,
+            13.866
+          ],
+          [
+            281,
+            11.539
+          ],
+          [
+            271,
+            11.393
+          ],
+          [
+            383,
+            11.32
+          ]
+        ]
+      }
+    },
+    "2051": {
+      "n": 2052,
+      "n_pool_full": 513,
+      "n_pool_ceil": 513,
+      "layers": {
+        "3": {
+          "q_cos": 0.9999375088403981,
+          "pool_flat_cos": 0.999881968009688,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9990086600483973,
+          "pool_row_cos_med": 0.9999129407991657,
+          "score_cos": 0.999979639609464,
+          "score_pearson": 0.9997149033251022,
+          "eng_score_top": [
+            [
+              8.027,
+              509
+            ],
+            [
+              7.716,
+              512
+            ],
+            [
+              7.343,
+              510
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.005,
+              509
+            ],
+            [
+              7.686,
+              512
+            ],
+            [
+              7.296,
+              510
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            1000,
+            1001,
+            1002,
+            1003
+          ],
+          "only_ora": [
+            556,
+            557,
+            558,
+            559
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "7": {
+          "q_cos": 0.9998393162733042,
+          "pool_flat_cos": 0.9998813846141288,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9994708709387662,
+          "pool_row_cos_med": 0.9998983250051451,
+          "score_cos": 0.9999839756108624,
+          "score_pearson": 0.999700756496483,
+          "eng_score_top": [
+            [
+              10.689,
+              512
+            ],
+            [
+              9.729,
+              357
+            ],
+            [
+              9.351,
+              509
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.736,
+              512
+            ],
+            [
+              9.781,
+              357
+            ],
+            [
+              9.446,
+              509
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "11": {
+          "q_cos": 0.9987863565467003,
+          "pool_flat_cos": 0.9995467960989697,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.997093290436199,
+          "pool_row_cos_med": 0.9996452135119037,
+          "score_cos": 0.9999559965261433,
+          "score_pearson": 0.9989762640105354,
+          "eng_score_top": [
+            [
+              11.456,
+              445
+            ],
+            [
+              11.34,
+              509
+            ],
+            [
+              11.048,
+              355
+            ]
+          ],
+          "ora_score_top": [
+            [
+              11.496,
+              445
+            ],
+            [
+              11.377,
+              509
+            ],
+            [
+              11.181,
+              355
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "15": {
+          "q_cos": 0.9907535424919067,
+          "pool_flat_cos": 0.998988965331986,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9851491868991198,
+          "pool_row_cos_med": 0.9992486728028415,
+          "score_cos": 0.9997976408872858,
+          "score_pearson": 0.9924877586801605,
+          "eng_score_top": [
+            [
+              10.354,
+              512
+            ],
+            [
+              10.265,
+              509
+            ],
+            [
+              9.568,
+              510
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.439,
+              512
+            ],
+            [
+              10.276,
+              509
+            ],
+            [
+              9.837,
+              510
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            84,
+            85,
+            86,
+            87
+          ],
+          "only_ora": [
+            120,
+            121,
+            122,
+            123
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "19": {
+          "q_cos": 0.9974131123144596,
+          "pool_flat_cos": 0.996835086099633,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9451201352174805,
+          "pool_row_cos_med": 0.9982287144674568,
+          "score_cos": 0.9993263166366676,
+          "score_pearson": 0.9912022432458273,
+          "eng_score_top": [
+            [
+              7.966,
+              509
+            ],
+            [
+              7.855,
+              512
+            ],
+            [
+              7.558,
+              500
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.979,
+              509
+            ],
+            [
+              7.868,
+              512
+            ],
+            [
+              7.374,
+              502
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "23": {
+          "q_cos": 0.9984263618485165,
+          "pool_flat_cos": 0.9956818825684639,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9275410628379701,
+          "pool_row_cos_med": 0.9980951638490839,
+          "score_cos": 0.9997432531295442,
+          "score_pearson": 0.9937229398116144,
+          "eng_score_top": [
+            [
+              7.266,
+              509
+            ],
+            [
+              7.153,
+              512
+            ],
+            [
+              6.906,
+              431
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.383,
+              512
+            ],
+            [
+              7.377,
+              509
+            ],
+            [
+              6.949,
+              431
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "27": {
+          "q_cos": 0.9991773977279826,
+          "pool_flat_cos": 0.991061369317243,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.8794407669201451,
+          "pool_row_cos_med": 0.997763082192089,
+          "score_cos": 0.9993274959391093,
+          "score_pearson": 0.9824969405596097,
+          "eng_score_top": [
+            [
+              8.081,
+              179
+            ],
+            [
+              7.682,
+              348
+            ],
+            [
+              7.608,
+              431
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.036,
+              179
+            ],
+            [
+              7.635,
+              348
+            ],
+            [
+              7.577,
+              129
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            920,
+            921,
+            922,
+            923
+          ],
+          "only_ora": [
+            1096,
+            1097,
+            1098,
+            1099
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "31": {
+          "q_cos": 0.9993646487104675,
+          "pool_flat_cos": 0.9902588504182235,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.8854046338881101,
+          "pool_row_cos_med": 0.9978168328480808,
+          "score_cos": 0.9991205077055582,
+          "score_pearson": 0.9442159887692898,
+          "eng_score_top": [
+            [
+              7.439,
+              0
+            ],
+            [
+              7.312,
+              431
+            ],
+            [
+              7.271,
+              265
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.474,
+              431
+            ],
+            [
+              7.382,
+              0
+            ],
+            [
+              7.31,
+              265
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            384,
+            385,
+            386,
+            387
+          ],
+          "only_ora": [
+            1992,
+            1993,
+            1994,
+            1995
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "35": {
+          "q_cos": 0.9996584643877192,
+          "pool_flat_cos": 0.9884446154607444,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.8667752781740169,
+          "pool_row_cos_med": 0.9975839498304327,
+          "score_cos": 0.997823791787381,
+          "score_pearson": 0.9360232717578056,
+          "eng_score_top": [
+            [
+              7.705,
+              0
+            ],
+            [
+              7.017,
+              118
+            ],
+            [
+              7.013,
+              265
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.581,
+              0
+            ],
+            [
+              7.06,
+              147
+            ],
+            [
+              7.043,
+              354
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "39": {
+          "q_cos": 0.99903052686082,
+          "pool_flat_cos": 0.9940426099754702,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9244002101833979,
+          "pool_row_cos_med": 0.9985691750675635,
+          "score_cos": 0.9985574217918294,
+          "score_pearson": 0.9639874440289825,
+          "eng_score_top": [
+            [
+              10.128,
+              0
+            ],
+            [
+              8.739,
+              509
+            ],
+            [
+              8.293,
+              441
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.893,
+              0
+            ],
+            [
+              8.631,
+              509
+            ],
+            [
+              8.223,
+              441
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            1548,
+            1549,
+            1550,
+            1551
+          ],
+          "only_ora": [
+            900,
+            901,
+            902,
+            903
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      },
+      "logits": {
+        "n": 248320,
+        "cos": 0.9977417199126222,
+        "maxabs": 0.9861817359924316,
+        "meanabs": 0.16025957465171814,
+        "eng_argmax": 561,
+        "ora_argmax": 561,
+        "argmax_match": true,
+        "top10_overlap": 9,
+        "eng_margin": 1.3850536346435547,
+        "ora_margin": 1.2446632385253906,
+        "eng_top5": [
+          [
+            561,
+            19.305
+          ],
+          [
+            11751,
+            17.92
+          ],
+          [
+            11332,
+            17.532
+          ],
+          [
+            227953,
+            17.268
+          ],
+          [
+            8727,
+            17.226
+          ]
+        ],
+        "ora_top5": [
+          [
+            561,
+            19.123
+          ],
+          [
+            11751,
+            17.878
+          ],
+          [
+            11332,
+            17.742
+          ],
+          [
+            227953,
+            17.279
+          ],
+          [
+            8727,
+            17.135
+          ]
+        ]
+      }
+    },
+    "2052": {
+      "n": 2053,
+      "n_pool_full": 513,
+      "n_pool_ceil": 514,
+      "layers": {
+        "3": {
+          "q_cos": 0.9999480485511504,
+          "pool_flat_cos": 0.999881968009688,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9990086600483973,
+          "pool_row_cos_med": 0.9999129407991657,
+          "score_cos": 0.9999876244098859,
+          "score_pearson": 0.9998144436787133,
+          "eng_score_top": [
+            [
+              8.972,
+              506
+            ],
+            [
+              8.453,
+              510
+            ],
+            [
+              8.234,
+              509
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.985,
+              506
+            ],
+            [
+              8.402,
+              510
+            ],
+            [
+              8.194,
+              509
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "7": {
+          "q_cos": 0.9998810428706661,
+          "pool_flat_cos": 0.9998813846141288,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9994708709387662,
+          "pool_row_cos_med": 0.9998983250051451,
+          "score_cos": 0.9999761995087917,
+          "score_pearson": 0.999680794316987,
+          "eng_score_top": [
+            [
+              8.926,
+              512
+            ],
+            [
+              8.683,
+              434
+            ],
+            [
+              8.487,
+              479
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.966,
+              512
+            ],
+            [
+              8.719,
+              434
+            ],
+            [
+              8.557,
+              479
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "11": {
+          "q_cos": 0.9993195654121899,
+          "pool_flat_cos": 0.9995467960989697,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.997093290436199,
+          "pool_row_cos_med": 0.9996452135119037,
+          "score_cos": 0.9999596513521686,
+          "score_pearson": 0.9991185378545911,
+          "eng_score_top": [
+            [
+              9.955,
+              509
+            ],
+            [
+              9.47,
+              512
+            ],
+            [
+              9.302,
+              247
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.067,
+              509
+            ],
+            [
+              9.523,
+              512
+            ],
+            [
+              9.413,
+              510
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "15": {
+          "q_cos": 0.9982895546885826,
+          "pool_flat_cos": 0.998988965331986,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9851491868991198,
+          "pool_row_cos_med": 0.9992486728028415,
+          "score_cos": 0.9999461769276553,
+          "score_pearson": 0.9971481585364979,
+          "eng_score_top": [
+            [
+              8.98,
+              370
+            ],
+            [
+              8.81,
+              0
+            ],
+            [
+              8.681,
+              438
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.858,
+              370
+            ],
+            [
+              8.729,
+              0
+            ],
+            [
+              8.591,
+              438
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "19": {
+          "q_cos": 0.9989177422249639,
+          "pool_flat_cos": 0.996835086099633,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9451201352174805,
+          "pool_row_cos_med": 0.9982287144674568,
+          "score_cos": 0.9997451513599067,
+          "score_pearson": 0.9865633386155168,
+          "eng_score_top": [
+            [
+              6.176,
+              70
+            ],
+            [
+              6.137,
+              512
+            ],
+            [
+              6.018,
+              509
+            ]
+          ],
+          "ora_score_top": [
+            [
+              6.251,
+              70
+            ],
+            [
+              6.214,
+              512
+            ],
+            [
+              6.189,
+              509
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "23": {
+          "q_cos": 0.9992993915562051,
+          "pool_flat_cos": 0.9956818825684639,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9275410628379701,
+          "pool_row_cos_med": 0.9980951638490839,
+          "score_cos": 0.9997685852775898,
+          "score_pearson": 0.9907590870190514,
+          "eng_score_top": [
+            [
+              7.797,
+              509
+            ],
+            [
+              7.522,
+              495
+            ],
+            [
+              7.438,
+              434
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.944,
+              509
+            ],
+            [
+              7.509,
+              481
+            ],
+            [
+              7.506,
+              495
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "27": {
+          "q_cos": 0.9993841569733016,
+          "pool_flat_cos": 0.991061369317243,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.8794407669201451,
+          "pool_row_cos_med": 0.997763082192089,
+          "score_cos": 0.9990821862388963,
+          "score_pearson": 0.9834284350581363,
+          "eng_score_top": [
+            [
+              8.604,
+              366
+            ],
+            [
+              8.52,
+              351
+            ],
+            [
+              8.251,
+              434
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.62,
+              366
+            ],
+            [
+              8.513,
+              351
+            ],
+            [
+              8.273,
+              434
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961032635168047,
+          "cell_inter": 2045,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            920,
+            921,
+            922,
+            923
+          ],
+          "only_ora": [
+            1096,
+            1097,
+            1098,
+            1099
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "31": {
+          "q_cos": 0.9994528276467464,
+          "pool_flat_cos": 0.9902588504182235,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.8854046338881101,
+          "pool_row_cos_med": 0.9978168328480808,
+          "score_cos": 0.9991895688413422,
+          "score_pearson": 0.9622049455645517,
+          "eng_score_top": [
+            [
+              7.658,
+              351
+            ],
+            [
+              7.44,
+              70
+            ],
+            [
+              7.41,
+              366
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.714,
+              351
+            ],
+            [
+              7.539,
+              366
+            ],
+            [
+              7.482,
+              70
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "35": {
+          "q_cos": 0.9997233702807273,
+          "pool_flat_cos": 0.9884446154607444,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.8667752781740169,
+          "pool_row_cos_med": 0.9975839498304327,
+          "score_cos": 0.9973182950025226,
+          "score_pearson": 0.9298556762387925,
+          "eng_score_top": [
+            [
+              8.185,
+              0
+            ],
+            [
+              7.61,
+              70
+            ],
+            [
+              7.517,
+              506
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.051,
+              0
+            ],
+            [
+              7.635,
+              506
+            ],
+            [
+              7.572,
+              141
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961032635168047,
+          "cell_inter": 2045,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            1876,
+            1877,
+            1878,
+            1879
+          ],
+          "only_ora": [
+            1976,
+            1977,
+            1978,
+            1979
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "39": {
+          "q_cos": 0.9996042295932431,
+          "pool_flat_cos": 0.9940426099754702,
+          "pool_rows_eng": 513,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 513,
+          "score_rows_compared": 513,
+          "pool_row_cos_min": 0.9244002101833979,
+          "pool_row_cos_med": 0.9985691750675635,
+          "score_cos": 0.9989919756403797,
+          "score_pearson": 0.9686252833867541,
+          "eng_score_top": [
+            [
+              12.219,
+              0
+            ],
+            [
+              10.447,
+              285
+            ],
+            [
+              10.447,
+              126
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.184,
+              0
+            ],
+            [
+              10.473,
+              506
+            ],
+            [
+              10.436,
+              126
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      },
+      "logits": {
+        "n": 248320,
+        "cos": 0.998572265020718,
+        "maxabs": 0.9612200260162354,
+        "meanabs": 0.12429974228143692,
+        "eng_argmax": 3177,
+        "ora_argmax": 3177,
+        "argmax_match": true,
+        "top10_overlap": 10,
+        "eng_margin": 0.546844482421875,
+        "ora_margin": 0.4331169128417969,
+        "eng_top5": [
+          [
+            3177,
+            18.22
+          ],
+          [
+            18867,
+            17.674
+          ],
+          [
+            9440,
+            17.497
+          ],
+          [
+            8323,
+            17.339
+          ],
+          [
+            181474,
+            17.299
+          ]
+        ],
+        "ora_top5": [
+          [
+            3177,
+            18.314
+          ],
+          [
+            18867,
+            17.88
+          ],
+          [
+            9440,
+            17.634
+          ],
+          [
+            8323,
+            17.436
+          ],
+          [
+            181474,
+            17.306
+          ]
+        ]
+      }
+    },
+    "2055": {
+      "n": 2056,
+      "n_pool_full": 514,
+      "n_pool_ceil": 514,
+      "layers": {
+        "3": {
+          "q_cos": 0.9999639550635963,
+          "pool_flat_cos": 0.999881992625776,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.9990086600483973,
+          "pool_row_cos_med": 0.9999128389824015,
+          "score_cos": 0.9999874963429697,
+          "score_pearson": 0.9998294566739552,
+          "eng_score_top": [
+            [
+              9.386,
+              212
+            ],
+            [
+              9.185,
+              66
+            ],
+            [
+              8.968,
+              513
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.397,
+              212
+            ],
+            [
+              9.204,
+              66
+            ],
+            [
+              8.99,
+              510
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "7": {
+          "q_cos": 0.9994466207653244,
+          "pool_flat_cos": 0.9998813313958765,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.9994708709387662,
+          "pool_row_cos_med": 0.9998978948678581,
+          "score_cos": 0.9999675028809516,
+          "score_pearson": 0.9993991656868293,
+          "eng_score_top": [
+            [
+              12.193,
+              420
+            ],
+            [
+              12.152,
+              496
+            ],
+            [
+              11.912,
+              378
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.204,
+              420
+            ],
+            [
+              12.172,
+              496
+            ],
+            [
+              11.969,
+              378
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "11": {
+          "q_cos": 0.9978155879189327,
+          "pool_flat_cos": 0.9995466009567825,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.997093290436199,
+          "pool_row_cos_med": 0.9996445371798472,
+          "score_cos": 0.9998639127329463,
+          "score_pearson": 0.9989359314994584,
+          "eng_score_top": [
+            [
+              11.582,
+              495
+            ],
+            [
+              11.383,
+              497
+            ],
+            [
+              11.372,
+              496
+            ]
+          ],
+          "ora_score_top": [
+            [
+              11.384,
+              495
+            ],
+            [
+              11.334,
+              497
+            ],
+            [
+              11.235,
+              496
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            644,
+            645,
+            646,
+            647
+          ],
+          "only_ora": [
+            360,
+            361,
+            362,
+            363
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "15": {
+          "q_cos": 0.9930223259472583,
+          "pool_flat_cos": 0.9989891886918285,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.9851491868991198,
+          "pool_row_cos_med": 0.9992480705189191,
+          "score_cos": 0.999785838232524,
+          "score_pearson": 0.995450046615157,
+          "eng_score_top": [
+            [
+              12.467,
+              513
+            ],
+            [
+              10.606,
+              496
+            ],
+            [
+              10.349,
+              438
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.636,
+              513
+            ],
+            [
+              10.434,
+              438
+            ],
+            [
+              10.423,
+              496
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            72,
+            73,
+            74,
+            75
+          ],
+          "only_ora": [
+            112,
+            113,
+            114,
+            115
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "19": {
+          "q_cos": 0.9960939909842241,
+          "pool_flat_cos": 0.9968381340730343,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.9451201352174805,
+          "pool_row_cos_med": 0.9982291863664795,
+          "score_cos": 0.999358843302489,
+          "score_pearson": 0.9917465801748011,
+          "eng_score_top": [
+            [
+              10.929,
+              513
+            ],
+            [
+              9.445,
+              500
+            ],
+            [
+              9.291,
+              509
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.495,
+              513
+            ],
+            [
+              9.26,
+              512
+            ],
+            [
+              9.034,
+              509
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ]
+        },
+        "23": {
+          "q_cos": 0.9943832053780673,
+          "pool_flat_cos": 0.9956868647748983,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.9275410628379701,
+          "pool_row_cos_med": 0.9981014033432244,
+          "score_cos": 0.999288839017093,
+          "score_pearson": 0.9928705442377945,
+          "eng_score_top": [
+            [
+              9.359,
+              513
+            ],
+            [
+              8.526,
+              509
+            ],
+            [
+              8.468,
+              512
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.529,
+              513
+            ],
+            [
+              8.903,
+              509
+            ],
+            [
+              8.838,
+              512
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "27": {
+          "q_cos": 0.9984353999397937,
+          "pool_flat_cos": 0.9910768894816675,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.8794407669201451,
+          "pool_row_cos_med": 0.9977830830622751,
+          "score_cos": 0.9977713740551648,
+          "score_pearson": 0.9523140398021391,
+          "eng_score_top": [
+            [
+              5.513,
+              500
+            ],
+            [
+              5.317,
+              495
+            ],
+            [
+              5.313,
+              502
+            ]
+          ],
+          "ora_score_top": [
+            [
+              5.355,
+              500
+            ],
+            [
+              5.333,
+              511
+            ],
+            [
+              5.319,
+              501
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            760,
+            761,
+            762,
+            763
+          ],
+          "only_ora": [
+            372,
+            373,
+            374,
+            375
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "31": {
+          "q_cos": 0.9983539430236906,
+          "pool_flat_cos": 0.9902755517093972,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.8854046338881101,
+          "pool_row_cos_med": 0.9978254670400832,
+          "score_cos": 0.9976313044413951,
+          "score_pearson": 0.9554523087097332,
+          "eng_score_top": [
+            [
+              5.742,
+              0
+            ],
+            [
+              5.405,
+              500
+            ],
+            [
+              5.346,
+              299
+            ]
+          ],
+          "ora_score_top": [
+            [
+              5.533,
+              500
+            ],
+            [
+              5.522,
+              299
+            ],
+            [
+              5.493,
+              0
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2048,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "35": {
+          "q_cos": 0.9965912619407656,
+          "pool_flat_cos": 0.9884637580939895,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.8667752781740169,
+          "pool_row_cos_med": 0.9975882179515166,
+          "score_cos": 0.9939931108035446,
+          "score_pearson": 0.9256660288311145,
+          "eng_score_top": [
+            [
+              5.058,
+              500
+            ],
+            [
+              4.901,
+              509
+            ],
+            [
+              4.88,
+              513
+            ]
+          ],
+          "ora_score_top": [
+            [
+              4.998,
+              500
+            ],
+            [
+              4.921,
+              513
+            ],
+            [
+              4.84,
+              509
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            200,
+            201,
+            202,
+            203
+          ],
+          "only_ora": [
+            60,
+            61,
+            62,
+            63
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "39": {
+          "q_cos": 0.996309127749405,
+          "pool_flat_cos": 0.9940532977787424,
+          "pool_rows_eng": 514,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 514,
+          "score_rows_compared": 514,
+          "pool_row_cos_min": 0.9244002101833979,
+          "pool_row_cos_med": 0.9985712459411458,
+          "score_cos": 0.9996956285072933,
+          "score_pearson": 0.9837549499115009,
+          "eng_score_top": [
+            [
+              14.395,
+              0
+            ],
+            [
+              13.706,
+              66
+            ],
+            [
+              13.238,
+              378
+            ]
+          ],
+          "ora_score_top": [
+            [
+              14.548,
+              0
+            ],
+            [
+              13.876,
+              66
+            ],
+            [
+              13.415,
+              212
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961013645224172,
+          "cell_inter": 2044,
+          "eng_cells_n": 2048,
+          "ora_cells_n": 2048,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            1296,
+            1297,
+            1298,
+            1299
+          ],
+          "only_ora": [
+            640,
+            641,
+            642,
+            643
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      },
+      "logits": {
+        "n": 248320,
+        "cos": 0.998003335104237,
+        "maxabs": 1.8459961414337158,
+        "meanabs": 0.2468244433403015,
+        "eng_argmax": 3018,
+        "ora_argmax": 3018,
+        "argmax_match": true,
+        "top10_overlap": 10,
+        "eng_margin": 10.697956085205078,
+        "ora_margin": 11.035655975341797,
+        "eng_top5": [
+          [
+            3018,
+            26.693
+          ],
+          [
+            5792,
+            15.995
+          ],
+          [
+            5617,
+            14.783
+          ],
+          [
+            7172,
+            14.603
+          ],
+          [
+            28962,
+            13.708
+          ]
+        ],
+        "ora_top5": [
+          [
+            3018,
+            26.466
+          ],
+          [
+            5792,
+            15.431
+          ],
+          [
+            5617,
+            14.874
+          ],
+          [
+            7172,
+            14.703
+          ],
+          [
+            103715,
+            13.495
+          ]
+        ]
+      }
+    },
+    "2100": {
+      "n": 2101,
+      "n_pool_full": 525,
+      "n_pool_ceil": 526,
+      "layers": {
+        "3": {
+          "q_cos": 0.9999290912288219,
+          "pool_flat_cos": 0.9998825478968191,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.9990086600483973,
+          "pool_row_cos_med": 0.9999131169576998,
+          "score_cos": 0.9999805034490359,
+          "score_pearson": 0.999786154115774,
+          "eng_score_top": [
+            [
+              8.129,
+              521
+            ],
+            [
+              7.11,
+              509
+            ],
+            [
+              7.072,
+              518
+            ]
+          ],
+          "ora_score_top": [
+            [
+              8.103,
+              521
+            ],
+            [
+              7.07,
+              509
+            ],
+            [
+              7.035,
+              518
+            ]
+          ],
+          "topk_jaccard": 1.0,
+          "topk_inter": 512,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 1.0,
+          "cell_inter": 2049,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [],
+          "only_ora": [],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "7": {
+          "q_cos": 0.9984064218789538,
+          "pool_flat_cos": 0.99988174747213,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.9994708709387662,
+          "pool_row_cos_med": 0.9998984553461061,
+          "score_cos": 0.9999644247691736,
+          "score_pearson": 0.9993600389231071,
+          "eng_score_top": [
+            [
+              10.059,
+              521
+            ],
+            [
+              10.038,
+              211
+            ],
+            [
+              9.903,
+              183
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.977,
+              521
+            ],
+            [
+              9.937,
+              211
+            ],
+            [
+              9.914,
+              183
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961032635168047,
+          "cell_inter": 2045,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            216,
+            217,
+            218,
+            219
+          ],
+          "only_ora": [
+            408,
+            409,
+            410,
+            411
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "11": {
+          "q_cos": 0.9930617805727072,
+          "pool_flat_cos": 0.9995479249747525,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.997093290436199,
+          "pool_row_cos_med": 0.9996460222333908,
+          "score_cos": 0.9998608132799862,
+          "score_pearson": 0.9969409703079632,
+          "eng_score_top": [
+            [
+              10.822,
+              521
+            ],
+            [
+              10.792,
+              359
+            ],
+            [
+              10.632,
+              211
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.835,
+              521
+            ],
+            [
+              10.751,
+              359
+            ],
+            [
+              10.674,
+              509
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961032635168047,
+          "cell_inter": 2045,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            188,
+            189,
+            190,
+            191
+          ],
+          "only_ora": [
+            592,
+            593,
+            594,
+            595
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "15": {
+          "q_cos": 0.9954523468241547,
+          "pool_flat_cos": 0.9989936303417866,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.9851491868991198,
+          "pool_row_cos_med": 0.9992486728028415,
+          "score_cos": 0.999841834246251,
+          "score_pearson": 0.9938670279653872,
+          "eng_score_top": [
+            [
+              9.326,
+              521
+            ],
+            [
+              8.211,
+              279
+            ],
+            [
+              8.202,
+              194
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.412,
+              521
+            ],
+            [
+              8.333,
+              194
+            ],
+            [
+              8.262,
+              279
+            ]
+          ],
+          "topk_jaccard": 0.9922178988326849,
+          "topk_inter": 510,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9922216820612543,
+          "cell_inter": 2041,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            88,
+            89,
+            90,
+            91,
+            2004,
+            2005,
+            2006,
+            2007
+          ],
+          "only_ora": [
+            480,
+            481,
+            482,
+            483,
+            648,
+            649,
+            650,
+            651
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "19": {
+          "q_cos": 0.9952954457643347,
+          "pool_flat_cos": 0.9968523682957794,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.9451201352174805,
+          "pool_row_cos_med": 0.9982079885676549,
+          "score_cos": 0.9995413527942488,
+          "score_pearson": 0.9938899981993363,
+          "eng_score_top": [
+            [
+              8.067,
+              521
+            ],
+            [
+              7.928,
+              518
+            ],
+            [
+              7.539,
+              502
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.789,
+              521
+            ],
+            [
+              7.557,
+              518
+            ],
+            [
+              7.352,
+              502
+            ]
+          ],
+          "topk_jaccard": 0.9883495145631068,
+          "topk_inter": 509,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9883551673944687,
+          "cell_inter": 2037,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            48,
+            49,
+            50,
+            51,
+            60,
+            61,
+            62,
+            63
+          ],
+          "only_ora": [
+            84,
+            85,
+            86,
+            87,
+            496,
+            497,
+            498,
+            499
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ]
+        },
+        "23": {
+          "q_cos": 0.9980460045766477,
+          "pool_flat_cos": 0.9956992017900056,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.9275410628379701,
+          "pool_row_cos_med": 0.9980724790537474,
+          "score_cos": 0.9996682056369883,
+          "score_pearson": 0.9923644413864131,
+          "eng_score_top": [
+            [
+              7.107,
+              521
+            ],
+            [
+              6.829,
+              518
+            ],
+            [
+              6.771,
+              509
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.164,
+              521
+            ],
+            [
+              6.936,
+              518
+            ],
+            [
+              6.9,
+              509
+            ]
+          ],
+          "topk_jaccard": 0.9883495145631068,
+          "topk_inter": 509,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9883551673944687,
+          "cell_inter": 2037,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            12,
+            13,
+            14,
+            15,
+            20,
+            21,
+            22,
+            23
+          ],
+          "only_ora": [
+            144,
+            145,
+            146,
+            147,
+            792,
+            793,
+            794,
+            795
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ]
+        },
+        "27": {
+          "q_cos": 0.9990754346020496,
+          "pool_flat_cos": 0.9911529618680555,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.8794407669201451,
+          "pool_row_cos_med": 0.9977461037499236,
+          "score_cos": 0.99931472748706,
+          "score_pearson": 0.9825561585970228,
+          "eng_score_top": [
+            [
+              7.935,
+              179
+            ],
+            [
+              7.794,
+              431
+            ],
+            [
+              7.646,
+              348
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.901,
+              179
+            ],
+            [
+              7.827,
+              431
+            ],
+            [
+              7.681,
+              348
+            ]
+          ],
+          "topk_jaccard": 0.9806576402321083,
+          "topk_inter": 507,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9806669888835186,
+          "cell_inter": 2029,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            124,
+            125,
+            126,
+            127,
+            948,
+            949,
+            950,
+            951
+          ],
+          "only_ora": [
+            1112,
+            1113,
+            1114,
+            1115,
+            1248,
+            1249,
+            1250,
+            1251
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "31": {
+          "q_cos": 0.9992104472555612,
+          "pool_flat_cos": 0.9903663724146007,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.8854046338881101,
+          "pool_row_cos_med": 0.9978071418431395,
+          "score_cos": 0.9991590181515922,
+          "score_pearson": 0.9466063115265837,
+          "eng_score_top": [
+            [
+              7.375,
+              0
+            ],
+            [
+              7.344,
+              265
+            ],
+            [
+              7.337,
+              431
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.357,
+              431
+            ],
+            [
+              7.293,
+              521
+            ],
+            [
+              7.242,
+              265
+            ]
+          ],
+          "topk_jaccard": 0.9922178988326849,
+          "topk_inter": 510,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9922216820612543,
+          "cell_inter": 2041,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            1304,
+            1305,
+            1306,
+            1307,
+            1756,
+            1757,
+            1758,
+            1759
+          ],
+          "only_ora": [
+            168,
+            169,
+            170,
+            171,
+            1096,
+            1097,
+            1098,
+            1099
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "35": {
+          "q_cos": 0.9996276141471565,
+          "pool_flat_cos": 0.9885948617675638,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.8667752781740169,
+          "pool_row_cos_med": 0.9975839498304327,
+          "score_cos": 0.9978245654225306,
+          "score_pearson": 0.9351597738517621,
+          "eng_score_top": [
+            [
+              7.628,
+              0
+            ],
+            [
+              7.029,
+              265
+            ],
+            [
+              6.968,
+              431
+            ]
+          ],
+          "ora_score_top": [
+            [
+              7.45,
+              0
+            ],
+            [
+              7.042,
+              431
+            ],
+            [
+              7.007,
+              147
+            ]
+          ],
+          "topk_jaccard": 0.9844961240310077,
+          "topk_inter": 508,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9845036319612591,
+          "cell_inter": 2033,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            436,
+            437,
+            438,
+            439,
+            1292,
+            1293,
+            1294,
+            1295
+          ],
+          "only_ora": [
+            384,
+            385,
+            386,
+            387,
+            908,
+            909,
+            910,
+            911
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "39": {
+          "q_cos": 0.9990108960176679,
+          "pool_flat_cos": 0.9941309250665694,
+          "pool_rows_eng": 525,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 525,
+          "score_rows_compared": 525,
+          "pool_row_cos_min": 0.9244002101833979,
+          "pool_row_cos_med": 0.9985733168147282,
+          "score_cos": 0.9985085255748644,
+          "score_pearson": 0.9647573883819304,
+          "eng_score_top": [
+            [
+              10.067,
+              0
+            ],
+            [
+              8.624,
+              521
+            ],
+            [
+              8.194,
+              441
+            ]
+          ],
+          "ora_score_top": [
+            [
+              9.772,
+              0
+            ],
+            [
+              8.531,
+              521
+            ],
+            [
+              8.072,
+              441
+            ]
+          ],
+          "topk_jaccard": 0.9883495145631068,
+          "topk_inter": 509,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9883551673944687,
+          "cell_inter": 2037,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            468,
+            469,
+            470,
+            471,
+            1144,
+            1145,
+            1146,
+            1147
+          ],
+          "only_ora": [
+            584,
+            585,
+            586,
+            587,
+            672,
+            673,
+            674,
+            675
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      },
+      "logits": {
+        "n": 248320,
+        "cos": 0.9980514495358673,
+        "maxabs": 1.2415275573730469,
+        "meanabs": 0.15950582921504974,
+        "eng_argmax": 561,
+        "ora_argmax": 561,
+        "argmax_match": true,
+        "top10_overlap": 9,
+        "eng_margin": 1.3753223419189453,
+        "ora_margin": 1.5138053894042969,
+        "eng_top5": [
+          [
+            561,
+            19.412
+          ],
+          [
+            11751,
+            18.037
+          ],
+          [
+            57946,
+            17.603
+          ],
+          [
+            11332,
+            17.498
+          ],
+          [
+            227953,
+            17.343
+          ]
+        ],
+        "ora_top5": [
+          [
+            561,
+            19.356
+          ],
+          [
+            11751,
+            17.842
+          ],
+          [
+            57946,
+            17.6
+          ],
+          [
+            11332,
+            17.6
+          ],
+          [
+            227953,
+            17.068
+          ]
+        ]
+      }
+    },
+    "2200": {
+      "n": 2201,
+      "n_pool_full": 550,
+      "n_pool_ceil": 551,
+      "layers": {
+        "3": {
+          "q_cos": 0.9999616682458041,
+          "pool_flat_cos": 0.9998837434555872,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.9990086600483973,
+          "pool_row_cos_med": 0.9999132986971087,
+          "score_cos": 0.9999903364964766,
+          "score_pearson": 0.9998143006248082,
+          "eng_score_top": [
+            [
+              10.529,
+              540
+            ],
+            [
+              9.701,
+              71
+            ],
+            [
+              9.408,
+              407
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.567,
+              540
+            ],
+            [
+              9.726,
+              71
+            ],
+            [
+              9.464,
+              407
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961032635168047,
+          "cell_inter": 2045,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            932,
+            933,
+            934,
+            935
+          ],
+          "only_ora": [
+            1160,
+            1161,
+            1162,
+            1163
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "7": {
+          "q_cos": 0.9998898340313305,
+          "pool_flat_cos": 0.9998819294635076,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.9994708709387662,
+          "pool_row_cos_med": 0.999898047779681,
+          "score_cos": 0.9999840081534443,
+          "score_pearson": 0.9996147691562758,
+          "eng_score_top": [
+            [
+              11.665,
+              410
+            ],
+            [
+              11.631,
+              407
+            ],
+            [
+              11.628,
+              540
+            ]
+          ],
+          "ora_score_top": [
+            [
+              11.709,
+              410
+            ],
+            [
+              11.676,
+              407
+            ],
+            [
+              11.665,
+              540
+            ]
+          ],
+          "topk_jaccard": 0.9961013645224172,
+          "topk_inter": 511,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9961032635168047,
+          "cell_inter": 2045,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            908,
+            909,
+            910,
+            911
+          ],
+          "only_ora": [
+            1832,
+            1833,
+            1834,
+            1835
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "11": {
+          "q_cos": 0.9984123860304442,
+          "pool_flat_cos": 0.9995484777811333,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.997093290436199,
+          "pool_row_cos_med": 0.9996456178726473,
+          "score_cos": 0.9999382423274576,
+          "score_pearson": 0.998258296177415,
+          "eng_score_top": [
+            [
+              10.613,
+              542
+            ],
+            [
+              10.581,
+              540
+            ],
+            [
+              10.081,
+              409
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.788,
+              540
+            ],
+            [
+              10.735,
+              542
+            ],
+            [
+              10.121,
+              541
+            ]
+          ],
+          "topk_jaccard": 0.9883495145631068,
+          "topk_inter": 509,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9883551673944687,
+          "cell_inter": 2037,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            176,
+            177,
+            178,
+            179,
+            792,
+            793,
+            794,
+            795
+          ],
+          "only_ora": [
+            1300,
+            1301,
+            1302,
+            1303,
+            1340,
+            1341,
+            1342,
+            1343
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "15": {
+          "q_cos": 0.9949317753916816,
+          "pool_flat_cos": 0.9989947030919271,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.9851491868991198,
+          "pool_row_cos_med": 0.9992436912527354,
+          "score_cos": 0.9998643326507285,
+          "score_pearson": 0.9948949160450556,
+          "eng_score_top": [
+            [
+              12.228,
+              196
+            ],
+            [
+              11.89,
+              72
+            ],
+            [
+              11.821,
+              195
+            ]
+          ],
+          "ora_score_top": [
+            [
+              12.401,
+              196
+            ],
+            [
+              12.062,
+              407
+            ],
+            [
+              12.055,
+              195
+            ]
+          ],
+          "topk_jaccard": 0.9844961240310077,
+          "topk_inter": 508,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9845036319612591,
+          "cell_inter": 2033,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            796,
+            797,
+            798,
+            799,
+            920,
+            921,
+            922,
+            923
+          ],
+          "only_ora": [
+            16,
+            17,
+            18,
+            19,
+            188,
+            189,
+            190,
+            191
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "19": {
+          "q_cos": 0.990609238949287,
+          "pool_flat_cos": 0.996820314746549,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.9451201352174805,
+          "pool_row_cos_med": 0.9981748342901102,
+          "score_cos": 0.9986611631329572,
+          "score_pearson": 0.968767612801461,
+          "eng_score_top": [
+            [
+              10.189,
+              458
+            ],
+            [
+              10.157,
+              460
+            ],
+            [
+              9.543,
+              461
+            ]
+          ],
+          "ora_score_top": [
+            [
+              10.134,
+              195
+            ],
+            [
+              9.948,
+              197
+            ],
+            [
+              9.915,
+              460
+            ]
+          ],
+          "topk_jaccard": 0.9922178988326849,
+          "topk_inter": 510,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9922216820612543,
+          "cell_inter": 2041,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            64,
+            65,
+            66,
+            67,
+            1600,
+            1601,
+            1602,
+            1603
+          ],
+          "only_ora": [
+            84,
+            85,
+            86,
+            87,
+            232,
+            233,
+            234,
+            235
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            20,
+            21
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            20,
+            21
+          ]
+        },
+        "23": {
+          "q_cos": 0.9865399613413217,
+          "pool_flat_cos": 0.9956427542194913,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.9275410628379701,
+          "pool_row_cos_med": 0.9980596485378204,
+          "score_cos": 0.9983615687264557,
+          "score_pearson": 0.9506857306650535,
+          "eng_score_top": [
+            [
+              14.613,
+              458
+            ],
+            [
+              13.983,
+              443
+            ],
+            [
+              13.887,
+              460
+            ]
+          ],
+          "ora_score_top": [
+            [
+              13.786,
+              443
+            ],
+            [
+              13.032,
+              431
+            ],
+            [
+              12.93,
+              441
+            ]
+          ],
+          "topk_jaccard": 0.9768339768339769,
+          "topk_inter": 506,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9768451519536903,
+          "cell_inter": 2025,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            88,
+            89,
+            90,
+            91,
+            308,
+            309,
+            310,
+            311
+          ],
+          "only_ora": [
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            32,
+            33
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            24,
+            25
+          ]
+        },
+        "27": {
+          "q_cos": 0.986659941228469,
+          "pool_flat_cos": 0.9911718667234309,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.8794407669201451,
+          "pool_row_cos_med": 0.9976511059503983,
+          "score_cos": 0.9989134682359541,
+          "score_pearson": 0.9652397014246425,
+          "eng_score_top": [
+            [
+              16.415,
+              441
+            ],
+            [
+              15.074,
+              443
+            ],
+            [
+              13.96,
+              537
+            ]
+          ],
+          "ora_score_top": [
+            [
+              16.597,
+              441
+            ],
+            [
+              14.993,
+              443
+            ],
+            [
+              13.985,
+              150
+            ]
+          ],
+          "topk_jaccard": 0.9883495145631068,
+          "topk_inter": 509,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9883551673944687,
+          "cell_inter": 2037,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            160,
+            161,
+            162,
+            163,
+            408,
+            409,
+            410,
+            411
+          ],
+          "only_ora": [
+            488,
+            489,
+            490,
+            491,
+            676,
+            677,
+            678,
+            679
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ]
+        },
+        "31": {
+          "q_cos": 0.9874809480200704,
+          "pool_flat_cos": 0.9904332155055241,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.8854046338881101,
+          "pool_row_cos_med": 0.9977141455144575,
+          "score_cos": 0.9989096964830296,
+          "score_pearson": 0.9548184913201975,
+          "eng_score_top": [
+            [
+              15.161,
+              441
+            ],
+            [
+              14.043,
+              537
+            ],
+            [
+              13.621,
+              521
+            ]
+          ],
+          "ora_score_top": [
+            [
+              15.631,
+              441
+            ],
+            [
+              13.492,
+              537
+            ],
+            [
+              13.435,
+              521
+            ]
+          ],
+          "topk_jaccard": 0.9730250481695568,
+          "topk_inter": 505,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.97303803562831,
+          "cell_inter": 2021,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            168,
+            169,
+            170,
+            171,
+            204,
+            205,
+            206,
+            207
+          ],
+          "only_ora": [
+            228,
+            229,
+            230,
+            231,
+            240,
+            241,
+            242,
+            243
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        "35": {
+          "q_cos": 0.9851580778831919,
+          "pool_flat_cos": 0.9886254976690091,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.8667752781740169,
+          "pool_row_cos_med": 0.9975087823790869,
+          "score_cos": 0.9984822970362855,
+          "score_pearson": 0.9249081457064556,
+          "eng_score_top": [
+            [
+              15.531,
+              441
+            ],
+            [
+              14.245,
+              537
+            ],
+            [
+              13.836,
+              443
+            ]
+          ],
+          "ora_score_top": [
+            [
+              15.949,
+              441
+            ],
+            [
+              14.042,
+              443
+            ],
+            [
+              13.913,
+              276
+            ]
+          ],
+          "topk_jaccard": 0.9616858237547893,
+          "topk_inter": 502,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9617041646720919,
+          "cell_inter": 2009,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            136,
+            137,
+            138,
+            139,
+            160,
+            161,
+            162,
+            163
+          ],
+          "only_ora": [
+            44,
+            45,
+            46,
+            47,
+            88,
+            89,
+            90,
+            91
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            8,
+            9
+          ]
+        },
+        "39": {
+          "q_cos": 0.9933882212793559,
+          "pool_flat_cos": 0.9940483322543098,
+          "pool_rows_eng": 550,
+          "pool_rows_ora_cap": 576,
+          "pool_rows_compared": 550,
+          "score_rows_compared": 550,
+          "pool_row_cos_min": 0.9244002101833979,
+          "pool_row_cos_med": 0.9985498100611092,
+          "score_cos": 0.9996067180853941,
+          "score_pearson": 0.9801901519558619,
+          "eng_score_top": [
+            [
+              13.991,
+              71
+            ],
+            [
+              13.898,
+              408
+            ],
+            [
+              13.813,
+              0
+            ]
+          ],
+          "ora_score_top": [
+            [
+              14.166,
+              71
+            ],
+            [
+              13.66,
+              196
+            ],
+            [
+              13.616,
+              408
+            ]
+          ],
+          "topk_jaccard": 0.9844961240310077,
+          "topk_inter": 508,
+          "eng_topk_n": 512,
+          "ora_topk_n": 512,
+          "cell_jaccard": 0.9845036319612591,
+          "cell_inter": 2033,
+          "eng_cells_n": 2049,
+          "ora_cells_n": 2049,
+          "sel_uniq_finite": [
+            0.0
+          ],
+          "only_eng": [
+            908,
+            909,
+            910,
+            911,
+            1140,
+            1141,
+            1142,
+            1143
+          ],
+          "only_ora": [
+            828,
+            829,
+            830,
+            831,
+            1072,
+            1073,
+            1074,
+            1075
+          ],
+          "eng_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "ora_cells_head": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      },
+      "logits": {
+        "n": 248320,
+        "cos": 0.995018937034953,
+        "maxabs": 2.2038979530334473,
+        "meanabs": 0.3516448140144348,
+        "eng_argmax": 364,
+        "ora_argmax": 364,
+        "argmax_match": true,
+        "top10_overlap": 8,
+        "eng_margin": 16.081783294677734,
+        "ora_margin": 16.591461181640625,
+        "eng_top5": [
+          [
+            364,
+            29.762
+          ],
+          [
+            539,
+            13.68
+          ],
+          [
+            310,
+            12.75
+          ],
+          [
+            430,
+            12.567
+          ],
+          [
+            1172,
+            12.472
+          ]
+        ],
+        "ora_top5": [
+          [
+            364,
+            29.077
+          ],
+          [
+            310,
+            12.485
+          ],
+          [
+            539,
+            12.431
+          ],
+          [
+            506,
+            11.935
+          ],
+          [
+            1955,
+            11.481
+          ]
+        ]
+      }
+    }
+  },
+  "aggregate": {
+    "q_cos": {
+      "min": 0.9734218899112882,
+      "median": 0.998409403954699,
+      "mean": 0.9958097955227417,
+      "max": 0.9999639550635963
+    },
+    "pool_flat_cos": {
+      "min": 0.9884446154607444,
+      "median": 0.9962597582682773,
+      "mean": 0.9954827279064384,
+      "max": 0.9998837434555872
+    },
+    "score_cos": {
+      "min": 0.9939931108035446,
+      "median": 0.9995740354398215,
+      "mean": 0.999213015061467,
+      "max": 0.9999903364964766
+    },
+    "cell_jaccard": {
+      "min": 0.9617041646720919,
+      "median": 0.9961032635168047,
+      "mean": 0.9950306557750415,
+      "max": 1.0
+    },
+    "logits_cos": {
+      "min": 0.995018937034953,
+      "median": 0.9978725275084296,
+      "mean": 0.9974258137054767,
+      "max": 0.998572265020718
+    },
+    "cell_j_lt_0p999": 31,
+    "cell_j_lt_0p99": 12,
+    "n_layer_pos_pairs": 60
+  }
+}

@@ -1,0 +1,2 @@
+desc_size=104 abi=6 api=[11,11] schema=1 caps=0x1 id='shallow-infra-backend-hip-gfx906' ver='0.1.0' hash=0x096c42d1a443d585
+api_abi=6 create=0x7fa83a50da80 invoke=0x7fa83a50f710 health=0x7fa83a50ce00 deact=0x7fa83a50ce10 destroy=0x7fa83a50d8d0 stream=0x7fa83a50e090 migrate=0x7fa83a50def0

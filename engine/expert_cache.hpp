@@ -1,0 +1,328 @@
+// Shallow Infra W4 — parameterized MoE expert slot cache.
+//
+// One ExpertCache manages a fixed number of contiguous device slot pools for
+// every MoE layer in the model (trunk layers listed explicitly, plus an
+// optional MTP draft layer).  Per layer and per matrix kind (gate / up / down)
+// there is one contiguous device allocation of n_slots back-to-back slots,
+// exactly matching the frozen GpuMoeGroupedArgs contract in engine/gpu.hpp:
+//
+//   gate/up slot s : ff rows x hidden cols, stride = row_bytes(hidden)*ff
+//   down slot s    : hidden rows x ff cols, stride = row_bytes(ff)*hidden
+//
+// Slot state machine (parameterized; no model constants):
+//
+//   Free -> Loading -> Ready -> InUse -> Ready
+//
+// Admission policy (mirrors the proven ExpertSlotManager semantics but with
+// runtime layer/expert/slot counts and an injectable victim policy):
+//   * current top-k experts are demanded and pinned for the compute step;
+//   * next-step predicted experts are prefetched on the copy stream;
+//   * prefetch never evicts a slot in current ∪ predicted;
+//   * demand may evict a predicted non-current slot only when no outside
+//     victim exists (and counts evicted_next);
+//   * LRU (last_used_step, slot index tie-break) is the default victim policy;
+//   * a demanded expert that cannot get a slot is reported as skipped and its
+//     slot_map entry is -1, matching the W1 kernel "absent -> skip k" contract.
+//
+// Device slot_map[n_experts] is double-buffered per layer (async H2D); token
+// routing arrays token_experts/token_weights are per-layer device buffers
+// filled from host or directly D2D from W3 router output.  The cache never
+// calls gpu_moe_grouped itself; buildMoeArgs() fills GpuMoeGroupedArgs for W5.
+//
+// Copy backend: GpuHandle* (real gpu.hpp) or nullptr (mock host-memory backend
+// for CPU tests); a shared ICopyBackend* may be injected.
+#pragma once
+
+#include "gpu.hpp"
+#include "kv_page_store.hpp"
+#include "vram_lease.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace si {
+
+struct ExpertCacheConfig {
+    // Trunk MoE layer indices (resolved_has_moe == true) plus optional MTP
+    // layer.  Each entry gets independent pools and a slot_map.
+    std::vector<int> layer_ids;
+    int num_experts = 0;
+    int top_k = 0;
+    int hidden = 0;
+    int expert_ff = 0;
+    // GGUF quant type numeric (si::GgufType) for gate/up.  down_w_type allows
+    // real mixed-quant experts such as Q4_K gate/up + Q5_K down.  Zero means
+    // use w_type for the down projection.
+    int w_type = 0;
+    int down_w_type = 0;
+    // Optional exact per-layer quant types, indexed by layer id.
+    std::vector<int> gate_types_by_layer;
+    std::vector<int> down_types_by_layer;
+    int slots_per_layer = 0;
+    // Device token-routing capacity in tokens (arrays hold capacity*top_k).
+    // 0 -> top_k * 8.
+    int assignment_capacity_tokens = 0;
+    // Demand may evict a next-predicted non-current slot when no other victim.
+    bool allow_evict_next_predicted = true;
+};
+
+// Host-side read-only expert tier for one layer.  Each matrix is a contiguous
+// array of num_experts expert slices; expert e starts at base + e*stride.
+// Strides of 0 mean the computed quantized slot stride.
+struct ExpertHostSource {
+    const uint8_t * gate = nullptr;
+    const uint8_t * up = nullptr;
+    const uint8_t * down = nullptr;
+    size_t gate_stride = 0;
+    size_t up_stride = 0;
+    size_t down_stride = 0;
+    // Per-layer GGUF quant types.  Real Qwen4 shards vary by layer:
+    // Q4_K/Q4_K/Q5_K in early layers and Q5_K/Q5_K/Q6_K later.
+    int gate_type = 0;
+    int up_type = 0;
+    int down_type = 0;
+
+    bool valid() const { return gate && up && down; }
+};
+
+enum class ExpertSlotState : uint8_t { Free = 0, Loading = 1, Ready = 2, InUse = 3 };
+const char * expertSlotStateStr(ExpertSlotState s);
+
+struct ExpertCopyTask {
+    int layer = 0;
+    int expert = -1;
+    int slot = -1;
+    int matrix = 0; // 0 gate, 1 up, 2 down
+    size_t bytes = 0;
+    uint64_t event = 0;
+    bool demand = false;
+};
+
+struct LayerExpertPlan {
+    int layer = 0;
+    std::vector<uint16_t> current;
+    std::vector<uint16_t> predicted;
+    std::vector<int> current_slots; // parallel to current; -1 = skipped
+    std::vector<ExpertCopyTask> tasks;
+    std::vector<int> evicted_experts;
+    size_t demand_hits = 0;
+    size_t demand_loads = 0;
+    // Strict lifecycle prefetch hits within this plan: demand admissions served
+    // by a resident generation that was loaded through the prefetch path and had
+    // not yet been demand-consumed (one-shot per prefetch load).
+    size_t prefetch_hits = 0;
+    // Actual async prefetch H2D loads issued in this plan (missing resident).
+    size_t prefetch_loads = 0;
+    // Planning-time prediction hits: a predicted non-current expert was already
+    // resident, so no prefetch copy was needed (residency overlap / coverage,
+    // NOT a lifecycle prefetch hit).  Distinct from prefetch_hits above.
+    size_t prediction_hits = 0;
+    size_t evictions = 0;
+    size_t evicted_next = 0;
+    size_t skipped = 0;
+    size_t prefetch_dropped = 0;
+    uint64_t slot_map_event = 0; // last flush event (0 if not flushed)
+};
+
+// Victim policy extension point for the predictor / custom replacement.
+struct VictimCandidate {
+    int slot = -1;
+    int expert = -1;
+    uint64_t last_used_step = 0;
+    bool predicted = false;
+    bool pinned = false;
+};
+// Return a slot index from candidates, or -1 to refuse eviction.
+using ExpertVictimPolicy =
+    std::function<int(const std::vector<VictimCandidate> & candidates, bool demand,
+                      const std::vector<uint16_t> & current,
+                      const std::vector<uint16_t> & predicted)>;
+
+// Prefetch accounting semantics (W7-Predictor closure, 2026-12-28):
+//   * prediction_hits — prefetch-planning outcome: a predicted expert outside
+//     the current working set was already resident, so no H2D was issued.  This
+//     is "prediction/residency overlap" and can be large even when
+//     prefetch_loads == 0 (the predicted set is covered by the resident pool).
+//   * prefetch_loads  — prefetch-planning outcome: a predicted non-current
+//     expert was missing and a real asynchronous prefetch H2D was issued.
+//   * prefetch_dropped— predicted but missing and no evictable slot.
+//     Planning funnel identity (deduped predicted candidates outside current):
+//       prediction_hits + prefetch_loads + prefetch_dropped == candidates.
+//   * prefetch_hits   — STRICT lifecycle yield: a later demand admission found
+//     a resident slot whose current generation was loaded by the prefetch
+//     path (ESlot::demand == false) and had not been demand-consumed yet.  It
+//     is a subset of demand_hits, is counted at most once per prefetch load,
+//     and therefore always satisfies prefetch_hits <= prefetch_loads.  A
+//     prefetch load evicted before demand never counts as a hit.
+struct ExpertLayerStats {
+    uint64_t demand_hits = 0, demand_loads = 0;
+    uint64_t prefetch_hits = 0, prefetch_loads = 0;
+    uint64_t prediction_hits = 0;
+    uint64_t evictions = 0, evicted_next = 0, skipped = 0, prefetch_dropped = 0;
+    uint64_t h2d_bytes = 0;
+    uint64_t slot_map_uploads = 0;
+    uint64_t assignment_uploads = 0;
+    size_t resident = 0;
+    size_t slots_free = 0, slots_loading = 0, slots_ready = 0, slots_in_use = 0;
+};
+
+class ExpertCache {
+public:
+    // gpu == nullptr -> mock host-memory backend.  vram == nullptr -> mock
+    // mode (slabs from ICopyBackend); otherwise gate/up/down pools and map /
+    // assignment buffers are VramManager leases from w4_expert_* /
+    // w4_control pools.
+    ExpertCache(ExpertCacheConfig cfg, GpuHandle * gpu = nullptr,
+                mem::VramManager * vram = nullptr);
+    ExpertCache(ExpertCacheConfig cfg, std::shared_ptr<ICopyBackend> backend,
+                mem::VramManager * vram = nullptr);
+    ~ExpertCache();
+
+    ExpertCache(const ExpertCache &) = delete;
+    ExpertCache & operator=(const ExpertCache &) = delete;
+
+    const ExpertCacheConfig & config() const { return cfg_; }
+    ICopyBackend & backend() { return *be_; }
+    const std::vector<int> & layerIds() const { return cfg_.layer_ids; }
+    bool hasLayer(int layer) const;
+
+    // Quantized slot strides (bytes) for the three matrices.
+    size_t gateUpStride() const { return gate_up_stride_; }
+    size_t downStride() const { return down_stride_; }
+    size_t slotBytesTotal() const { return 2 * gate_up_stride_ + down_stride_; }
+
+    // Host tier registration (required before any load).
+    void setHostSource(int layer, ExpertHostSource src);
+    bool hasHostSource(int layer) const;
+
+    // Replace the default protection + LRU victim policy.
+    void setVictimPolicy(ExpertVictimPolicy policy);
+
+    // Plan and execute admission for one layer.  `predicted` may be null.
+    // Demand copies are waited on before return; prefetch copies are async.
+    LayerExpertPlan planLayer(int layer, const std::vector<uint16_t> & current,
+                              const std::vector<uint16_t> * predicted = nullptr);
+
+    // Promote Loading -> Ready for completed copies.  layer < 0 = all layers.
+    bool poll(int layer = -1);
+    // Enqueue compute-stream waits for in-flight copies of a layer (non-blocking
+    // host call); W5 invokes this before gpu_moe_grouped.
+    uint64_t waitForCompute(int layer);
+    // Release InUse pins at the token boundary (InUse -> Ready).
+    void endStep();
+
+    // ---- device slot_map double buffer ----
+    uint64_t flushSlotMapAsync(int layer);
+    const int32_t * slotMapDevice(int layer) const;
+    uint64_t slotMapEvent(int layer) const;
+    bool pollSlotMap(int layer);
+    const std::vector<int32_t> & slotMapHost(int layer) const;
+
+    // ---- token routing assignments (n_tokens x top_k) ----
+    // Host arrays are uploaded async; device arrays are D2D-copied from W3
+    // router output (same layout).  weights are caller-normalized.
+    bool setAssignmentsHost(int layer, int n_tokens, const int32_t * experts,
+                            const float * weights);
+    bool setAssignmentsDevice(int layer, int n_tokens,
+                              const int32_t * experts_dev, const float * weights_dev);
+    // Fill the W1 grouped-MoE argument struct (pointers/strides/dims).
+    void buildMoeArgs(int layer, int n_tokens, const float * x_dev, float * out_dev,
+                      GpuMoeGroupedArgs & out) const;
+    const int32_t * tokenExpertsDevice(int layer) const;
+    const float * tokenWeightsDevice(int layer) const;
+    uint64_t assignmentEvent(int layer) const;
+
+    // ---- introspection ----
+    ExpertSlotState slotState(int layer, int slot) const;
+    int residentExpert(int layer, int slot) const; // -1 if empty
+    int slotOfExpert(int layer, int expert) const; // -1 if absent
+    // VramManager generation of the gate lease backing a slot (0 in mock
+    // mode); evict+reload into the same slot bumps it, so stale slot_maps can
+    // be detected by expert_id + generation.
+    uint64_t slotLeaseGeneration(int layer, int slot) const;
+    uint64_t slotLeaseId(int layer, int slot, int matrix = 0) const;
+    bool vramMode() const { return broker_.vram(); }
+    ExpertLayerStats layerStats(int layer) const;
+    struct GlobalStats {
+        uint64_t demand_hits = 0, demand_loads = 0;
+        uint64_t prefetch_hits = 0, prefetch_loads = 0;
+        uint64_t prediction_hits = 0; // see ExpertLayerStats semantics above
+        uint64_t evictions = 0, evicted_next = 0, skipped = 0;
+        uint64_t prefetch_dropped = 0, h2d_bytes = 0;
+        uint64_t slot_map_uploads = 0, assignment_uploads = 0;
+        uint64_t device_bytes = 0;
+    };
+    GlobalStats globalStats() const;
+
+private:
+    struct ESlot {
+        int expert = -1;
+        ExpertSlotState state = ExpertSlotState::Free;
+        uint32_t pins = 0;
+        uint64_t generation = 0;
+        uint64_t last_used_step = 0;
+        // Load-origin provenance for the current resident generation:
+        // false = issued by the prefetch path (issueExpertLoad demand=false),
+        // true  = issued by the demand path OR admitted by a resident demand
+        // hit (planLayer flips it to true after counting a strict prefetch_hit).
+        // Read by the demand resident-hit branch to classify prefetch_hits.
+        bool demand = false;
+        std::vector<uint64_t> events; // one per matrix copy
+        uint64_t lease_gate = 0;      // VramManager leases per matrix
+        uint64_t lease_up = 0;
+        uint64_t lease_down = 0;
+    };
+    struct LayerPool {
+        int layer = 0;
+        std::vector<ESlot> slots;
+        std::unordered_map<int, int> resident; // expert -> slot
+        void * gate_dev = nullptr;
+        void * up_dev = nullptr;
+        void * down_dev = nullptr;
+        int gate_pool = -1, up_pool = -1, down_pool = -1;
+        ExpertHostSource host;
+
+        int32_t * map_dev[2] = {nullptr, nullptr};
+        uint64_t map_lease[2] = {0, 0};
+        std::vector<int32_t> map_host;
+        int map_active = 0;
+        uint64_t map_event[2] = {0, 0};
+
+        int32_t * tok_exp_dev = nullptr;
+        float * tok_w_dev = nullptr;
+        uint64_t tok_exp_lease = 0;
+        uint64_t tok_w_lease = 0;
+        int assign_cap_tokens = 0;
+        uint64_t assign_event = 0;
+
+        ExpertLayerStats stats;
+    };
+
+    ExpertCacheConfig cfg_;
+    size_t gate_up_stride_ = 0;
+    size_t down_stride_ = 0;
+    std::shared_ptr<ICopyBackend> be_;
+    VramLeaseBroker broker_;
+    std::unordered_map<int, std::unique_ptr<LayerPool>> pools_;
+    uint64_t step_ = 0;
+    ExpertVictimPolicy victim_policy_;
+
+    LayerPool * pool(int layer);
+    const LayerPool * pool(int layer) const;
+    void initPool(LayerPool & p);
+    int findFreeSlot(const LayerPool & p) const;
+    int chooseVictim(LayerPool & p, const std::vector<uint16_t> & current,
+                      const std::vector<uint16_t> & predicted, bool demand);
+    void issueExpertLoad(LayerPool & p, int expert, int slot, bool demand,
+                         LayerExpertPlan & plan);
+    void completeSlot(LayerPool & p, ESlot & s);
+    void ensureAssignmentCapacity(LayerPool & p, int n_tokens);
+    static std::vector<uint16_t> dedup(const std::vector<uint16_t> & in);
+};
+
+} // namespace si

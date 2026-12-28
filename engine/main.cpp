@@ -1,3 +1,4 @@
+#include "engine_runtime.hpp"
 #include "gguf.hpp"
 #include "qwen4.hpp"
 #include "tokenizer.hpp"
@@ -20,7 +21,7 @@ using namespace si;
 static void usage() {
     std::fprintf(stderr,
         "Usage: shallow-infra-engine --model-dir DIR --prompt TEXT [--max-tokens N] [--threads T]\n"
-        "                           [--ids id1,id2,...] [--verbose] [--temp F]\n"
+        "                           [--ids id1,id2,...] [--ids-file FILE] [--verbose] [--temp F]\n"
         "                           [--once] [--logits-out FILE] [--gpu]\n"
         "                           [--mtp D] [--mtp-stats-out FILE]\n");
 }
@@ -35,7 +36,7 @@ static std::vector<int> parse_ids(const std::string & s) {
     std::vector<int> out;
     size_t p = 0;
     while (p < s.size()) {
-        size_t q = s.find(',', p);
+        size_t q = s.find_first_of(", \t\n\r", p);
         if (q == std::string::npos) q = s.size();
         if (q > p) out.push_back(std::stoi(s.substr(p, q - p)));
         p = q + 1;
@@ -47,6 +48,7 @@ int main(int argc, char ** argv) {
     std::string model_dir;
     std::string prompt;
     std::string ids_str;
+    std::string ids_file;
     std::string logits_out;
     std::string stats_out;
     int max_tokens = 8;
@@ -54,6 +56,7 @@ int main(int argc, char ** argv) {
     bool verbose = false;
     bool once = false;
     bool use_gpu = false;
+    bool gpu_legacy = false;
     float temp = 0.0f;
     int mtp_d = 0;
     std::string mtp_stats_out;
@@ -67,6 +70,7 @@ int main(int argc, char ** argv) {
         if (a == "--model-dir") model_dir = next();
         else if (a == "--prompt") prompt = next();
         else if (a == "--ids") ids_str = next();
+        else if (a == "--ids-file") ids_file = next();
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--temp") temp = std::stof(next());
@@ -75,12 +79,23 @@ int main(int argc, char ** argv) {
         else if (a == "--verbose") verbose = true;
         else if (a == "--once") once = true;
         else if (a == "--gpu") use_gpu = true;
-        else if (a == "--mtp") mtp_d = std::stoi(next());
+        else if (a == "--gpu-legacy" || a == "--ref-gpu") { use_gpu = true; gpu_legacy = true; }
+        else if (a == "--mtp") {
+            // Accept both the documented boolean form (`--mtp`) and the
+            // historical explicit draft-depth form (`--mtp 2`).
+            if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0)
+                mtp_d = std::stoi(next());
+            else
+                mtp_d = 1;
+        }
         else if (a == "--mtp-stats-out") mtp_stats_out = next();
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else throw std::runtime_error("unknown arg: " + a);
     }
-    if (model_dir.empty() || (prompt.empty() && ids_str.empty())) { usage(); return 1; }
+    if (model_dir.empty() || (prompt.empty() && ids_str.empty() && ids_file.empty())) {
+        usage();
+        return 1;
+    }
 
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -114,14 +129,74 @@ int main(int argc, char ** argv) {
     const auto t0 = std::chrono::steady_clock::now();
     GgufModel model(shards);
     Tokenizer tok(model);
-    Qwen4Engine engine(model, tok, threads, verbose, use_gpu);
+
+    std::unique_ptr<EngineRuntime> runtime;
+    ModelSpec gpu_spec;
+    if (use_gpu && !gpu_legacy) {
+        const std::string spec_path = EngineRuntime::resolveSpecPath(model_dir, "", &model);
+        std::string spec_err;
+        if (spec_path.empty() || !EngineRuntime::loadSpecFile(spec_path, gpu_spec, &spec_err)) {
+            std::fprintf(stderr, "[engine] --gpu requires a ModelSpec: %s (%s)\n",
+                         spec_path.c_str(), spec_err.c_str());
+            return 2;
+        }
+        EngineRuntimeOptions ropts;
+        ropts.spec_path = spec_path;
+        ropts.static_weights_bytes = EngineRuntime::scanStaticWeightBytes(model, &gpu_spec);
+        EngineRuntime::scanExpertQuantTypes(model, gpu_spec.n_layers,
+                             &ropts.expert_w_type,
+                             &ropts.expert_down_w_type,
+                             &ropts.expert_gate_types_by_layer,
+                             &ropts.expert_down_types_by_layer);
+        if (ropts.expert_w_type > 0 && ropts.expert_down_w_type == 0)
+            ropts.expert_down_w_type = ropts.expert_w_type;
+        ropts.verbose = verbose;
+        runtime = std::make_unique<EngineRuntime>();
+        std::string runtime_err;
+        if (!runtime->initialize(gpu_spec, ropts, &runtime_err)) {
+            std::fprintf(stderr, "[engine] EngineRuntime init failed: %s\n", runtime_err.c_str());
+            return 2;
+        }
+    }
+
+    auto engine_holder = std::make_unique<Qwen4Engine>(
+        model, tok, threads, verbose, use_gpu,
+        (use_gpu && !gpu_legacy) ? runtime.get() : nullptr);
+    Qwen4Engine & engine = *engine_holder;
     const auto t1 = std::chrono::steady_clock::now();
+    auto cleanup_runtime = [&](const std::string & stats_path) {
+        if (!runtime) return;
+        engine_holder.reset();
+        runtime->poll();
+        const std::string cleanup = runtime->statsJson();
+        if (verbose)
+            std::fprintf(stderr, "[w5-runtime] after engine destroy %s\n", cleanup.c_str());
+        if (!stats_path.empty()) {
+            std::ifstream in(stats_path);
+            std::string old((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+            if (!old.empty() && old.back() == '\n') old.pop_back();
+            if (!old.empty() && old.back() == '}')
+                old.insert(old.size() - 1, ",\"cleanup\":" + cleanup);
+            if (!old.empty() && old.back() != '\n') old += '\n';
+            std::ofstream out(stats_path, std::ios::trunc);
+            out << old;
+        }
+        runtime->shutdown();
+    };
     if (verbose) {
         std::fprintf(stderr, "[engine] loaded vocab=%d layers=%d hidden=%d in %.0f ms\n",
                      tok.vocab_size(), engine.config().n_layer, engine.config().hidden,
                      std::chrono::duration<double, std::milli>(t1 - t0).count());
     }
 
+    if (!ids_file.empty()) {
+        std::ifstream f(ids_file);
+        if (!f) throw std::runtime_error("cannot open --ids-file: " + ids_file);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        ids_str = ss.str();
+    }
     std::vector<int> prompt_ids = !ids_str.empty() ? parse_ids(ids_str) : tok.encode(prompt);
     if (prompt_ids.empty()) throw std::runtime_error("empty prompt");
     if (verbose) {
@@ -169,13 +244,17 @@ int main(int argc, char ** argv) {
         }
         js += "]},";
         js += "\"expert\":" + engine.expert_stats_json() +
-              ",\"qsa\":" + engine.qsa_stats_json() + "}\n";
+              ",\"qsa\":" + engine.qsa_stats_json() +
+              ",\"gpu_chain\":" + engine.gpu_chain_stats_json();
+        if (runtime) js += ",\"runtime\":" + runtime->statsJson();
+        js += "}\n";
         std::fprintf(stderr, "[mtp] stats %s", js.c_str());
         const std::string out_path = !mtp_stats_out.empty() ? mtp_stats_out : stats_out;
         if (!out_path.empty()) {
             std::ofstream f(out_path, std::ios::trunc);
             f << js;
         }
+        cleanup_runtime(out_path);
         return 0;
     }
 
@@ -184,7 +263,10 @@ int main(int argc, char ** argv) {
 
     auto write_stats = [&]() {
         std::string js = "{\"expert\":" + engine.expert_stats_json() +
-                         ",\"qsa\":" + engine.qsa_stats_json() + "}\n";
+                         ",\"qsa\":" + engine.qsa_stats_json() +
+                         ",\"gpu_chain\":" + engine.gpu_chain_stats_json();
+        if (runtime) js += ",\"runtime\":" + runtime->statsJson();
+        js += "}\n";
         if (!stats_out.empty()) {
             std::ofstream f(stats_out, std::ios::trunc);
             f << js;
@@ -202,6 +284,7 @@ int main(int argc, char ** argv) {
             f.write((const char *)last_logits->data(), (std::streamsize)(last_logits->size() * sizeof(float)));
         }
         write_stats();
+        cleanup_runtime(stats_out);
         return 0;
     }
 
@@ -250,5 +333,6 @@ int main(int argc, char ** argv) {
                      std::chrono::duration<double, std::milli>(t2 - t0).count());
     }
     write_stats();
+    cleanup_runtime(stats_out);
     return 0;
 }

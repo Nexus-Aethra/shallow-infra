@@ -1,0 +1,594 @@
+#pragma once
+
+#include "qwen4.hpp"
+#include "engine_runtime.hpp"
+#include "gpu.hpp"
+#include "gpu_gdn.hpp"
+#include "gpu_vec.hpp"
+#include "gpu_qsa_attention.hpp"
+#include "gpu_qsa_indexer.hpp"
+#include "gpu_ple.hpp"
+#include "gpu_moe_ops.hpp"
+#include "gpu_runner.hpp"
+#include "qsa_indexer.hpp"
+#include "expert_slot_manager.hpp"
+#include "qwen4_math.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <set>
+#include <string>
+#include <numeric>
+#include <stdexcept>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace si {
+
+struct Qwen4Engine::Impl {
+    struct GdnW {
+        const Tensor * qkv_gate = nullptr;
+        const Tensor * ssm_out = nullptr;
+        const Tensor * beta_alpha = nullptr;
+        const Tensor * conv_weight = nullptr; // F32 [conv_k, conv_channels], channel-major
+        const float * ssm_a = nullptr;
+        const float * dt_bias = nullptr;
+        const float * ssm_norm = nullptr;
+    };
+
+    struct QsaW {
+        const Tensor * wq = nullptr;
+        const Tensor * wk = nullptr;
+        const Tensor * wv = nullptr;
+        const Tensor * wo = nullptr;
+        const float * q_norm = nullptr;
+        const float * k_norm = nullptr;
+        // QSA block indexer (qwen4exp indexer.* tensors), present on QSA layers.
+        const Tensor * idx_q = nullptr;
+        const Tensor * idx_k = nullptr;
+        const float * idx_q_norm = nullptr;
+        const float * idx_k_norm = nullptr;
+        int kpool = 4;
+    };
+
+    struct HcW {
+        const float * norm = nullptr;       // F32 [hc*hidden]
+        const Tensor * down_inject = nullptr; // Q8_0 [hc*hidden, hc_lr+hc]
+        const Tensor * up = nullptr;        // Q8_0 [hc_lr, hc*hidden]
+        const Tensor * head_down = nullptr; // for output head: [hc*hidden, hc_lr]
+    };
+
+    struct MoeW {
+        const Tensor * router = nullptr;      // F32 [hidden, n_experts]
+        const float * shexp_gate_inp = nullptr; // F32 [hidden]
+        const Tensor * gate_shexp = nullptr;  // [hidden, expert_ff]
+        const Tensor * up_shexp = nullptr;
+        const Tensor * down_shexp = nullptr;  // [expert_ff, hidden]
+        const Tensor * gate_exps = nullptr;   // [hidden, expert_ff, n_experts]
+        const Tensor * up_exps = nullptr;
+        const Tensor * down_exps = nullptr;   // [expert_ff, hidden, n_experts]
+    };
+
+    struct LayerW {
+        bool recr = false;
+        int gdn_idx = -1;
+        int qsa_idx = -1;
+        HcW hc_attn;
+        HcW hc_ffn;
+        GdnW gdn;
+        QsaW qsa;
+        MoeW moe;
+    };
+
+    // blk.40 MTP block + nextn.* projection/head weights. The MTP block is a
+    // single non-recurrent QSA layer (recurrent_layers[40]=false, kpool=4) with
+    // its own private KV/indexer state; it is never part of the trunk loop.
+    struct MtpW {
+        bool ok = false;
+        LayerW layer;
+        const Tensor * eh_proj = nullptr; // [2*hidden=4096 in, hidden=2048 out]
+        const float * enorm = nullptr;    // [hidden]
+        const float * hnorm = nullptr;    // [hc*hidden=8192], one RMS over all streams
+        HcW head;                         // nextn.hc_head_{norm,down,up}
+    };
+
+    struct GdnState {
+        std::vector<float> conv_hist; // [conv_channels][conv_k-1]
+        std::vector<float> ssm;       // [32][128][128] (row-major transposed state M[j][i])
+    };
+
+    struct QsaState {
+        std::vector<float> k_cache; // [tokens][kv_dim]
+        std::vector<float> v_cache;
+        // Block indexer caches: raw projected keys [n_cells][idx_dim] and the
+        // normed+RoPEd pooled keys [n_pools][idx_dim].
+        std::vector<float> idx_raw;
+        std::vector<float> idx_pools;
+        uint64_t idx_queries = 0;
+        uint64_t idx_selected_cells_total = 0;
+        uint64_t idx_pools_total = 0;
+        uint64_t idx_pools_available_total = 0;
+        uint64_t idx_dense_fast_queries = 0;
+        uint64_t idx_sparse_select_queries = 0;
+    };
+
+    const GgufModel & model;
+
+    const Tokenizer & tok;
+
+    Qwen4Config cfg;
+
+    std::vector<LayerW> layers;
+
+    std::vector<GdnState> gdn_states;
+
+    std::vector<QsaState> qsa_states;
+
+    // ---- MTP (blk.40) draft state ----
+    MtpW mtp;
+
+    QsaState mtp_qsa;                 // private QSA KV + indexer cache for blk.40
+
+    int mtp_pos = 0;                  // number of MTP KV cells / next position
+
+    std::vector<float> mtp_h;         // last MTP h_next residual (hc_dim)
+
+    std::vector<float> mtp_logits;    // latest draft logits (vocab)
+
+    // Trunk post-layer residual (pre output-HC-head) for every processed token,
+    // used to seed the MTP cache and as the boundary h input. Index == position.
+    std::vector<std::vector<float>> trunk_res_hist;
+
+    // PLE weights / metadata.
+    const Tensor * tok_embd = nullptr;
+
+    const Tensor * ple_table = nullptr;
+
+    const Tensor * ple_key = nullptr;
+
+    const Tensor * ple_value = nullptr;
+
+    const Tensor * ple_conv = nullptr;
+
+    const float * ple_norm_key = nullptr;
+
+    const float * ple_norm_query = nullptr;
+
+    const float * ple_norm_conv = nullptr;
+
+    std::vector<float> ple_conv_w; // decoded F16 [hc_dim][ple_conv_k]
+
+    std::vector<float> ple_hist;   // [hc_dim][(ple_conv_k-1)*ple_ngram]
+
+    std::vector<uint64_t> ple_offsets;
+
+    std::vector<uint64_t> ple_vocab_sizes;
+
+    std::vector<uint64_t> ple_multipliers;
+
+    // Output head + output weight.
+    const float * head_norm = nullptr;
+
+    const Tensor * head_down = nullptr;
+
+    const Tensor * head_up = nullptr;
+
+    const Tensor * output_weight = nullptr;
+
+    std::vector<int> history;
+
+    std::vector<float> logits;
+
+    int pos = 0;
+
+    bool verbose = false;
+
+    int hc_dim = 8192;
+
+
+int gdn_conv_channels () const ;
+
+
+int ple_hist_len () const ;
+
+    bool dump_enabled = false;
+
+    std::string dump_dir;
+
+    // QSA selection cross-check instrumentation (off unless SI_QSA_DUMP_DIR
+    // and SI_QSA_DUMP_POS are set). Writes raw f32/i32 binaries at chosen
+    // trunk positions so an external llama.cpp oracle can compare the exact
+    // indexer query/pool/score/top-k/cell selection.
+    std::string qsa_dump_dir;
+
+    std::set<int> qsa_dump_pos;
+
+    int qsa_topk_override = 0; // SI_QSA_TOPK_CELLS; 0 = GGUF indexer.top_k
+
+
+bool qsa_dump_on () const ;
+
+    bool use_gpu = false;
+
+    GpuHandle * gpu = nullptr;
+
+    bool owns_gpu = true;
+
+    EngineRuntime * runtime_ = nullptr;
+
+    std::unique_ptr<GpuChainRunner> chain;
+
+    std::unordered_map<const uint8_t *, void *> gpu_weights;
+
+    std::vector<std::pair<void *, size_t>> gpu_owned;
+
+    struct GdnDeviceState {
+        void * state = nullptr;
+        void * conv_hist = nullptr;
+        void * qkvz = nullptr;
+        void * ba = nullptr;
+        void * beta = nullptr;
+        void * decay = nullptr;
+        void * conv_out = nullptr;
+        void * delta_out = nullptr;
+        void * gated = nullptr;
+        bool ready = false;
+    };
+
+    struct QsaDeviceState {
+        void * q = nullptr;
+        void * k = nullptr;
+        void * v = nullptr;
+        void * idx_k = nullptr;
+        void * idx_q = nullptr;
+        void * attn_out = nullptr;
+        void * raw_cache = nullptr;
+        void * scores = nullptr;
+        void * sel_pools = nullptr;
+        void * pools_count = nullptr;
+        void * cells = nullptr;
+        void * cells_count = nullptr;
+        void * stats = nullptr;
+        void * err = nullptr;
+        bool ready = false;
+    };
+
+    std::vector<GdnDeviceState> gdn_dev;
+
+    std::vector<QsaDeviceState> qsa_dev;
+
+    void * moe_x_dev = nullptr;
+
+    void * moe_out_dev = nullptr;
+
+    bool w4_sources_configured = false;
+
+    mutable uint64_t gpu_calls = 0;
+
+    mutable uint64_t cpu_calls = 0;
+
+    mutable uint64_t gpu_calls_total = 0;
+
+    mutable uint64_t cpu_calls_total = 0;
+
+    // ---- Prediction-driven dynamic expert slot cache ----
+    // The ExpertSlotManager is the qwen4-core-compatible residency/state
+    // machine (Free/Loading/Ready/InUse, current∪next protection, demand vs
+    // prefetch, event completion, LRU tie-break). slot_dev holds the fixed GPU
+    // slot buffers that the manager assigns to (layer, slot).
+    struct SlotDev {
+        std::array<void *, 3> p{nullptr, nullptr, nullptr};
+        std::array<size_t, 3> b{0, 0, 0};
+    };
+
+    std::unique_ptr<ExpertSlotManager> expert_mgr;
+
+    std::vector<std::vector<SlotDev>> slot_dev; // [dynamic layer][slot]
+
+    // policy copy event id -> one or more HIP copy event ids (3 matrices/expert)
+    std::unordered_map<uint64_t, std::vector<uint64_t>> copy_events;
+
+    bool expert_cache_enabled = false;
+
+    bool expert_gpu_ok = false;
+
+    bool async_prefetch = true;
+
+    int slots_per_layer_cfg = kQwen4DefaultSlotsPerLayer;
+
+    // Recency fallback predictor (only used when no sidecar/RPC prediction).
+    //
+    // It is deliberately a *forecast driver*, not a cache policy: the
+    // ExpertSlotManager still owns admission/eviction.  For token t it returns
+    // a candidate set for t+1 = the current experts (persistence) followed by
+    // the most-recently-used experts not in current, up to prefetch_k.  A real
+    // one-token-ahead CPU sidecar replaces this via set_expert_prediction().
+    struct RecencyPredictor {
+        int pred_k = 16; // forecast candidate count (may exceed topk=8)
+        std::map<int, std::deque<uint16_t>> recent;
+        explicit RecencyPredictor(int k) : pred_k(k) {}
+        void observe(int layer, const std::vector<uint16_t> & cur) {
+            auto & dq = recent[layer];
+            std::deque<uint16_t> nd;
+            auto add = [&](uint16_t e) {
+                if (std::find(nd.begin(), nd.end(), e) == nd.end()) nd.push_back(e);
+            };
+            for (uint16_t e : cur) add(e);
+            for (uint16_t e : dq) add(e);
+            while (nd.size() > (size_t)kQwen4NumExperts) nd.pop_back();
+            dq.swap(nd);
+        }
+        // Update MRU with the just-revealed current set and forecast t+1.
+        std::vector<uint16_t> forecast_next(int layer,
+                                              const std::vector<uint16_t> & cur) {
+            observe(layer, cur);
+            std::vector<uint16_t> out;
+            auto push = [&](uint16_t e) {
+                if ((int)out.size() >= pred_k) return;
+                if (std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+            };
+            for (uint16_t e : cur) push(e); // persistence: current experts first
+            for (uint16_t e : recent[layer]) push(e);
+            return out;
+        }
+    };
+
+    std::unique_ptr<RecencyPredictor> predictor;
+
+    // One-shot prediction delivered by the external CPU async sidecar / RPC
+    // host for the next forward step (keyed by dynamic layer).
+    ExpertPredictionMap external_prediction_;
+
+    bool external_active_ = false;
+
+    // Optional static prediction file (SI_EXPERT_PREDICT_FILE), re-applied
+    // every step as a sidecar stand-in for tests / offline RPC replay.
+    ExpertPredictionMap file_prediction_;
+
+    uint64_t expert_tokens_seen = 0;
+
+    std::string predictor_source_ = "recency";
+
+    // Cumulative counters across all steps (the manager only keeps the last
+    // step report plus the prefetch-completion total).
+    uint64_t cum_overlap = 0, cum_demand_hits = 0, cum_demand_loads = 0;
+
+    uint64_t cum_prefetch_hits = 0, cum_prefetch_loads = 0, cum_prefetch_dropped = 0;
+
+    uint64_t cum_evictions = 0, cum_evicted_next = 0, cum_inflight_waits = 0;
+
+// Parse the simple sidecar prediction text format:
+    //   <layer>[:]<e1>,<e2>,...   (one line per layer; '#' comments)
+static ExpertPredictionMap parse_prediction_file (const std::string & path) ;
+
+
+void dump_i32 (const std::string & name, int il, const int * data, size_t n) ;
+
+
+void dump (const std::string & name, int il, const float * data, size_t n) ;
+
+
+Impl (const GgufModel & m, const Tokenizer & t, int n_threads, bool vb, bool gpu_requested,
+         EngineRuntime * rt = nullptr) ;
+
+
+~Impl () ;
+
+
+void init_gpu () ;
+
+// ---- Dynamic expert slot cache wiring (policy = ExpertSlotManager) ----
+void init_expert_cache () ;
+
+
+void configure_w4_chain () ;
+
+
+void * device_tensor (const Tensor & t) ;
+
+
+void ensure_moe_scratch () ;
+
+
+const Tensor * expert_tensor (int il, int j) const ;
+
+
+size_t expert_slice_bytes (const Tensor & t) const ;
+
+
+const uint8_t * expert_slice_host (const Tensor & t, int e) const ;
+
+
+void ensure_slot_device (int il, int si) ;
+
+// Execute the copy ops emitted by plan_layer; map policy events to HIP.
+void execute_expert_ops (int il, const std::vector<ExpertCopyOp> & ops) ;
+
+
+void wait_demand_events (const std::vector<uint64_t> & policy_events) ;
+
+// Poll copy-stream prefetch events and promote Loading -> Ready.
+void poll_prefetch_events () ;
+
+
+void begin_token_experts () ;
+
+
+void end_token_experts () ;
+
+// Resolve the per-layer one-token-ahead prediction for this plan call.
+const std::vector<uint16_t> * resolve_next_prediction (
+            int il, const std::vector<uint16_t> & current,
+            std::vector<uint16_t> & storage) ;
+
+// GPU GEMV for one resident expert slot; returns false on any failure.
+bool expert_slot_gemv (int il, int si, int j, const Tensor & t, int rows, int cols,
+                          const float * x, float * y) ;
+
+
+std::string expert_stats_json () const ;
+
+
+std::string qsa_stats_json () const ;
+
+
+std::string gpu_chain_stats_json () const ;
+
+
+void set_external_prediction (const ExpertPredictionMap & prediction) ;
+
+
+static const Tensor & need (const GgufModel & m, const std::string & name) ;
+
+
+void parse_config () ;
+
+
+void bind_weights () ;
+
+// Bind the single MTP block (blk.40) and its nextn.* projection/head.
+    // Structural mirror of the trunk non-recurrent (QSA) layer binding.
+void bind_mtp () ;
+
+
+void reset_state () ;
+
+
+void matvec_raw (const uint8_t * base, GgufType type, uint64_t cols, uint64_t rows,
+                    const float * x, float * y) const ;
+
+
+void matvec (const Tensor & t, const float * x, float * y) const ;
+
+
+const uint8_t * expert_ptr (const Tensor & t, int e) const ;
+
+
+void hc_mix_w3 (const std::vector<float> & res, const HcW & w,
+                   std::vector<float> & inject) ;
+
+// Hyper-connection mix. If down_inject is provided, its last hc rows yield inject[hc];
+    // otherwise down is the plain [hc*hidden, hc_lr] matrix and inject is left at zero.
+void hc_mix (const std::vector<float> & res, const HcW & w, std::vector<float> & inject,
+                const char * tag, int il) ;
+
+
+void hc_combine_w3 (std::vector<float> & res, const std::vector<float> & block,
+                       const std::vector<float> & inject) ;
+
+
+void hc_combine (std::vector<float> & res, const std::vector<float> & block,
+                    const std::vector<float> & inject) ;
+
+
+void compute_ple_emb (int token_id, std::vector<float> & emb) ;
+
+
+void apply_ple_w3 (std::vector<float> & res, const std::vector<float> & emb) ;
+
+
+void apply_ple (std::vector<float> & res, const std::vector<float> & emb) ;
+
+
+void ensure_gdn_device_temps (const GdnDims & d, GdnDeviceState & gd) ;
+
+
+std::vector<float> gdn_forward_w3 (const LayerW & L, int il,
+                                       const std::vector<float> & qkvz_host,
+                                       const std::vector<float> & ba_host) ;
+
+
+void sync_gdn_device_from_host (int il) ;
+
+
+std::vector<float> gdn_forward (const LayerW & L, int il) ;
+
+
+void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
+                                  int idx_dim, int idx_heads, QsaDeviceState & qd) ;
+
+
+std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il,
+                                       const std::vector<float> & qpacked,
+                                       const std::vector<float> & kcur,
+                                       const std::vector<float> & vcur) ;
+
+
+std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il) ;
+
+    struct W3Route {
+        std::vector<int> experts;
+        std::vector<float> weights;
+        std::vector<float> probs;
+    };
+
+
+W3Route moe_route_w3 (const LayerW & L) ;
+
+
+std::vector<float> run_w3_shared_expert (const LayerW & L,
+                                            const std::vector<float> & routed) ;
+
+
+std::vector<float> run_w4_routed_experts (
+            const LayerW & L, int il, const std::vector<int> & experts,
+            const std::vector<float> & weights, const std::vector<float> & probs) ;
+
+
+std::vector<float> moe_forward (const LayerW & L, int il) ;
+
+
+const std::vector<float> & forward (int token_id) ;
+
+    // Complete rollback surface for the authoritative target. Expert slot cache
+    // / GPU copy events are intentionally NOT snapshotted: they are a rebuildable
+    // residency layer and are numerically transparent (CPU fallback equals slot
+    // GEMV), so rolling back token state must not invalidate slot bookkeeping.
+    struct TargetSnapshot {
+        std::vector<GdnState> gdn;
+        std::vector<QsaState> qsa;
+        std::vector<float> ple_hist;
+        std::vector<int> history;
+        std::vector<float> logits;
+        int pos = 0;
+        std::vector<std::vector<float>> res_hist;
+    };
+
+
+TargetSnapshot snapshot_target () const ;
+
+
+void restore_target (const TargetSnapshot & s) ;
+
+// One blk.40 MTP step. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
+    // the trunk post-layer residual for the boundary call, or the previous MTP
+    // h_next residual for autoregressive draft calls. Returns draft logits.
+const std::vector<float> & mtp_run (int token_id, const std::vector<float> & h_in) ;
+
+// Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
+    // speculative suffix on rollback; replays missing prefix positions using the
+    // stored trunk residuals (the graph_mtp "prefill with target h" semantics).
+uint64_t mtp_seed_to (int target_len) ;
+
+
+std::vector<int> generate_greedy_mtp (const std::vector<int> & prompt_ids,
+                                         int max_tokens, int D, MtpStats * st) ;
+
+    std::vector<float> cur_;
+
+    std::vector<float> mixed_;
+
+}; // struct Qwen4Engine::Impl
+
+} // namespace si

@@ -14,19 +14,19 @@
 // Threading: Clevis may invoke concurrently (manifest concurrency=2); the
 // engine is single-threaded, so every call is serialized by a mutex.
 //
-// The Clevis C++ SDK generator only emits types/Transport/ServerHandler; the
-// ABI v6 descriptor + bincode runtime comes from the shared header
-// plugins/common/cpp/clevis_cpp_abi.hpp (the replaceable unified entry
-// template).
+// The ABI v6 descriptor + bincode runtime is the canonical Clevis C++ plugin
+// runtime, vendored verbatim from
+// clevis-codegen/templates/clevis_plugin.hpp (HostApi v11-only, Option tags
+// encoded as one u8).  Do not hand-edit plugins/common/cpp/clevis_plugin.hpp;
+// regenerate it with `clevis sdk generate --lang cpp`.
 
 #include "shallow_infra_qwen4_core.hpp"
 
-#include "../../common/cpp/clevis_cpp_abi.hpp"
+#include "../../common/cpp/clevis_plugin.hpp"
+#include "engine_runtime.hpp"
 #include "gguf.hpp"
 #include "qwen4.hpp"
 #include "tokenizer.hpp"
-
-#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -42,9 +42,16 @@
 #include <vector>
 
 namespace sdk = clevis::sdk::shallow_infra_qwen4_core;
-namespace abi = clevis::cppabi;
 
 namespace {
+
+// Builds the canonical v11 RpcFailure (the runtime encodes RpcResponse.error
+// as Option<RpcError> with a one-byte u8 Some/None tag).
+clevis::plugin::RpcFailure rpc_fail(const std::string& code,
+                                   const std::string& message) {
+  return clevis::plugin::RpcFailure(
+      clevis::plugin::RpcError(code, message));
+}
 
 constexpr const char* kDefaultModelDir =
     "/home/wpp/models/Qwen4-35B-A3B-UD-Q4_K_XL";
@@ -230,18 +237,20 @@ int argmax_logits(const std::vector<float>& v) {
 
 }  // namespace
 
-class Qwen4CoreHandler final : public sdk::ServerHandler {
+class Qwen4CoreHandler final : public clevis::plugin::Plugin {
  public:
-  static Qwen4CoreHandler* create(const std::string& config) {
-    return new Qwen4CoreHandler(config);
-  }
+  // Constructed by the canonical CLEVIS_PLUGIN_ENTRY macro.
+  Qwen4CoreHandler(clevis::plugin::HostContext host,
+                   const std::vector<uint8_t>& config)
+      : clevis::plugin::Plugin(std::move(host)),
+        config_(config.begin(), config.end()) {}
 
   std::vector<uint8_t> handle(const std::string& service,
                               const std::string& method,
                               const std::vector<uint8_t>& payload) override {
     std::lock_guard<std::mutex> lock(mu_);
     if (service != sdk::PROVIDE_SHALLOW_INFRA_QWEN4_CORE_PATH)
-      throw abi::RpcFailure("NOT_FOUND", "unknown service path: " + service);
+      throw rpc_fail("NOT_FOUND", "unknown service path: " + service);
 
     const std::string text(payload.begin(), payload.end());
 
@@ -274,13 +283,11 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
     if (method == "nexus_map_detach") return json_bytes(nexus_detach_json());
     if (method == "upload_complete") return json_bytes(upload_complete_json(text));
 
-    throw abi::RpcFailure("NOT_FOUND",
+    throw rpc_fail("NOT_FOUND",
                            "unknown qwen4-core method: " + method);
   }
 
  private:
-  explicit Qwen4CoreHandler(std::string config) : config_(std::move(config)) {}
-
   static std::vector<uint8_t> json_bytes(const std::string& s) {
     return std::vector<uint8_t>(s.begin(), s.end());
   }
@@ -324,8 +331,35 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
     shards_ = discover_shards(model_dir);
     model_ = std::make_unique<si::GgufModel>(shards_);
     tok_ = std::make_unique<si::Tokenizer>(*model_);
-    engine_ = std::make_unique<si::Qwen4Engine>(*model_, *tok_, threads,
-                                                /*verbose=*/false, use_gpu);
+
+    if (use_gpu) {
+      const std::string spec_path =
+          si::EngineRuntime::resolveSpecPath(model_dir, "", model_.get());
+      si::ModelSpec spec;
+      std::string spec_err;
+      if (spec_path.empty() || !si::EngineRuntime::loadSpecFile(spec_path, spec, &spec_err)) {
+        throw std::runtime_error("failed to load GPU ModelSpec: " + spec_err);
+      }
+      si::EngineRuntimeOptions ropts;
+      ropts.spec_path = spec_path;
+      ropts.static_weights_bytes = si::EngineRuntime::scanStaticWeightBytes(*model_, &spec);
+      si::EngineRuntime::scanExpertQuantTypes(
+          *model_, spec.n_layers, &ropts.expert_w_type,
+          &ropts.expert_down_w_type, &ropts.expert_gate_types_by_layer,
+          &ropts.expert_down_types_by_layer);
+      if (ropts.expert_w_type > 0 && ropts.expert_down_w_type == 0)
+        ropts.expert_down_w_type = ropts.expert_w_type;
+      ropts.verbose = false;
+      runtime_ = std::make_unique<si::EngineRuntime>();
+      std::string runtime_err;
+      if (!runtime_->initialize(spec, ropts, &runtime_err)) {
+        throw std::runtime_error("EngineRuntime init failed: " + runtime_err);
+      }
+    }
+
+    engine_ = std::make_unique<si::Qwen4Engine>(
+        *model_, *tok_, threads, /*verbose=*/false, use_gpu,
+        use_gpu ? runtime_.get() : nullptr);
     load_ms_ = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - t0)
                    .count();
@@ -354,51 +388,45 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
   }
 
   std::string hip_info_json() {
-    int count = 0;
-    hipError_t rc = hipGetDeviceCount(&count);
-    if (rc != hipSuccess || count <= 0) {
-      return "{\"ok\":false,\"code\":\"HIP_UNAVAILABLE\",\"hip_error\":\"" +
-             json_escape(rc == hipSuccess ? "no devices"
-                                          : hipGetErrorString(rc)) +
-             "\"}";
-    }
-    hipDeviceProp_t prop{};
-    rc = hipGetDeviceProperties(&prop, 0);
-    if (rc != hipSuccess) {
-      return "{\"ok\":false,\"code\":\"HIP_PROPS_FAILED\",\"hip_error\":\"" +
-             json_escape(hipGetErrorString(rc)) + "\"}";
-    }
-    int runtime_ver = 0;
-    (void)hipRuntimeGetVersion(&runtime_ver);
-    std::ostringstream o;
-    o << "{\"ok\":true,\"device_count\":" << count << ",\"device\":0,"
-      << "\"device_name\":\"" << json_escape(prop.name) << "\","
-      << "\"gcn_arch\":\"" << json_escape(prop.gcnArchName) << "\","
-      << "\"warp_size\":" << prop.warpSize << ",\"cu_count\":"
-      << prop.multiProcessorCount << ",\"hbm_total_bytes\":"
-      << prop.totalGlobalMem << ",\"hip_runtime_version\":" << runtime_ver
-      << ",\"engine_loaded\":" << (loaded_ ? "true" : "false") << "}";
-    return o.str();
+    // Device discovery/query goes through the frozen memory C ABI.  The plugin
+    // remains a host-side control-plane translation unit.
+    return "{\"ok\":true,\"device\":0," +
+           si::EngineRuntime::backendInfoJson() +
+           ",\"engine_loaded\":" + (loaded_ ? "true" : "false") + "}";
   }
 
   std::string state_json() {
     if (!loaded_)
       return "{\"ok\":true,\"loaded\":false,\"seq_len\":0,"
              "\"note\":\"call begin_step or step to load the engine\"}";
-    return "{\"ok\":true,\"loaded\":true,\"model_dir\":\"" +
+    std::string js = "{\"ok\":true,\"loaded\":true,\"model_dir\":\"" +
            json_escape(model_dir_) + "\",\"seq_len\":" +
            std::to_string(engine_->seq_len()) +
            ",\"load_ms\":" + std::to_string(load_ms_) +
            ",\"expert\":" + engine_->expert_stats_json() +
-           ",\"qsa\":" + engine_->qsa_stats_json() + "}";
+           ",\"qsa\":" + engine_->qsa_stats_json();
+    if (runtime_) js += ",\"runtime\":" + runtime_->statsJson();
+    js += "}";
+    return js;
   }
 
   std::string kv_json() {
     const int seq = loaded_ ? engine_->seq_len() : 0;
+    int trunk_layers = 0, mtp_layers = 0, qsa_layers = 0;
+    std::string layout_note =
+        "in-engine per-layer KV cache + GDN conv/ssm state + QSA indexer key cache";
+    if (runtime_) {
+      const auto& spec = runtime_->spec();
+      trunk_layers = spec.n_layers;
+      mtp_layers = spec.mtp.enabled ? spec.mtp.n_blocks : 0;
+      qsa_layers = spec.count_kind(si::LayerKind::Attention);
+      layout_note += " (top_k=" + std::to_string(spec.attention.indexer_top_k) + ")";
+    }
     return "{\"ok\":true,\"seq_len\":" + std::to_string(seq) +
-           ",\"trunk_layers\":40,\"mtp_layers\":1,\"qsa_layers\":10"
-           ",\"kv_layout\":\"in-engine per-layer KV cache + GDN conv/ssm "
-           "state + QSA indexer key cache (pool=4, top_k=2048)\","
+           ",\"trunk_layers\":" + std::to_string(trunk_layers) +
+           ",\"mtp_layers\":" + std::to_string(mtp_layers) +
+           ",\"qsa_layers\":" + std::to_string(qsa_layers) +
+           ",\"kv_layout\":\"" + json_escape(layout_note) + "\","
            "\"nexus_map\":false,\"external_shm\":false,"
            "\"note\":\"KV/GDN/SSM/PLE state is resident in the engine process "
            "in this build; the Rust plugin's NexusDB shared-memory map "
@@ -442,18 +470,23 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
 
     // Single-token forward mode.
     if (!json_has(payload, "token_id"))
-      throw abi::RpcFailure("BAD_REQUEST",
+      throw rpc_fail("BAD_REQUEST",
                             "step requires token_id, or prompt/ids for generation");
     const int token_id = static_cast<int>(json_int(payload, "token_id", -1));
-    if (token_id < 0) throw abi::RpcFailure("BAD_REQUEST", "invalid token_id");
+    if (token_id < 0) throw rpc_fail("BAD_REQUEST", "invalid token_id");
     const std::vector<float>& logits = engine_->forward(token_id);
     const int next = argmax_logits(logits);
-    return "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" +
-           std::to_string(token_id) + ",\"next_token\":" + std::to_string(next) +
-           ",\"next_text\":\"" + json_escape(tok_->token_text(next)) +
-           "\",\"seq_len\":" + std::to_string(engine_->seq_len()) +
-           ",\"expert\":" + engine_->expert_stats_json() +
-           ",\"qsa\":" + engine_->qsa_stats_json() + "}";
+    std::ostringstream o;
+    o << "{\"ok\":true,\"mode\":\"forward\",\"token_id\":" << token_id
+      << ",\"next_token\":" << next
+      << ",\"next_text\":\"" << json_escape(tok_->token_text(next)) << "\""
+      << ",\"seq_len\":" << engine_->seq_len()
+      << ",\"expert\":" << engine_->expert_stats_json()
+      << ",\"qsa\":" << engine_->qsa_stats_json()
+      << ",\"gpu_chain\":" << engine_->gpu_chain_stats_json();
+    if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
+    o << "}";
+    return o.str();
   }
 
   std::string generate_json(const std::string& payload) {
@@ -461,11 +494,11 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
     if (prompt_ids.empty()) {
       const std::string prompt = json_string(payload, "prompt", "");
       if (prompt.empty())
-        throw abi::RpcFailure("BAD_REQUEST", "generate needs prompt or ids");
+        throw rpc_fail("BAD_REQUEST", "generate needs prompt or ids");
       prompt_ids = tok_->encode(prompt);
     }
     if (prompt_ids.empty())
-      throw abi::RpcFailure("BAD_REQUEST", "empty prompt after tokenization");
+      throw rpc_fail("BAD_REQUEST", "empty prompt after tokenization");
 
     long long max_tokens = json_int(payload, "max_tokens", 16);
     if (max_tokens <= 0) max_tokens = 16;
@@ -509,7 +542,10 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
       << ",\"elapsed_ms\":" << ms
       << ",\"ms_per_generated_token\":" << gen_ms
       << ",\"expert\":" << engine_->expert_stats_json()
-      << ",\"qsa\":" << engine_->qsa_stats_json() << "}";
+      << ",\"qsa\":" << engine_->qsa_stats_json()
+      << ",\"gpu_chain\":" << engine_->gpu_chain_stats_json();
+    if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
+    o << "}";
     return o.str();
   }
 
@@ -518,11 +554,15 @@ class Qwen4CoreHandler final : public sdk::ServerHandler {
   std::string model_dir_;
   double load_ms_ = 0.0;
   std::vector<std::string> shards_;
+  // Declared before model/tokenizer/engine so those objects are destroyed
+  // before the VramManager/GpuHandle owned by the runtime.
+  std::unique_ptr<si::EngineRuntime> runtime_;
   std::unique_ptr<si::GgufModel> model_;
   std::unique_ptr<si::Tokenizer> tok_;
   std::unique_ptr<si::Qwen4Engine> engine_;
   std::mutex mu_;
 };
 
-CLEVIS_CPP_PLUGIN_ENTRY(Qwen4CoreHandler, sdk::PLUGIN_ID, sdk::PLUGIN_VERSION,
-                        sdk::INTERFACE_HASH, sdk::STATE_SCHEMA)
+CLEVIS_PLUGIN_ENTRY(Qwen4CoreHandler, sdk::PLUGIN_ID, sdk::PLUGIN_VERSION,
+                    sdk::INTERFACE_HASH, sdk::STATE_SCHEMA,
+                    clevis::plugin::CAP_SYNC)
