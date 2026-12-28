@@ -15,6 +15,7 @@
 // weights use the exact GGML/GGUF block layout used by the Qwen4 GGUF.
 
 #include <hip/hip_runtime.h>
+#include "mi50_card_api.h"
 
 #include <algorithm>
 #include <cmath>
@@ -136,20 +137,21 @@ bool check_gfx906(std::string& error) {
         error = "no HIP device found";
         return false;
     }
-    hipDeviceProp_t prop{};
-    err = hipGetDeviceProperties(&prop, 0);
+    const int card_index = si_hip_gfx906_device_index();
+    err = hipSetDevice(card_index);
     if (err != hipSuccess) {
-        error = "hipGetDeviceProperties failed: " + hip_error_string(err);
+        error = "hipSetDevice(" + std::to_string(card_index) + ") failed: " + hip_error_string(err);
+        return false;
+    }
+    hipDeviceProp_t prop{};
+    err = hipGetDeviceProperties(&prop, card_index);
+    if (err != hipSuccess) {
+        error = "hipGetDeviceProperties(" + std::to_string(card_index) + ") failed: " + hip_error_string(err);
         return false;
     }
     if (prop.warpSize != 64 || std::strstr(prop.gcnArchName, "gfx906") == nullptr) {
         error = std::string("target must be gfx906 with warpSize=64, got ") + prop.gcnArchName +
                 " warpSize=" + std::to_string(prop.warpSize);
-        return false;
-    }
-    err = hipSetDevice(0);
-    if (err != hipSuccess) {
-        error = "hipSetDevice failed: " + hip_error_string(err);
         return false;
     }
     return true;
@@ -579,6 +581,7 @@ int launch_gemv(int kind, const void* w, const float* x, float* y, int rows, int
 
 extern "C" int si_hip_gfx906_rmsnorm_f32(
     const float* x, const float* weight, float* y, int rows, int n, float eps) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (x == nullptr || weight == nullptr || y == nullptr || rows <= 0 || n <= 0) {
         return -1001;
     }
@@ -589,6 +592,7 @@ extern "C" int si_hip_gfx906_rmsnorm_f32(
 
 extern "C" int si_hip_gfx906_swiglu_f32(
     const float* gate, const float* up, float* out, int n) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (gate == nullptr || up == nullptr || out == nullptr || n <= 0) {
         return -1001;
     }
@@ -600,21 +604,25 @@ extern "C" int si_hip_gfx906_swiglu_f32(
 
 extern "C" int si_hip_gfx906_gemv_q8_0_f32(
     const void* w, const float* x, float* y, int rows, int cols) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     return launch_gemv(0, w, x, y, rows, cols);
 }
 
 extern "C" int si_hip_gfx906_gemv_q4_K_f32(
     const void* w, const float* x, float* y, int rows, int cols) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     return launch_gemv(1, w, x, y, rows, cols);
 }
 
 extern "C" int si_hip_gfx906_gemv_q5_K_f32(
     const void* w, const float* x, float* y, int rows, int cols) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     return launch_gemv(2, w, x, y, rows, cols);
 }
 
 extern "C" int si_hip_gfx906_gemv_q6_K_f32(
     const void* w, const float* x, float* y, int rows, int cols) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     return launch_gemv(3, w, x, y, rows, cols);
 }
 
@@ -630,6 +638,7 @@ extern "C" int si_hip_gfx906_gemv_grouped_q8_0_f32(
     int cols,
     int n_experts,
     size_t slot_stride_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (weight_slots == nullptr || slot_map == nullptr || assignments == nullptr || x == nullptr || y == nullptr ||
         n_tokens <= 0 || top_k <= 0 || rows <= 0 || cols <= 0 || cols % 32 != 0 || n_experts <= 0) {
         return -1001;
@@ -659,6 +668,7 @@ extern "C" int si_hip_gfx906_grouped_q8_0_on_stream(
     int cols,
     int n_experts,
     size_t slot_stride_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream_handle == nullptr || weight_slots == nullptr || slot_map == nullptr || assignments == nullptr ||
         x == nullptr || y == nullptr || n_tokens <= 0 || top_k <= 0 || rows <= 0 || cols <= 0 || cols % 32 != 0 ||
         n_experts <= 0) {
@@ -685,6 +695,7 @@ extern "C" int si_hip_gfx906_gdn_step_f32(
     float* out,
     int n_v_heads,
     int n_k_heads) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr || state == nullptr ||
         out == nullptr || n_v_heads <= 0 || n_k_heads <= 0) {
         return -1001;
@@ -947,6 +958,7 @@ std::string kind_name(int kind) {
 }  // namespace
 
 extern "C" int si_hip_gfx906_microbench_json(const char* payload, char* out, size_t cap) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     (void)payload;
     std::string error;
     if (!check_gfx906(error)) {
@@ -956,7 +968,7 @@ extern "C" int si_hip_gfx906_microbench_json(const char* payload, char* out, siz
     }
 
     hipDeviceProp_t prop{};
-    hipGetDeviceProperties(&prop, 0);
+    hipGetDeviceProperties(&prop, si_hip_gfx906_device_index());
     const int iters = 50;
     const int gemv_rows = 2048;
     const int gemv_cols = 2048;

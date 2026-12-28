@@ -8,6 +8,7 @@
 // All dims are runtime arguments; there are no model constants here.
 // Oracle semantics: engine/qsa_indexer.hpp (read-only reference).
 #include "gfx906_qsa_indexer_abi.h"
+#include "mi50_card_api.h"
 
 #include "gfx906_qsa_device_common.cuh"
 
@@ -393,6 +394,7 @@ extern "C" int si_hip_gfx906_qsa_idx_append_pool(
     void * stream, const float * raw_new, float * raw_cache, float * pools,
     int M, int pos0, int cap_cells, int cap_pools, int idx_dim, int kpool,
     const float * norm_w, int rope_dim, float rope_base, float eps) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!raw_new || !raw_cache || !pools || M <= 0 || pos0 < 0 || cap_cells <= 0 ||
         cap_pools <= 0 || idx_dim <= 0 || kpool <= 0 || eps <= 0.0f || rope_base <= 0.0f) {
         return SI_QSA_ERR_ARG;
@@ -430,6 +432,7 @@ extern "C" int si_hip_gfx906_qsa_idx_prepare_q(
     void * stream, const float * q_in, float * q_out, int M, int pos0,
     int n_heads, int idx_dim, const float * norm_w, int rope_dim,
     float rope_base, float eps) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!q_in || !q_out || M <= 0 || pos0 < 0 || n_heads <= 0 || idx_dim <= 0 ||
         eps <= 0.0f || rope_base <= 0.0f) {
         return SI_QSA_ERR_ARG;
@@ -453,6 +456,7 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     int n_heads, int idx_dim, int kpool, int top_k_cells, int n_pool_stride,
     int pools_stride, int cells_stride, int dense_mode, float scale,
     int32_t * err_code_dev) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!q || !pools || !scores_out || !sel_pools_out || !pools_count_out ||
         !cells_out || !cells_count_out || M <= 0 || pos0 < 0 || n_heads <= 0 ||
         idx_dim <= 0 || kpool <= 0 || top_k_cells <= 0 || n_pool_stride <= 0 ||
@@ -491,6 +495,7 @@ __global__ void idx_stats_zero_kernel(int64_t * stats) {
 }
 
 extern "C" int si_hip_gfx906_qsa_idx_stats_zero(void * stream, int64_t * stats_dev) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!stats_dev) return SI_QSA_ERR_ARG;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     idx_stats_zero_kernel<<<1, 3, 0, s>>>(stats_dev);
@@ -501,6 +506,7 @@ extern "C" int si_hip_gfx906_qsa_idx_stats_zero(void * stream, int64_t * stats_d
 extern "C" int si_hip_gfx906_qsa_idx_dense_cells(
     void * stream, int32_t * cells_out, int32_t * cells_count_out,
     int64_t * stats_dev, int M, int pos0, int cells_stride, int cap_cells) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!cells_out || !cells_count_out || M <= 0 || pos0 < 0 || cells_stride <= 0) {
         return SI_QSA_ERR_ARG;
     }

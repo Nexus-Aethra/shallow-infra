@@ -1,4 +1,5 @@
 #include "gfx906_ple_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
 
 #include <hip/hip_runtime.h>
@@ -65,6 +66,7 @@ int launch_error(hipError_t err) {
 extern "C" int si_hip_gfx906_ple_gate_f32(
     void * stream, const float * key, const float * qnorm, const float * value,
     float * gated, float * gate_vals, int hc, int hidden) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!key || !qnorm || !value || !gated || hc <= 0 || hidden <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     ple_gate_f32_kernel<<<hc, w3::kBlockThreads, 0, s>>>(
@@ -76,6 +78,7 @@ extern "C" int si_hip_gfx906_ple_conv_residual_f32(
     void * stream, const float * xnorm, const float * gated,
     const float * conv_w, float * hist, float * res, float * conv_out,
     int hc_dim, int conv_k, int ngram, int hist_len) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!xnorm || !gated || !conv_w || !hist || !res || hc_dim <= 0 ||
         conv_k <= 1 || ngram <= 0 || hist_len != (conv_k - 1) * ngram) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);

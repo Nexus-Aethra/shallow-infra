@@ -14,6 +14,7 @@
 // or device synchronization is performed.
 
 #include "gfx906_gemm_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_quant_common.h"
 #include "gfx906_memory_abi.h"
 
@@ -169,6 +170,7 @@ extern "C" int si_hip_gfx906_qgemv_on_stream(
     void * stream_handle, int w_type,
     const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, size_t row_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream_handle == nullptr || w_dev == nullptr || x_dev == nullptr || y_dev == nullptr)
         return -1001;
     const int kind = kind_from_wtype(w_type);
@@ -181,6 +183,7 @@ extern "C" int si_hip_gfx906_qgemm_on_stream(
     void * stream_handle, int w_type,
     const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, int m, size_t row_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream_handle == nullptr || w_dev == nullptr || x_dev == nullptr || y_dev == nullptr)
         return -1001;
     const int kind = kind_from_wtype(w_type);
@@ -194,6 +197,7 @@ extern "C" int si_hip_gfx906_qgemm_on_stream(
 }
 
 extern "C" int si_hip_gfx906_device_meminfo(size_t * free_bytes, size_t * total_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (free_bytes == nullptr || total_bytes == nullptr) return -1001;
     // Read-only query forwarded to the single physical-layer implementation
     // (gfx906_memory.cpp); this kernel translation unit never calls the

@@ -63,11 +63,18 @@ int main(int argc, char ** argv) {
     auto abi = sym<unsigned int (*)()>(backend, "si_mi50_card_abi_version");
     auto cfg = sym<int (*)(const char *)>(backend, "si_mi50_card_configure");
     auto ident = sym<const char * (*)()>(backend, "si_mi50_card_identity_json");
+    auto dev_idx = sym<int (*)()>(backend, "si_hip_gfx906_device_index");
+    auto apply_dev = sym<int (*)()>(backend, "si_hip_gfx906_apply_device");
     auto mem_alloc = sym<void *>(backend, "si_hip_gfx906_mem_alloc");
     check(abi && abi() == 1u, "MI50 backend card ABI v1");
-    check(cfg && cfg("card=0") == 0, "MI50 backend accepts card=0 config");
-    check(ident && std::string(ident()).find("\"card_index\":0") != std::string::npos,
-          "MI50 backend reports card identity");
+    check(cfg && cfg("card=1") == 0, "MI50 backend accepts card=1 config");
+    check(cfg && cfg("") == 0 && dev_idx && dev_idx() == 1,
+          "empty config preserves per-card binding");
+    check(cfg && cfg("card=0") != 0 && dev_idx && dev_idx() == 1,
+          "conflicting per-card config is rejected (one card per process)");
+    check(ident && std::string(ident()).find("\"card_index\":1") != std::string::npos,
+          "MI50 backend reports bound card identity");
+    check(apply_dev != nullptr, "MI50 backend exposes per-thread device apply");
     check(mem_alloc != nullptr, "MI50 backend owns raw device ABI");
     check(sym<void *>(backend, "MemoryInstance") == nullptr &&
               sym<void *>(backend, "VramManager") == nullptr &&

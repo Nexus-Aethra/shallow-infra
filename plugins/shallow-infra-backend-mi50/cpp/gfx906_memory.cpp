@@ -58,12 +58,16 @@ int si_hip_gfx906_device_index(void) {
     return g_device_index.load(std::memory_order_relaxed);
 }
 
+int si_hip_gfx906_apply_device(void) {
+    return apply_device();
+}
+
 // ---------------------------------------------------------------------------
 // Physical HBM
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_mem_alloc(void ** out_ptr, size_t bytes) {
-    if (apply_device() != 0) return -1;
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (out_ptr == nullptr || bytes == 0) return -1;
     void * ptr = nullptr;
     const hipError_t err = hipMalloc(&ptr, bytes);
@@ -73,12 +77,13 @@ int si_hip_gfx906_mem_alloc(void ** out_ptr, size_t bytes) {
 }
 
 int si_hip_gfx906_mem_free(void * ptr, size_t /*bytes*/) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (ptr == nullptr) return 0;
     return hip_rc(hipFree(ptr));
 }
 
 int si_hip_gfx906_mem_info(size_t * free_bytes, size_t * total_bytes) {
-    if (apply_device() != 0) return -1;
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (free_bytes == nullptr || total_bytes == nullptr) return -1;
     size_t fb = 0, tb = 0;
     const hipError_t err = hipMemGetInfo(&fb, &tb);
@@ -94,6 +99,7 @@ int si_hip_gfx906_mem_info(size_t * free_bytes, size_t * total_bytes) {
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_mem_host_alloc(void ** out_ptr, size_t bytes, int pinned) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (out_ptr == nullptr || bytes == 0) return -1;
     (void)pinned;
     void * ptr = nullptr;
@@ -104,6 +110,7 @@ int si_hip_gfx906_mem_host_alloc(void ** out_ptr, size_t bytes, int pinned) {
 }
 
 int si_hip_gfx906_mem_host_free(void * ptr, size_t /*bytes*/) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (ptr == nullptr) return 0;
     return hip_rc(hipHostFree(ptr));
 }
@@ -114,6 +121,7 @@ int si_hip_gfx906_mem_host_free(void * ptr, size_t /*bytes*/) {
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_mem_h2d(void * dst_dev, const void * src_host, size_t bytes, void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (dst_dev == nullptr || src_host == nullptr || bytes == 0) return -1;
     if (stream == nullptr)
         return hip_rc(hipMemcpy(dst_dev, src_host, bytes, hipMemcpyHostToDevice));
@@ -122,6 +130,7 @@ int si_hip_gfx906_mem_h2d(void * dst_dev, const void * src_host, size_t bytes, v
 }
 
 int si_hip_gfx906_mem_d2h(void * dst_host, const void * src_dev, size_t bytes, void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (dst_host == nullptr || src_dev == nullptr || bytes == 0) return -1;
     if (stream == nullptr)
         return hip_rc(hipMemcpy(dst_host, src_dev, bytes, hipMemcpyDeviceToHost));
@@ -130,6 +139,7 @@ int si_hip_gfx906_mem_d2h(void * dst_host, const void * src_dev, size_t bytes, v
 }
 
 int si_hip_gfx906_mem_d2d(void * dst_dev, const void * src_dev, size_t bytes, void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (dst_dev == nullptr || src_dev == nullptr || bytes == 0) return -1;
     if (stream == nullptr)
         return hip_rc(hipMemcpy(dst_dev, src_dev, bytes, hipMemcpyDeviceToDevice));
@@ -138,6 +148,7 @@ int si_hip_gfx906_mem_d2d(void * dst_dev, const void * src_dev, size_t bytes, vo
 }
 
 int si_hip_gfx906_mem_memset(void * dst_dev, int value, size_t bytes, void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (dst_dev == nullptr || bytes == 0) return -1;
     if (stream == nullptr)
         return hip_rc(hipMemset(dst_dev, value, bytes));
@@ -149,7 +160,7 @@ int si_hip_gfx906_mem_memset(void * dst_dev, int value, size_t bytes, void * str
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_stream_create(void ** out_stream, int non_blocking) {
-    if (apply_device() != 0) return -1;
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (out_stream == nullptr) return -1;
     hipStream_t s = nullptr;
     const unsigned flags = non_blocking ? hipStreamNonBlocking : hipStreamDefault;
@@ -160,21 +171,25 @@ int si_hip_gfx906_stream_create(void ** out_stream, int non_blocking) {
 }
 
 int si_hip_gfx906_stream_destroy(void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream == nullptr) return 0;
     return hip_rc(hipStreamDestroy(as_stream(stream)));
 }
 
 int si_hip_gfx906_stream_sync(void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream == nullptr) return hip_rc(hipDeviceSynchronize());
     return hip_rc(hipStreamSynchronize(as_stream(stream)));
 }
 
 int si_hip_gfx906_stream_wait_event(void * stream, void * event) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream == nullptr || event == nullptr) return -1;
     return hip_rc(hipStreamWaitEvent(as_stream(stream), as_event(event), 0));
 }
 
 int si_hip_gfx906_device_sync(void) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     return hip_rc(hipDeviceSynchronize());
 }
 
@@ -183,7 +198,7 @@ int si_hip_gfx906_device_sync(void) {
 // ---------------------------------------------------------------------------
 
 int si_hip_gfx906_event_create(void ** out_event, int blocking_sync) {
-    if (apply_device() != 0) return -1;
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (out_event == nullptr) return -1;
     unsigned flags = hipEventDisableTiming;
     if (blocking_sync) flags |= hipEventBlockingSync;
@@ -195,21 +210,25 @@ int si_hip_gfx906_event_create(void ** out_event, int blocking_sync) {
 }
 
 int si_hip_gfx906_event_destroy(void * event) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (event == nullptr) return 0;
     return hip_rc(hipEventDestroy(as_event(event)));
 }
 
 int si_hip_gfx906_event_record(void * event, void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (event == nullptr) return -1;
     return hip_rc(hipEventRecord(as_event(event), as_stream(stream)));
 }
 
 int si_hip_gfx906_event_wait(void * event, void * stream) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (event == nullptr || stream == nullptr) return -1;
     return hip_rc(hipStreamWaitEvent(as_stream(stream), as_event(event), 0));
 }
 
 int si_hip_gfx906_event_query(void * event) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (event == nullptr) return -1;
     const hipError_t err = hipEventQuery(as_event(event));
     if (err == hipSuccess) return 1;
@@ -218,6 +237,7 @@ int si_hip_gfx906_event_query(void * event) {
 }
 
 int si_hip_gfx906_event_sync(void * event) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (event == nullptr) return -1;
     return hip_rc(hipEventSynchronize(as_event(event)));
 }

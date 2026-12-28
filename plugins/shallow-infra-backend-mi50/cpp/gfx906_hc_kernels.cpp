@@ -1,4 +1,5 @@
 #include "gfx906_hc_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
 
 #include <hip/hip_runtime.h>
@@ -51,6 +52,7 @@ int launch_error(hipError_t err) {
 extern "C" int si_hip_gfx906_hc_prepare_f32(
     void * stream, const float * li, float * lo, float * inject,
     int low_rank, int hc, float inv_hc, int has_inject) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!li || !lo || low_rank <= 0 || hc <= 0 || inv_hc <= 0.0f ||
         (has_inject && !inject)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -64,6 +66,7 @@ extern "C" int si_hip_gfx906_hc_prepare_f32(
 extern "C" int si_hip_gfx906_hc_mix_f32(
     void * stream, const float * xn, const float * gate, float * mixed,
     int hc, int hidden) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!xn || !gate || !mixed || hc <= 0 || hidden <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int blocks = (hidden + w3::kBlockThreads - 1) / w3::kBlockThreads;
@@ -74,6 +77,7 @@ extern "C" int si_hip_gfx906_hc_mix_f32(
 extern "C" int si_hip_gfx906_hc_combine_f32(
     void * stream, float * res, const float * block, const float * inject,
     int hc, int hidden) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!res || !block || !inject || hc <= 0 || hidden <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const size_t total = static_cast<size_t>(hc) * hidden;

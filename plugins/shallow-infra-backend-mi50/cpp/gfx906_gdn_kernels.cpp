@@ -1,4 +1,5 @@
 #include "gfx906_gdn_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
 
 #include <hip/hip_runtime.h>
@@ -104,6 +105,7 @@ int launch_error(hipError_t err) {
 extern "C" int si_hip_gfx906_gdn_gate_f32(
     void * stream, const float * ba, const float * dt_bias, const float * ssm_a,
     float * beta, float * decay, int rows, int n_v_heads, int ba_row_stride) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!ba || !dt_bias || !ssm_a || !beta || !decay || rows <= 0 || n_v_heads <= 0 ||
         ba_row_stride < 2 * n_v_heads) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -116,6 +118,7 @@ extern "C" int si_hip_gfx906_gdn_conv1d_silu_f32(
     void * stream, const float * x, int x_row_stride,
     const float * conv_w, float * hist, float * out, int out_row_stride,
     int T, int channels, int conv_k, int hist_len) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || !conv_w || !hist || !out || T <= 0 || channels <= 0 || conv_k <= 1 ||
         hist_len != conv_k - 1 || x_row_stride < channels || out_row_stride < channels)
         return -1001;
@@ -130,6 +133,7 @@ extern "C" int si_hip_gfx906_gdn_delta_f32(
     const float * beta, const float * decay, float * state, float * delta_out,
     int n_v_heads, int n_k_heads, int qk_dim, int v_dim,
     int state_rows, int state_cols, float attn_scale) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!q || !k || !v || !beta || !decay || !state || !delta_out ||
         n_v_heads <= 0 || n_k_heads <= 0 || qk_dim <= 0 || v_dim <= 0 ||
         state_rows != v_dim || state_cols != qk_dim || n_v_heads % n_k_heads != 0 ||
@@ -144,6 +148,7 @@ extern "C" int si_hip_gfx906_gdn_delta_f32(
 extern "C" int si_hip_gfx906_gdn_gated_rmsnorm_f32(
     void * stream, const float * delta, const float * z, const float * norm_w,
     float * y, int n_v_heads, int v_dim, float eps, int w_row_stride) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!delta || !z || !norm_w || !y || n_v_heads <= 0 || v_dim <= 0 || eps <= 0.0f ||
         (w_row_stride != 0 && w_row_stride < v_dim)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);

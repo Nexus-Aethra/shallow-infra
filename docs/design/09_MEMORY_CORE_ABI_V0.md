@@ -9,11 +9,16 @@
 >   `si_memory_instance_create` / `si_memory_instance_destroy`。
 > - 它们只能使用 engine **注入的句柄/函数表**，或直连共享库 C ABI 消费者符号（`si_memory_instance_get`
 >   解析到宿主同一 token 以及 `si_*` 操作）；生命周期（create/destroy）始终归 engine/宿主。
-> - 本仓库当前 `plugins/shallow-infra-qwen4-core` 是唯一静态内嵌 `engine/` 的 engine 插件；
->   `plugins/shallow-infra-backend-hip-gfx906` 是硬件算子后端插件，构建脚本不得链接/嵌入 memory 库实现或编译 `memory/src/*`（仅允许包含纯接口头如 `backend.hpp`）。
+> - 本仓库当前 `plugins/shallow-infra-engine` 是唯一 engine 插件（链接 `libshallow_infra_engine_core.so` 与唯一 memory 服务），
+>   `plugins/shallow-infra-model-qwen4` 是模型子插件，`plugins/shallow-infra-backend-mi50` 是每卡硬件算子子插件；
+>   后两者构建脚本不得链接/嵌入 memory 库实现或编译 `memory/src/*`（仅允许包含纯接口头如 `backend.hpp`）。
 >   跨 DSO 门禁 `test_cross_dso_host.c`（host/engine 角色）+ `test_cross_dso_plugin.c`（executor 角色）
 >   验证 host 第二次 create → `ALREADY_EXISTS`、插件 `get` 返回同一 token、插件只消费句柄、
 >   插件无 create/destroy 导入、无嵌入单例/全局注册表，且 backend/算子插件构建脚本不引用 memory。
+
+> 2026-12-28 更新：旧单体 `shallow-infra-qwen4-core` / `shallow-infra-backend-hip-gfx906` 已拆分为三插件
+> `shallow-infra-engine`（唯一 engine/memory owner）+ `shallow-infra-model-qwen4` + per-card `shallow-infra-backend-mi50`，
+> 详见 `docs/design/08_ENGINE_MODEL_BACKEND_PLUGIN_LAYOUT.md` §10；本文件中的旧路径均指历史实现。
 
 > **PR #6 范围边界（2026-12-28 用户澄清，最高优先）**
 > - **在范围内**：建立显式“显存↔内存互换接口”供 UlaCache/虚拟显存控制器调用：

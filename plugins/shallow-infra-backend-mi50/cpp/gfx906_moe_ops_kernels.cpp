@@ -1,4 +1,5 @@
 #include "gfx906_moe_ops_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
 
 #include <hip/hip_runtime.h>
@@ -113,6 +114,7 @@ int launch_error(hipError_t err) {
 
 extern "C" int si_hip_gfx906_moe_softmax_f32(
     void * stream, const float * logits, float * probs, int tokens, int n_experts) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!logits || !probs || tokens <= 0 || n_experts <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     moe_softmax_f32_kernel<<<tokens, w3::kBlockThreads, 0, s>>>(logits, probs, n_experts);
@@ -122,6 +124,7 @@ extern "C" int si_hip_gfx906_moe_softmax_f32(
 extern "C" int si_hip_gfx906_moe_topk_renorm_f32(
     void * stream, const float * probs, int32_t * topk_ids, float * topk_weights,
     int tokens, int n_experts, int top_k, float renorm_floor, int renorm) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!probs || !topk_ids || !topk_weights || tokens <= 0 || n_experts <= 0 ||
         top_k <= 0 || top_k > n_experts || renorm_floor <= 0.0f) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -133,6 +136,7 @@ extern "C" int si_hip_gfx906_moe_topk_renorm_f32(
 extern "C" int si_hip_gfx906_moe_shared_gate_f32(
     void * stream, const float * x, const float * gate_inp, float * shared_gate,
     int tokens, int hidden) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || !gate_inp || !shared_gate || tokens <= 0 || hidden <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     moe_shared_gate_f32_kernel<<<tokens, w3::kBlockThreads, 0, s>>>(
@@ -143,6 +147,7 @@ extern "C" int si_hip_gfx906_moe_shared_gate_f32(
 extern "C" int si_hip_gfx906_moe_shared_scale_add_f32(
     void * stream, float * out, const float * shared_down, const float * shared_gate,
     int tokens, int hidden) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!out || !shared_down || !shared_gate || tokens <= 0 || hidden <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     dim3 grid((hidden + w3::kBlockThreads - 1) / w3::kBlockThreads, tokens);
@@ -154,6 +159,7 @@ extern "C" int si_hip_gfx906_moe_shared_scale_add_f32(
 extern "C" int si_hip_gfx906_moe_weighted_combine_f32(
     void * stream, float * out, const float * expert_down, const float * weights,
     int tokens, int top_k, int hidden, int initialize) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!out || !expert_down || !weights || tokens <= 0 || top_k <= 0 || hidden <= 0)
         return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);

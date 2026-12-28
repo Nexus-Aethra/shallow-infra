@@ -24,17 +24,16 @@ if [[ -z "$CLEVIS_CLI" ]]; then CLEVIS_CLI="$(command -v clevis || true)"; fi
 if [[ -z "$CLEVIS_CLI" ]]; then
   CLEVIS_CLI="$(find "${CLEVIS_REPO:-/home/wpp/nexus/clevis}" -path '*/target/release/clevis' -type f -perm -u+x 2>/dev/null | head -1 || true)"
 fi
+TMP_SDK=""
+TMP_OBJ="$(mktemp -d)"
+trap 'rm -rf "$TMP_OBJ"; [[ -n "$TMP_SDK" ]] && rm -rf "$TMP_SDK"' EXIT
 if [[ -n "$CLEVIS_CLI" && -x "$CLEVIS_CLI" ]]; then
   TMP_SDK="$(mktemp -d)"
-  trap 'rm -rf "$TMP_SDK"' EXIT
   "$CLEVIS_CLI" sdk generate "$ROOT" --lang cpp --mode server --out "$TMP_SDK" >/dev/null
   cp "$TMP_SDK/include/shallow_infra_backend_mi50.hpp" "$ROOT/generated/cpp/"
 else
   echo "note: no Clevis CLI found; using checked-in generated header" >&2
 fi
-
-TMP_OBJ="$(mktemp -d)"
-trap 'rm -rf "$TMP_OBJ"' EXIT
 g++ -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
   -I"$ROOT/generated/cpp" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
 

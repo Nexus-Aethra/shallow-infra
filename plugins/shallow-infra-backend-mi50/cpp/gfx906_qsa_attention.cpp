@@ -10,6 +10,7 @@
 // (query, head)); warps split the cell list and merge online-softmax states.
 // All dims are runtime; no model constants.
 #include "gfx906_qsa_attention_abi.h"
+#include "mi50_card_api.h"
 
 #include "gfx906_qsa_device_common.cuh"
 
@@ -245,6 +246,7 @@ extern "C" int si_hip_gfx906_qsa_attn_qk_preprocess(
     void * stream, float * q, float * k, const float * q_norm_w,
     const float * k_norm_w, int M, int pos0, int n_heads, int n_kv_heads,
     int head_dim, int has_gate, int rope_dim, float rope_base, float eps) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!q || !k || M <= 0 || pos0 < 0 || n_heads <= 0 || n_kv_heads <= 0 ||
         head_dim <= 0 || eps <= 0.0f || rope_base <= 0.0f) {
         return SI_QSA_ATTN_ERR_ARG;
@@ -268,6 +270,7 @@ extern "C" int si_hip_gfx906_qsa_attn_kv_append(
     float * v_pool, const int32_t * block_table, int M, int pos0,
     int page_tokens, int kv_dim, int n_phys_pages, int n_logical_pages,
     int page_stride_elems, int32_t * err_code_dev) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!k_new || !v_new || !k_pool || !v_pool || !block_table || M <= 0 ||
         pos0 < 0 || page_tokens <= 0 || kv_dim <= 0 || n_phys_pages <= 0 ||
         n_logical_pages <= 0) {
@@ -294,6 +297,7 @@ extern "C" int si_hip_gfx906_qsa_attn_f32(
     int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     int page_tokens, int n_phys_pages, int n_logical_pages,
     int page_stride_elems, int cells_stride, int dense, int has_gate, float scale) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!q || !k_pool || !v_pool || !block_table || !out || M <= 0 || pos0 < 0 ||
         n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || page_tokens <= 0 ||
         n_phys_pages <= 0 || n_logical_pages <= 0 || scale <= 0.0f) {

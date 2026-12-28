@@ -22,11 +22,17 @@ std::string trim(const char * raw) {
     return s.substr(a, b - a);
 }
 
-int parse_card_index(const char * config) {
+int parse_card_index(const char * config, bool & explicit_cfg) {
+    explicit_cfg = false;
     std::string s = trim(config);
     if (s.empty()) {
         const char * env = std::getenv("SI_MI50_CARD_INDEX");
-        if (env && *env) s = trim(env);
+        if (env && *env) {
+            s = trim(env);
+            explicit_cfg = true;
+        }
+    } else {
+        explicit_cfg = true;
     }
     if (s.empty()) return 0;
     const char * key = std::strstr(s.c_str(), "card");
@@ -44,13 +50,17 @@ int parse_card_index(const char * config) {
 extern "C" uint32_t si_mi50_card_abi_version(void) { return SI_MI50_CARD_API_VERSION; }
 
 extern "C" int si_mi50_card_configure(const char * config) {
-    const int idx = parse_card_index(config);
+    bool explicit_cfg = false;
+    const int idx = parse_card_index(config, explicit_cfg);
     if (idx < 0) return -1;
-    {
-        std::lock_guard<std::mutex> lock(g_cfg_mu);
-        g_card_index = idx;
-        g_configured = true;
-    }
+    std::lock_guard<std::mutex> lock(g_cfg_mu);
+    // One backend .so/process binds exactly one physical card.  An empty
+    // config must not overwrite a binding already established by a per-card
+    // Clevis instance; a conflicting explicit card is rejected.
+    if (!explicit_cfg && g_configured) return 0;
+    if (g_configured && g_card_index != idx) return -2;
+    g_card_index = idx;
+    g_configured = true;
     return si_hip_gfx906_set_device(idx);
 }
 

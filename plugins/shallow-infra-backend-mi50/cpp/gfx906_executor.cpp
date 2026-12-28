@@ -14,6 +14,7 @@
 // for generation 0 overlaps copy-stream prefetch for generation 1.
 
 #include <hip/hip_runtime.h>
+#include "mi50_card_api.h"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -144,19 +145,20 @@ static bool check_gfx906(std::string& error) {
         error = "no HIP device found";
         return false;
     }
-    hipDeviceProp_t prop{};
-    err = hipGetDeviceProperties(&prop, 0);
+    const int card_index = si_hip_gfx906_device_index();
+    err = hipSetDevice(card_index);
     if (err != hipSuccess) {
-        error = "hipGetDeviceProperties failed: " + hip_error_string(err);
+        error = "hipSetDevice(" + std::to_string(card_index) + ") failed: " + hip_error_string(err);
+        return false;
+    }
+    hipDeviceProp_t prop{};
+    err = hipGetDeviceProperties(&prop, card_index);
+    if (err != hipSuccess) {
+        error = "hipGetDeviceProperties(" + std::to_string(card_index) + ") failed: " + hip_error_string(err);
         return false;
     }
     if (prop.warpSize != 64 || std::strstr(prop.gcnArchName, "gfx906") == nullptr) {
         error = std::string("target must be gfx906 with warpSize=64, got ") + prop.gcnArchName;
-        return false;
-    }
-    err = hipSetDevice(0);
-    if (err != hipSuccess) {
-        error = "hipSetDevice failed: " + hip_error_string(err);
         return false;
     }
     return true;
@@ -336,6 +338,7 @@ int si_hip_gfx906_executor_create(
     int slot_map_entries,
     size_t slot_stride_bytes,
     void** out_handle) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (out_handle == nullptr || slot_count <= 0 || n_tokens <= 0 || top_k <= 0 || rows <= 0 || cols <= 0 ||
         cols % 32 != 0 || slot_map_entries <= 0) {
         return -1001;
@@ -391,11 +394,13 @@ int si_hip_gfx906_executor_create(
 }
 
 int si_hip_gfx906_executor_destroy(void* handle) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     destroy_executor(static_cast<Executor*>(handle));
     return 0;
 }
 
 int si_hip_gfx906_executor_record_event(void* handle, int stream_kind, int event_id) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || (stream_kind != 0 && stream_kind != 1)) return -1001;
     const int rc = ensure_event(ex, event_id);
@@ -406,6 +411,7 @@ int si_hip_gfx906_executor_record_event(void* handle, int stream_kind, int event
 }
 
 int si_hip_gfx906_executor_compute_wait_event(void* handle, int event_id) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr) return -1001;
     const int rc = ensure_event(ex, event_id);
@@ -415,6 +421,7 @@ int si_hip_gfx906_executor_compute_wait_event(void* handle, int event_id) {
 }
 
 int si_hip_gfx906_executor_host_wait_event(void* handle, int event_id) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr) return -1001;
     const int rc = ensure_event(ex, event_id);
@@ -424,6 +431,7 @@ int si_hip_gfx906_executor_host_wait_event(void* handle, int event_id) {
 }
 
 int si_hip_gfx906_executor_elapsed_ms(void* handle, int start_event_id, int end_event_id, float* out_ms) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || out_ms == nullptr) return -1001;
     if (start_event_id < 0 || start_event_id >= kMaxEvents || end_event_id < 0 || end_event_id >= kMaxEvents) return -1002;
@@ -433,6 +441,7 @@ int si_hip_gfx906_executor_elapsed_ms(void* handle, int start_event_id, int end_
 }
 
 int si_hip_gfx906_executor_upload_slot_async(void* handle, int slot, const void* host_src, size_t bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || host_src == nullptr || slot < 0 || slot >= ex->slot_count || bytes == 0 || bytes > ex->slot_stride_bytes) {
         return -1001;
@@ -443,6 +452,7 @@ int si_hip_gfx906_executor_upload_slot_async(void* handle, int slot, const void*
 }
 
 int si_hip_gfx906_executor_upload_slot_map_async(void* handle, int map_index, const int32_t* host_map, int entries) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || host_map == nullptr || (map_index != 0 && map_index != 1) || entries <= 0 || entries > ex->slot_map_entries) {
         return -1001;
@@ -455,6 +465,7 @@ int si_hip_gfx906_executor_upload_slot_map_async(void* handle, int map_index, co
 }
 
 int si_hip_gfx906_executor_upload_assignments_async(void* handle, int map_index, const int32_t* host_assign, int count) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || host_assign == nullptr || (map_index != 0 && map_index != 1) || count <= 0 || count > ex->assignment_count) {
         return -1001;
@@ -467,6 +478,7 @@ int si_hip_gfx906_executor_upload_assignments_async(void* handle, int map_index,
 }
 
 int si_hip_gfx906_executor_upload_x_async(void* handle, const float* host_x, int count) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || host_x == nullptr || count <= 0 || static_cast<size_t>(count) > ex->x_count) {
         return -1001;
@@ -477,6 +489,7 @@ int si_hip_gfx906_executor_upload_x_async(void* handle, const float* host_x, int
 }
 
 int si_hip_gfx906_executor_launch_grouped_on_map(void* handle, int map_index, int repeat) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || (map_index != 0 && map_index != 1) || repeat <= 0) return -1001;
     for (int i = 0; i < repeat; ++i) {
@@ -490,6 +503,7 @@ int si_hip_gfx906_executor_launch_grouped_on_map(void* handle, int map_index, in
 }
 
 int si_hip_gfx906_executor_read_y(void* handle, float* host_out, int count) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     Executor* ex = static_cast<Executor*>(handle);
     if (ex == nullptr || host_out == nullptr || count <= 0 || static_cast<size_t>(count) > ex->y_count) {
         return -1001;
@@ -501,6 +515,7 @@ int si_hip_gfx906_executor_read_y(void* handle, float* host_out, int count) {
 }
 
 int si_hip_gfx906_executor_selftest_json(const char* payload, char* out, size_t cap) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     (void)payload;
     auto fail = [&](const std::string& stage, const std::string& message) -> int {
         std::ostringstream oss;

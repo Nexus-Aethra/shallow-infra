@@ -12,7 +12,9 @@
 - 模型插件通过 `dlopen` 加载（`SI_MODEL_PLUGIN_PATH` 或 config `model_plugin`，默认
   `build/plugins/libclevis_shallow_infra_model_qwen4.so`），热路径直接走
   `si_model_qwen4_*` pure C ABI，绕过 Clevis RPC/bincode。
-- 后端卡选择：config `"card": <n>` / `card_index` 或环境变量 `SI_MI50_CARD_INDEX`。
+- 后端卡选择：config `"card": <n>` / `card_index` 或环境变量 `SI_MI50_CARD_INDEX`；必须与同进程
+  per-card backend 插件实例一致（未配置时保留 backend 已设定卡，冲突的显式卡会启动失败）。
+  当前部署约束为一个 engine/vkernel 进程绑定一张物理 MI50 卡；多卡启动多个独立进程。
 
 构建：
 

@@ -140,7 +140,11 @@ extern "C" int si_model_qwen4_create(
 }
 
 extern "C" void si_model_qwen4_destroy(si_model_qwen4_handle_t h) {
-  delete static_cast<ModelCtx *>(h);
+  try {
+    delete static_cast<ModelCtx *>(h);
+  } catch (...) {
+    // C ABI must not throw across the boundary.
+  }
 }
 
 extern "C" int si_model_qwen4_reset(si_model_qwen4_handle_t h, char * err,

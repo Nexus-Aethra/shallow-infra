@@ -1,7 +1,10 @@
 # shallow-infra-backend-mi50（MI50/gfx906 每卡硬件子插件）
 
-MI50（gfx906）硬件/算子子插件。**一张物理卡对应一个插件实例**：通过 Clevis 配置
-`card=<n>`（或环境变量 `SI_MI50_CARD_INDEX`）绑定设备；一个部署里为每张卡创建一个实例。
+MI50（gfx906）硬件/算子子插件。**一张物理卡对应一个插件实例/一个 engine-vkernel 进程**：通过 Clevis 配置
+`card=<n>`（或环境变量 `SI_MI50_CARD_INDEX`）绑定设备；多卡部署为每张卡启动独立的
+backend 实例 + engine 插件/vkernel 进程（同一进程/DSO 再次配置不同 card 会被拒绝）。
+每一线程的 memory/event/stream/kernel 入口都会在操作前按绑定卡调用 `hipSetDevice`；engine
+插件在每次 RPC 处理前也重新应用绑定卡。
 
 - 插件 ID：`shallow-infra-backend-mi50`
 - 服务路径：`/shallow-infra/backend-mi50`

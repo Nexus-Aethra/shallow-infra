@@ -36,6 +36,13 @@ nm -D --defined-only "$BACKEND_SO" | grep -q 'si_hip_gfx906_mem_alloc'
 nm -D --defined-only "$BACKEND_SO" | grep -q 'si_mi50_card_configure'
 ! nm -D --defined-only "$BACKEND_SO" | grep -Eq 'MemoryInstance|VramManager|CBackend|si_memory_instance_create'
 ! readelf -d "$BACKEND_SO" | grep -q 'libshallow_infra_memory'
+# per-card binding gates: no hardcoded device 0; memory/kernel/executor entries
+# must apply the bound card device on the calling thread.
+! grep -RInE 'hipSetDevice\(0\)|hipGetDeviceProperties\([^,]*, 0\)' \
+    "$REPO/plugins/shallow-infra-backend-mi50/cpp"
+grep -q 'si_hip_gfx906_apply_device() != 0' "$REPO/plugins/shallow-infra-backend-mi50/cpp/gfx906_memory.cpp"
+grep -q 'si_hip_gfx906_apply_device' "$REPO/plugins/shallow-infra-backend-mi50/cpp/gfx906_kernels.cpp"
+grep -q 'si_hip_gfx906_apply_device' "$REPO/plugins/shallow-infra-backend-mi50/cpp/gfx906_executor.cpp"
 # - engine plugin owns runtime orchestration and loads model plugin by C ABI;
 #   it must not define model implementation symbols.
 nm -D --defined-only "$ENGINE_SO" | grep -q 'clevis_plugin_entry'

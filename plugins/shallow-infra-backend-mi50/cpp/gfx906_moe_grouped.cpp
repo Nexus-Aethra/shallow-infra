@@ -12,6 +12,7 @@
 // caller compute stream; the output zeroing is a stream-ordered memset.
 
 #include "gfx906_moe_grouped_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_quant_common.h"
 
 #include <hip/hip_runtime.h>
@@ -128,6 +129,7 @@ inline int launch_kind(
 
 extern "C" int si_hip_gfx906_moe_grouped_on_stream(
     void * stream_handle, const SiGfxMoeGroupedArgs * a) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream_handle == nullptr || a == nullptr) return -1001;
     if (a->gate_slots == nullptr || a->up_slots == nullptr || a->down_slots == nullptr ||
         a->slot_map == nullptr || a->token_experts == nullptr || a->token_weights == nullptr ||

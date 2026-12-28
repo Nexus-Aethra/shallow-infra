@@ -145,10 +145,11 @@ bash plugins/shallow-infra-engine/build_clevis_plugin.sh
 bash plugins/shallow-infra-engine/tests/run_split_contract.sh
 ```
 
-`bundle.clevis` lists the three plugins; deploy one `backend-mi50` instance per card with `card=<n>`
-and point `shallow-infra-engine` at the model plugin with `SI_MODEL_PLUGIN_PATH`. The engine is the
-only component that constructs `EngineRuntime`/`VramManager`; model and backend plugins never embed
-memory or create a `MemoryInstance`.
+`bundle.clevis` lists the three plugins. Deploy **one `backend-mi50` instance per engine/vkernel
+process** with the same `card=<n>` (or `SI_MI50_CARD_INDEX`) on both the backend plugin and engine
+plugin; a conflicting explicit card is rejected at startup. Point `shallow-infra-engine` at the model
+plugin with `SI_MODEL_PLUGIN_PATH`. The engine is the only component that constructs
+`EngineRuntime`/`VramManager`; model and backend plugins never embed memory or create a `MemoryInstance`.
 
 ```bash
 # 1) Build the native engine

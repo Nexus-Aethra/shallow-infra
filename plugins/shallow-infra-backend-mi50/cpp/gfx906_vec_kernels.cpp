@@ -1,4 +1,5 @@
 #include "gfx906_vec_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
 
 #include <hip/hip_runtime.h>
@@ -128,6 +129,7 @@ int launch_error(hipError_t err) {
 extern "C" int si_hip_gfx906_vec_rmsnorm_f32(
     void * stream, const float * x, const float * w, float * y,
     int rows, int n, float eps, int w_row_stride) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || !y || rows <= 0 || n <= 0 || eps <= 0.0f || w_row_stride < 0 ||
         (w && w_row_stride > 0 && w_row_stride < n)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -137,6 +139,7 @@ extern "C" int si_hip_gfx906_vec_rmsnorm_f32(
 
 extern "C" int si_hip_gfx906_vec_l2norm_inplace_f32(
     void * stream, float * x, int rows, int n, float eps) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || rows <= 0 || n <= 0 || eps <= 0.0f) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     l2norm_inplace_f32_kernel<<<rows, w3::kBlockThreads, 0, s>>>(x, n, eps);
@@ -145,6 +148,7 @@ extern "C" int si_hip_gfx906_vec_l2norm_inplace_f32(
 
 extern "C" int si_hip_gfx906_vec_swiglu_f32(
     void * stream, const float * gate, const float * up, float * out, int n) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!gate || !up || !out || n <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int blocks = (n + w3::kBlockThreads - 1) / w3::kBlockThreads;
@@ -155,6 +159,7 @@ extern "C" int si_hip_gfx906_vec_swiglu_f32(
 extern "C" int si_hip_gfx906_vec_gated_rmsnorm_f32(
     void * stream, const float * x, const float * z, const float * w, float * y,
     int heads, int head_dim, float eps, int w_row_stride) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || !z || !y || heads <= 0 || head_dim <= 0 || eps <= 0.0f ||
         w_row_stride < 0 || (w && w_row_stride > 0 && w_row_stride < head_dim)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -166,6 +171,7 @@ extern "C" int si_hip_gfx906_vec_gated_rmsnorm_f32(
 extern "C" int si_hip_gfx906_vec_rope_partial_f32(
     void * stream, float * x, const int32_t * pos_dev, int pos_base,
     int rows, int heads, int head_dim, int rope_dim, float freq_base) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || rows <= 0 || heads <= 0 || head_dim <= 0 || rope_dim <= 0 ||
         rope_dim > head_dim || (rope_dim & 1) != 0 || freq_base <= 0.0f) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -177,6 +183,7 @@ extern "C" int si_hip_gfx906_vec_rope_partial_f32(
 
 extern "C" int si_hip_gfx906_vec_add_f32(
     void * stream, float * out, const float * a, const float * b, int n) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!out || !a || !b || n <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int blocks = (n + w3::kBlockThreads - 1) / w3::kBlockThreads;
@@ -185,6 +192,7 @@ extern "C" int si_hip_gfx906_vec_add_f32(
 }
 
 extern "C" int si_hip_gfx906_vec_fill_zero_f32(void * stream, float * x, int n) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || n <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int blocks = (n + w3::kBlockThreads - 1) / w3::kBlockThreads;
@@ -194,6 +202,7 @@ extern "C" int si_hip_gfx906_vec_fill_zero_f32(void * stream, float * x, int n) 
 
 extern "C" int si_hip_gfx906_vec_argmax_f32(
     void * stream, const float * x, int32_t * out_idx, int rows, int n) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || !out_idx || rows <= 0 || n <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     argmax_f32_kernel<<<rows, w3::kBlockThreads, 0, s>>>(x, out_idx, n);

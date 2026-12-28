@@ -8,6 +8,7 @@
 // specific constants.
 
 #include "gfx906_gemm_abi.h"
+#include "mi50_card_api.h"
 #include "gfx906_quant_common.h"  // fp16/bf16 conversions, warp reduce, kThreads
 
 #include <hip/hip_runtime.h>
@@ -99,6 +100,7 @@ extern "C" int si_hip_gfx906_fgemm_on_stream(
     void * stream_handle, int w_type,
     const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, int m, size_t row_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
     if (stream_handle == nullptr || w_dev == nullptr || x_dev == nullptr || y_dev == nullptr)
         return -1001;
     if (rows <= 0 || cols <= 0 || m <= 0) return -1002;

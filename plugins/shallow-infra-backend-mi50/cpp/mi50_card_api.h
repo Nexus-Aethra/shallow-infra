@@ -28,6 +28,8 @@ uint32_t si_mi50_card_abi_version(void);
 // raw device/kernel symbols directly.
 int si_hip_gfx906_set_device(int device_index);
 int si_hip_gfx906_device_index(void);
+// Select the bound card on the calling thread (lazy; returns 0 or HIP error).
+int si_hip_gfx906_apply_device(void);
 int si_hip_gfx906_info_json(char * out, size_t cap);
 int si_hip_gfx906_smoke_json(const char * payload, char * out, size_t cap);
 int si_hip_gfx906_microbench_json(const char * payload, char * out, size_t cap);

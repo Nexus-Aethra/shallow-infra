@@ -327,6 +327,9 @@ class EngineHandler final : public clevis::plugin::Plugin {
     if (service != sdk::PROVIDE_SHALLOW_INFRA_ENGINE_PATH) {
       throw rpc_fail("NOT_FOUND", "unknown service path: " + service);
     }
+    if (runtime_ && si_hip_gfx906_apply_device() != 0) {
+      throw rpc_fail("BACKEND_ERROR", "failed to select bound MI50 card on worker thread");
+    }
     const std::string text(payload.begin(), payload.end());
     if (method == "info") return json_bytes(info_json());
     if (method == "hip_info") return json_bytes(hip_info_json());
@@ -409,17 +412,21 @@ class EngineHandler final : public clevis::plugin::Plugin {
     if (const char * e = std::getenv("SI_Q4CORE_GPU"))
       use_gpu = (std::string(e) != "0" && std::string(e) != "false");
 
-    // Bind the per-card MI50 backend plugin (one instance per card).
+    // Bind the per-card MI50 backend plugin (one card per engine/vkernel
+    // process).  An empty config preserves a card already configured by the
+    // Clevis backend plugin instance; a conflicting explicit card is rejected.
     std::string card_cfg;
     if (json_has(cfg, "card")) {
       card_cfg = "card=" + std::to_string(json_int(cfg, "card", 0));
     } else if (json_has(cfg, "card_index")) {
       card_cfg = "card=" + std::to_string(json_int(cfg, "card_index", 0));
     } else if (const char * e = std::getenv("SI_MI50_CARD_INDEX")) {
-      card_cfg = std::string("card=") + e;
+      if (*e) card_cfg = std::string("card=") + e;
     }
     if (si_mi50_card_configure(card_cfg.c_str()) != 0) {
-      throw rpc_fail("BACKEND_ERROR", "invalid MI50 card config: " + card_cfg);
+      throw rpc_fail("BACKEND_ERROR",
+                     "invalid or conflicting MI50 card config: " +
+                         (card_cfg.empty() ? std::string("<preserve existing>") : card_cfg));
     }
 
     const auto t0 = std::chrono::steady_clock::now();
