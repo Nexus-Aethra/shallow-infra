@@ -35,6 +35,17 @@ int parse_card_index(const char * config, bool & explicit_cfg) {
         explicit_cfg = true;
     }
     if (s.empty()) return 0;
+    // Accept both numeric ("1") and keyed ("card=1", JSON {"card":1}) forms.
+    bool all_digits = true;
+    for (char c : s) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) { all_digits = false; break; }
+    }
+    if (all_digits) {
+        char * end = nullptr;
+        long v = std::strtol(s.c_str(), &end, 10);
+        if (end == s.c_str() || v < 0 || v > 1024) return -1;
+        return static_cast<int>(v);
+    }
     const char * key = std::strstr(s.c_str(), "card");
     if (!key) return -1;
     const char * p = key;

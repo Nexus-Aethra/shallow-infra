@@ -18,6 +18,17 @@ T sym(void * lib, const char * name) {
 }  // namespace
 
 int main(int argc, char ** argv) {
+  if (argc == 3 && std::strcmp(argv[1], "env-probe") == 0) {
+    void * lib = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    check(lib != nullptr, "env-probe backend dlopen");
+    if (!lib) return 1;
+    auto cfg = sym<int (*)(const char *)>(lib, "si_mi50_card_configure");
+    auto dev_idx = sym<int (*)()>(lib, "si_hip_gfx906_device_index");
+    check(cfg && cfg("") == 0, "env-probe empty config uses SI_MI50_CARD_INDEX");
+    check(dev_idx && dev_idx() == 1, "env-probe bound card index is 1");
+    dlclose(lib);
+    return fails ? 1 : 0;
+  }
   if (argc != 4) {
     std::fprintf(stderr, "usage: %s <engine.so> <model.so> <backend.so>\n", argv[0]);
     return 2;

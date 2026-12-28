@@ -16,7 +16,8 @@ extern "C" {
 
 #define SI_MI50_CARD_API_VERSION 1u
 
-// Parse "card=<n>" (or "{\"card\":<n>}"), falling back to SI_MI50_CARD_INDEX.
+// Parse "card=<n>", numeric "<n>", or "{\"card\":<n>}", falling back to
+// SI_MI50_CARD_INDEX ("<n>" or "card=<n>").
 // Selects the HIP device for every subsequent backend call.  0 = ok, <0 = error.
 int si_mi50_card_configure(const char * config);
 int si_mi50_card_device_index(void);

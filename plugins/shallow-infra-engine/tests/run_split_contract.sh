@@ -52,3 +52,5 @@ TMP_BIN="$(mktemp /tmp/si-split-contract.XXXXXX)"
 trap 'rm -f "$TMP_BIN"' EXIT
 g++ -O2 -std=c++17 -Wall -Wextra "$ROOT/tests/test_split_contract.cpp" -ldl -o "$TMP_BIN"
 "$TMP_BIN" "$ENGINE_SO" "$MODEL_SO" "$BACKEND_SO"
+# Fresh process: numeric SI_MI50_CARD_INDEX=<n> must bind card on empty config.
+SI_MI50_CARD_INDEX=1 "$TMP_BIN" env-probe "$BACKEND_SO"
