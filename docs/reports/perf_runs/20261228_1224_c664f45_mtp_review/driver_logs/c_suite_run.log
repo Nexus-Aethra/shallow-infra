@@ -1,0 +1,182 @@
+== [gpu] pre-run VRAM ==
+used_bytes=90603520 baseline=88506368
+== [run] ab (SI_MTP_GPU=ab SI_MTP_GPU_DUMP_DIR=/home/wpp/si-wt/gpu-audit/.review-mtp/build/mtp-gpu-tests/ab_dump --mtp 2 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ab_steps=28
+  worst_cos=1.00000000 (>= 0.999)
+  worst_max_abs=1.621250e-05 (<= 0.5)
+  worst_max_rel=9.324950e-07
+  argmax_match=28/28 = 1.0000 (>= 0.95)
+  summary OK: {'steps': 28, 'worst_cos': 1.0, 'worst_max_abs': 1.6e-05, 'argmax_mismatch': 0}
+PASS: MTP GPU shadow logits align with CPU reference
+== [run] gpu_d1 (SI_MTP_GPU=1 --mtp ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=1 gpu_forwards=24 shadow=0 committed=24
+  mtp_gpu: layer=40 sid=0 pools=session cap=16 rebinds=0
+  mtp_gpu.ec: slots=62 slot_bytes=2162688 hits=100 loads=92 assign_uploads=24 slot_map_uploads=24 evictions=30
+  mtp_gpu.pm: cow_pages=0 truncations=3 h2d=0 d2h=0 block_table_uploads=24
+  mtp_gpu.gpu_events_live(snapshot)=271
+  rounds=10 proposed=10 accepted=7 rate=0.7
+  tentative_begins=100 tentative_rollbacks=30
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] gpu_d2 (SI_MTP_GPU=1 --mtp 2 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=1 gpu_forwards=28 shadow=0 committed=28
+  mtp_gpu: layer=40 sid=0 pools=session cap=16 rebinds=0
+  mtp_gpu.ec: slots=62 slot_bytes=2162688 hits=137 loads=87 assign_uploads=28 slot_map_uploads=28 evictions=25
+  mtp_gpu.pm: cow_pages=0 truncations=5 h2d=0 d2h=0 block_table_uploads=28
+  mtp_gpu.gpu_events_live(snapshot)=226
+  rounds=8 proposed=16 accepted=10 rate=0.625
+  tentative_begins=150 tentative_rollbacks=50
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] gpu_d3 (SI_MTP_GPU=1 --mtp 3 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=1 gpu_forwards=36 shadow=0 committed=36
+  mtp_gpu: layer=40 sid=0 pools=session cap=16 rebinds=0
+  mtp_gpu.ec: slots=62 slot_bytes=2162688 hits=170 loads=118 assign_uploads=36 slot_map_uploads=36 evictions=56
+  mtp_gpu.pm: cow_pages=0 truncations=6 h2d=0 d2h=0 block_table_uploads=36
+  mtp_gpu.gpu_events_live(snapshot)=277
+  rounds=8 proposed=24 accepted=10 rate=0.416667
+  tentative_begins=170 tentative_rollbacks=70
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] gpu_d4 (SI_MTP_GPU=1 --mtp 4 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=1 gpu_forwards=39 shadow=0 committed=39
+  mtp_gpu: layer=40 sid=0 pools=session cap=16 rebinds=0
+  mtp_gpu.ec: slots=62 slot_bytes=2162688 hits=188 loads=124 assign_uploads=39 slot_map_uploads=39 evictions=62
+  mtp_gpu.pm: cow_pages=0 truncations=5 h2d=0 d2h=0 block_table_uploads=39
+  mtp_gpu.gpu_events_live(snapshot)=277
+  rounds=7 proposed=28 accepted=11 rate=0.392857
+  tentative_begins=170 tentative_rollbacks=60
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] cpu_d1 (SI_MTP_GPU=0 --mtp 1 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=10 proposed=10 accepted=7 rate=0.7
+  tentative_begins=100 tentative_rollbacks=30
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] cpu_d2 (SI_MTP_GPU=0 --mtp 2 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=8 proposed=16 accepted=10 rate=0.625
+  tentative_begins=150 tentative_rollbacks=50
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] cpu_d3 (SI_MTP_GPU=0 --mtp 3 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=8 proposed=24 accepted=10 rate=0.416667
+  tentative_begins=170 tentative_rollbacks=70
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] cpu_d4 (SI_MTP_GPU=0 --mtp 4 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=7 proposed=28 accepted=11 rate=0.392857
+  tentative_begins=170 tentative_rollbacks=60
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] fault_init (SI_MTP_GPU=auto SI_MTP_GPU_FAULT=init --mtp 2 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=8 proposed=16 accepted=10 rate=0.625
+  tentative_begins=150 tentative_rollbacks=50
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] fault_session (SI_MTP_GPU=auto SI_MTP_GPU_FAULT=session --mtp 2 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=8 proposed=16 accepted=10 rate=0.625
+  tentative_begins=150 tentative_rollbacks=50
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] fault_step (SI_MTP_GPU=auto SI_MTP_GPU_FAULT=step SI_MTP_GPU_FAULT_AFTER=2 --mtp 2 ) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=0 gpu_forwards=0 shadow=0 committed=0
+  rounds=8 proposed=16 accepted=10 rate=0.625
+  tentative_begins=150 tentative_rollbacks=50
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+== [run] reset_check (SI_MTP_GPU=1 --mtp 2 --mtp-reset-check) ==
+  exit=0
+[mtp] ids: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+[mtp-gpu] ready layer=40 pos_cap=64 pages=16 cap_cells=64 cap_pools=16 kv=2x256 idim=128 inh=4 experts=256 topk=8 slots=62 slot_bytes=2162688 pools=session
+  ids OK: 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338
+  gpu_enabled=1 gpu_forwards=56 shadow=0 committed=56
+  mtp_gpu: layer=40 sid=0 pools=session cap=16 rebinds=0
+  mtp_gpu.ec: slots=62 slot_bytes=2162688 hits=308 loads=140 assign_uploads=56 slot_map_uploads=56 evictions=78
+  mtp_gpu.pm: cow_pages=0 truncations=11 h2d=0 d2h=0 block_table_uploads=56
+  mtp_gpu.gpu_events_live(snapshot)=154
+  rounds=8 proposed=16 accepted=10 rate=0.625
+  tentative_begins=300 tentative_rollbacks=100
+PASS: strict MTP run matches reference ids and preserves W4 COW semantics
+  reset-check marker PASS
+  section         gpu      cpu    delta
+  runtime         271      266        5
+  cleanup         140      140        0
+PASS: no meaningful cleanup events_live delta (W8-04)
+  section         gpu      cpu    delta
+  runtime         226      221        5
+  cleanup         140      140        0
+PASS: no meaningful cleanup events_live delta (W8-04)
+  section         gpu      cpu    delta
+  runtime         277      272        5
+  cleanup         140      140        0
+PASS: no meaningful cleanup events_live delta (W8-04)
+  section         gpu      cpu    delta
+  runtime         277      272        5
+  cleanup         140      140        0
+PASS: no meaningful cleanup events_live delta (W8-04)
+  gpu_d1.json              cleanup_events_live=140
+  gpu_d2.json              cleanup_events_live=140
+  gpu_d3.json              cleanup_events_live=140
+  gpu_d4.json              cleanup_events_live=140
+  spread=0 (tol 16)
+PASS: events_live is flat across D (no per-draft-step leak)
+== [perf] MTP accounting (engine-internal ms; wall incl. setup) ==
+run           gpu     sh/cm  D   rate tgtF mtpF    mtp_ms   wall_ms    beg/rb  evCln  ecUp
+gpu_d1          1      0/24  1  0.700   25   20     335.1   12301.1    100/30    140    24
+gpu_d2          1      0/28  2  0.625   28   24     348.6   12928.9    150/50    140    28
+gpu_d3          1      0/36  3  0.417   30   32     452.8   13889.5    170/70    140    36
+gpu_d4          1      0/39  4  0.393   29   35     470.7   13644.9    170/60    140    39
+cpu_d1          0       0/0  1  0.700   25   20    3647.6   15058.7    100/30    140      
+cpu_d2          0       0/0  2  0.625   28   24    3398.5   16085.4    150/50    140      
+cpu_d3          0       0/0  3  0.417   30   32    4502.0   17736.1    170/70    140      
+cpu_d4          0       0/0  4  0.393   29   35    5704.3   18953.1    170/60    140      
+fault_init      0       0/0  2  0.625   28   24    4696.2   17261.2    150/50    140      
+fault_session   0       0/0  2  0.625   28   24    3694.5   16454.7    150/50    140      
+fault_step      0       0/0  2  0.625   28   24    3649.1   16239.8    150/50    140      
+reset_check     1      0/56  2  0.625   28   24     283.6   22417.2   300/100    140    56
+ab              1      28/0  2  0.625   28   24    4147.6   16674.9    150/50    140    28
+
+wrote /home/wpp/si-wt/gpu-audit/.review-mtp/build/mtp-gpu-tests/perf_table.csv
+== [gpu] post-run VRAM ==
+used_bytes=90603520 (baseline 88506368, tol +268435456)
+OK: no residual mtp-gpu engine process
+OK: no llama-server
+OK: :8080 not listening
+MTP_GPU_TESTS: ALL PASSED

@@ -1,0 +1,6 @@
+--- hygiene before 12:18:25
+vram: GPU[0]		: VRAM Total Used Memory (B): 90603520
+kfd_procs: 0
+engine_pids: 
+llama_pids: 
+:8080 free

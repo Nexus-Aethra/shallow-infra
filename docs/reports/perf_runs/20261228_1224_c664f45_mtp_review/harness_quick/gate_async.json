@@ -1,0 +1,179 @@
+{
+  "schema": "shallow-infra-async-gate/v1",
+  "verdict": "FAIL",
+  "rows": [
+    {
+      "name": "P0 宿主阻塞模式（demand/evict 内 eventSync+poll）",
+      "ref": "",
+      "cur": "3 处 active: ASYNC-001 engine/expert_slot_pool.cpp:311; ASYNC-002 engine/expert_cache.cpp:116; ASYNC-001 engine/expert_cache.cpp:144",
+      "threshold": "ASYNC-001/002 清零；allowlist 必须写明理由/owner/过期",
+      "verdict": "FAIL",
+      "detail": "git c664f45ced153479670c1d02c2bcd6b8edca9033, untracked=67；完整证据见 async_static.md"
+    },
+    {
+      "name": "P1 逐层同步/host-probs 边界清单",
+      "ref": "",
+      "cur": "52 处 active（ASYNC-003 engine/qwen4_moe.cpp:20 moe_h2d_sync; ASYNC-003 engine/qwen4_moe.cpp:30 moe_compute_sync; ASYNC-003 engine/qwen4_moe.cpp:35 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:36 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:38 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:64 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:65 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:79 moe_compute_sync）",
+      "threshold": "decode 热路径上的逐层 D2H/compute sync 必须由 runtime boundary 对账清零或入 allowlist",
+      "verdict": "WARN",
+      "detail": "静态清单不等于运行时阻塞；需与 host_sync_breakdown 对账"
+    },
+    {
+      "name": "P2 expert 子系统其余 eventSync/poll 清单",
+      "ref": "",
+      "cur": "8 处 active（engine/expert_slot_pool.cpp:96; engine/expert_slot_pool.cpp:332; engine/expert_slot_pool.cpp:338; engine/expert_slot_pool.cpp:373; engine/expert_slot_pool.cpp:407; engine/expert_slot_pool.cpp:468）",
+      "threshold": "逐一确认是否在 decode 热路径；prefill/容量增长路径可 allowlist",
+      "verdict": "WARN",
+      "detail": ""
+    },
+    {
+      "name": "decode host_syncs/token（分口径缺失，UNKNOWN）",
+      "ref": "",
+      "cur": "粗上界 2839.3/token（total 42589/decode_n=15，含 prefill）",
+      "threshold": "需 async.host_syncs_decode + host_sync_breakdown；粗上界含 prefill，不能据此判达标",
+      "verdict": "WARN",
+      "detail": "旧 a7c2 基线只有全口径计数器；WARN 表示证据不足，不得判 PASS"
+    },
+    {
+      "name": "host_syncs 总量 / 每 forward（连续性对照）",
+      "ref": "",
+      "cur": "42589 / 2129.4",
+      "threshold": "与旧门口径一致，仅作趋势对照",
+      "verdict": "PASS",
+      "detail": "旧 w6 门阈值冻结，由 gate_old_w6 独立判定"
+    },
+    {
+      "name": "demand_miss_wait 埋点",
+      "ref": "",
+      "cur": "未上报 async.demand_miss.*",
+      "threshold": "需 count/wait_ms_total/wait_ms_max/steady_state_*/async_loads/blocking_loads",
+      "verdict": "WARN",
+      "detail": "静态 ASYNC-001 仍会对 demand 内 eventSync+poll 判 P0"
+    },
+    {
+      "name": "eviction host drain 埋点",
+      "ref": "",
+      "cur": "未上报 async.eviction.*",
+      "threshold": "需 host_drained_count/async_marker_count/host_drain_wait_ms",
+      "verdict": "WARN",
+      "detail": "静态 ASYNC-002 覆盖 evictSlot lambda 内 eventSync+poll"
+    },
+    {
+      "name": "H2D bytes/token（粗上界（total/decode_n，含 prefill））",
+      "ref": "672882881 B/tok",
+      "cur": "641.71 MiB/token vs ref 641.71（粗上界，+0.0%）",
+      "threshold": "同口径对比，超 +15% WARN（预取策略可改变流量）",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "prefetch yield/hits/loads/dropped",
+      "ref": "",
+      "cur": "yield=0.2341, hits=472, loads=2016, dropped=0",
+      "threshold": "yield 需显著高于 a7c2 的 0.2341（预测器/调度改进）；dropped 需可解释",
+      "verdict": "PASS",
+      "detail": "yield=命中的有效预取/预取 load 数；dropped 为置信门丢弃，需报告原因"
+    },
+    {
+      "name": "events_live 斜率",
+      "ref": "",
+      "cur": "无 cap_n* 序列且未上报 async.events_live_slope",
+      "threshold": "需 --capacity-gate 套件或候选埋点",
+      "verdict": "WARN",
+      "detail": ""
+    },
+    {
+      "name": "lease 无增长（容量门未运行）",
+      "ref": "",
+      "cur": "未跑 --capacity-gate",
+      "threshold": "lease 泄漏由独立容量门覆盖；建议同套件补跑",
+      "verdict": "WARN",
+      "detail": ""
+    },
+    {
+      "name": "decode TPS 对 a7c2 before 基线回归",
+      "ref": "2.500 TPS",
+      "cur": "2.502 TPS vs ref 2.500（+0.1%）",
+      "threshold": "回落 >10% FAIL（不设绝对 TPS 地板）",
+      "verdict": "PASS",
+      "detail": "2.5 TPS 是假异步/宿主阻塞链产物，不是 MI50 上限；阶段3 目标是消除阻塞链后实测提升"
+    },
+    {
+      "name": "ids 精确对拍（跨轮 + expected）",
+      "ref": "",
+      "cur": "runs=1, cross-rep=same, expected=match",
+      "threshold": "必须逐 token 完全一致（异步预取不得影响正确性）",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "text 精确对拍（stdout sha 跨轮 + 期望片段）",
+      "ref": "",
+      "cur": "cross-rep=same; sha16=['264a18a0c0e4c3ef']; expected-text match",
+      "threshold": "stdout 文本必须与基线逐字一致；异步只允许改变时序",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "物理 VRAM 峰值 (1Hz rocm-smi)",
+      "ref": "",
+      "cur": "11.347 GiB",
+      "threshold": "≤ 14 GiB",
+      "verdict": "PASS",
+      "detail": "samples=18"
+    },
+    {
+      "name": "套件后 VRAM 回到基线 (before→after)",
+      "ref": "",
+      "cur": "delta=0 B (0.0 MiB)",
+      "threshold": "|delta|≤256 MiB；历史空闲基线 88,506,368 B±驱动底噪",
+      "verdict": "PASS",
+      "detail": ""
+    },
+    {
+      "name": "预测器形态",
+      "ref": "",
+      "cur": "未上报 async.predictor.kind",
+      "threshold": "需上报 kind/params/probs_d2h_per_token；静态 ASYNC-004 同步检查",
+      "verdict": "WARN",
+      "detail": ""
+    }
+  ],
+  "warnings": [
+    "P1 逐层同步/host-probs 边界清单: 52 处 active（ASYNC-003 engine/qwen4_moe.cpp:20 moe_h2d_sync; ASYNC-003 engine/qwen4_moe.cpp:30 moe_compute_sync; ASYNC-003 engine/qwen4_moe.cpp:35 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:36 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:38 router_d2h; ASYNC-003 engine/qwen4_moe.cpp:64 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:65 shared_expert_boundary; ASYNC-003 engine/qwen4_moe.cpp:79 moe_compute_sync）",
+    "P2 expert 子系统其余 eventSync/poll 清单: 8 处 active（engine/expert_slot_pool.cpp:96; engine/expert_slot_pool.cpp:332; engine/expert_slot_pool.cpp:338; engine/expert_slot_pool.cpp:373; engine/expert_slot_pool.cpp:407; engine/expert_slot_pool.cpp:468）",
+    "decode host_syncs/token（分口径缺失，UNKNOWN）: 粗上界 2839.3/token（total 42589/decode_n=15，含 prefill）",
+    "demand_miss_wait 埋点: 未上报 async.demand_miss.*",
+    "eviction host drain 埋点: 未上报 async.eviction.*",
+    "events_live 斜率: 无 cap_n* 序列且未上报 async.events_live_slope",
+    "lease 无增长（容量门未运行）: 未跑 --capacity-gate",
+    "预测器形态: 未上报 async.predictor.kind"
+  ],
+  "static_summary": {
+    "verdict": "BLOCKED",
+    "total": 63,
+    "active": 63,
+    "allowlisted": 0,
+    "by_severity": {
+      "P0": 3,
+      "P2": 8,
+      "P1": 52
+    },
+    "git_head": "c664f45ced153479670c1d02c2bcd6b8edca9033",
+    "git_dirty": false,
+    "untracked_count": 67
+  },
+  "breakdown_per_token": null,
+  "config": {
+    "host_syncs_decode_per_token_hard": 1.0,
+    "broker_poll_per_token_soft": 2.0,
+    "steady_wait_ms_per_token": 1.0,
+    "target_demand_miss_per_token": 10.0,
+    "h2d_regress_warn_tol": 0.15,
+    "tps_regress_fail_tol": 0.1,
+    "vram_peak_limit_gib": 14.0,
+    "vram_delta_after_suite_mib": 256,
+    "events_slope_abs_per_token": 0.1,
+    "events_range_tol": 2
+  }
+}

@@ -1,0 +1,21 @@
+[perf] output: /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick
+[perf] commit=c664f45ced153479670c1d02c2bcd6b8edca9033 dirty_files=2 host=wpp-To-be-filled-by-O-E-M
+[perf] VRAM used before suite: 90603520 B
+[perf] === canonical_t16_r1 (max_tokens=16 mtpD=0) ===
+[perf] done canonical_t16_r1 wall=10754.7ms vram_after=90603520B residual=[]
+[perf] no residual engine process
+[perf] VRAM used after runs: 90603520 B (before 90603520 B)
+[perf] VRAM delta after runs: 0 B (0.0 MiB)
+[perf] physical VRAM peak probe (n=36, 1Hz) ...
+[perf] probe rc=0 (see /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick/vram_probe_console.log)
+[perf] VRAM delta after probe: 0 B
+[perf] async static scan: /home/wpp/si-wt/gpu-audit/.review-mtp (allowlist=/home/wpp/si-wt/gpu-audit/.review-mtp/engine/tests/perf/baselines/async_allowlist.json)
+[BLOCKED] active=63 P0=3 P1=52 P2=8
+json: /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick/async_static.json
+md:   /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick/async_static.md
+[perf] async static scan rc=0 (verdict in async_static.json)
+[perf] report: /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick/report.md
+[perf] metrics: /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick/metrics.json
+gates extracted to /home/wpp/si-wt/gpu-audit/.review-mtp/docs/reports/perf_runs/20261228_122337_c664f45c_quick: gate_async
+[perf] gate status: old_w6=skipped capacity=skipped async=FAIL(exit=2)
+[perf] async-gate mode: suite rc=2 (parser rc); async.exit=2
