@@ -23,6 +23,10 @@ int main() {
     fake_driver::reset();
     const si_backend_driver_api_t *drv = fake_driver::api();
     check(si_backend_driver_validate(drv, 0) == 0, "valid fake driver accepted");
+    check(si_backend_driver_validate(drv, SI_BACKEND_CAP_ASYNC_COPY | SI_BACKEND_CAP_DEVICE_SYNC) == 0,
+          "required capabilities checked via probe");
+    check(si_backend_driver_validate(drv, 0x80000000u) < 0,
+          "missing required capability rejected by validate");
 
     si_backend_driver_api_t broken = *drv;
     broken.copy_d2h = nullptr;

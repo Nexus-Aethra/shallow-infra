@@ -7,7 +7,19 @@ namespace si {
 
 ModelMemoryService::ModelMemoryService() = default;
 
-ModelMemoryService::~ModelMemoryService() { shutdown(); }
+ModelMemoryService::~ModelMemoryService() {
+    if (!shutdown()) {
+        // Destructor cannot report failure: preserve adapter/manager/backend/
+        // stream/card ownership (intentional leak) instead of freeing memory
+        // that may still be referenced by in-flight copies.
+        (void)adapter_.release();
+        (void)manager_.release();
+        (void)backend_.release();
+        copy_stream_ = nullptr;
+        card_ = nullptr;
+        driver_ = nullptr;
+    }
+}
 
 bool ModelMemoryService::init(const si_backend_driver_api_t * driver,
                               uint32_t card_index,
@@ -18,8 +30,9 @@ bool ModelMemoryService::init(const si_backend_driver_api_t * driver,
         return false;
     };
     if (initialized()) return fail("already initialized");
-    const int vrc = si_backend_driver_validate(driver, 0);
-    if (vrc != 0) return fail("invalid backend driver contract (code " +
+    const uint32_t required_caps = SI_BACKEND_CAP_ASYNC_COPY | SI_BACKEND_CAP_DEVICE_SYNC;
+    const int vrc = si_backend_driver_validate(driver, required_caps);
+    if (vrc != 0) return fail("invalid backend driver contract/capabilities (code " +
                               std::to_string(vrc) + ")");
 
     std::memset(&probe_, 0, sizeof(probe_));
@@ -28,9 +41,6 @@ bool ModelMemoryService::init(const si_backend_driver_api_t * driver,
         return fail("driver probe abi_version mismatch");
     if (probe_.struct_size < sizeof(probe_))
         return fail("driver probe struct_size too small");
-    const uint32_t required_caps = SI_BACKEND_CAP_ASYNC_COPY | SI_BACKEND_CAP_DEVICE_SYNC;
-    if ((probe_.capabilities & required_caps) != required_caps)
-        return fail("driver missing required capabilities");
     if (card_index > probe_.max_card_index)
         return fail("card_index exceeds driver max_card_index");
 
@@ -39,8 +49,10 @@ bool ModelMemoryService::init(const si_backend_driver_api_t * driver,
         return fail("driver open_card failed");
 
     si_backend_mem_info_t mem{};
-    if (driver->mem_info(card, &mem) != 0 || mem.total_bytes == 0)
+    if (driver->mem_info(card, &mem) != 0 || mem.total_bytes == 0) {
+        driver->close_card(card);
         return fail("driver mem_info failed");
+    }
 
     auto backend = std::make_unique<mem::DriverMemoryBackend>(driver, card);
     auto manager = std::make_unique<mem::VramManager>();
@@ -102,9 +114,13 @@ bool ModelMemoryService::init(const si_backend_driver_api_t * driver,
     return true;
 }
 
-void ModelMemoryService::shutdown() {
+bool ModelMemoryService::shutdown() {
     if (adapter_) {
-        (void)adapter_->shutdown();
+        if (!adapter_->shutdown()) {
+            // Fail-closed: stream quiesce failed; keep stream/manager/backend/
+            // card intact so the caller can retry/observe, never UAF slots.
+            return false;
+        }
         adapter_.reset();
     }
     if (copy_stream_ && backend_) {
@@ -122,6 +138,7 @@ void ModelMemoryService::shutdown() {
     card_ = nullptr;
     driver_ = nullptr;
     std::memset(&probe_, 0, sizeof(probe_));
+    return true;
 }
 
 } // namespace si

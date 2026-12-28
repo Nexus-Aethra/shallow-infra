@@ -36,6 +36,9 @@ struct State {
                             SI_BACKEND_CAP_DEVICE_SYNC | SI_BACKEND_CAP_EVENT_WAIT;
     uint32_t max_card_index = 8;
     uint32_t next_fence = 1;
+    uint32_t open_calls = 0;
+    uint32_t close_calls = 0;
+    bool fail_stream_sync = false;
 };
 
 inline State *state() {
@@ -59,10 +62,13 @@ inline int probe(si_backend_probe_info_t *out) {
 inline int open_card(uint32_t idx, si_backend_card_t **out) {
     if (!out || idx > state()->max_card_index) return -1;
     state()->card.index = idx;
+    state()->open_calls++;
     *out = reinterpret_cast<si_backend_card_t *>(&state()->card);
     return 0;
 }
-inline void close_card(si_backend_card_t *card) { (void)card; }
+inline void close_card(si_backend_card_t *card) {
+    if (card) state()->close_calls++;
+}
 inline int mem_info(si_backend_card_t *, si_backend_mem_info_t *out) {
     if (!out || state()->card.fail_mem_info) return -1;
     out->total_bytes = state()->card.total_bytes;
@@ -131,7 +137,9 @@ inline int stream_destroy(si_backend_card_t *, void *s) {
     delete h;
     return 0;
 }
-inline int stream_sync(si_backend_card_t *, void *) { return 0; }
+inline int stream_sync(si_backend_card_t *, void *) {
+    return state()->fail_stream_sync ? -1 : 0;
+}
 inline int stream_wait_event(si_backend_card_t *, void *, void *) { return 0; }
 inline int device_sync(si_backend_card_t *) { return 0; }
 inline int event_create(si_backend_card_t *, int, void **out) {

@@ -132,7 +132,12 @@ static inline int si_backend_driver_validate(const si_backend_driver_api_t *api,
         !api->begin_copy || !api->poll_fence || !api->release_fence) {
         return -5;
     }
-    (void)required_caps;
+    if (required_caps != 0) {
+        si_backend_probe_info_t info;
+        for (size_t i = 0; i < sizeof(info); ++i) ((unsigned char *)&info)[i] = 0;
+        if (api->probe(&info) != 0) return -6;
+        if ((info.capabilities & required_caps) != required_caps) return -7;
+    }
     return 0;
 }
 

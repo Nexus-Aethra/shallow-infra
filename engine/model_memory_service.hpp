@@ -43,7 +43,9 @@ public:
     // card, creates the single VramManager and VramBackendAdapter.
     bool init(const si_backend_driver_api_t * driver, uint32_t card_index,
               const ModelMemoryConfig & config, std::string * err);
-    void shutdown();
+    // Fail-closed: returns false and keeps stream/manager/adapter/card intact
+    // if VramBackendAdapter::shutdown() could not drain the copy stream.
+    bool shutdown();
     bool initialized() const { return manager_ != nullptr && adapter_ != nullptr; }
 
     mem::VramManager * vramManager() { return manager_.get(); }

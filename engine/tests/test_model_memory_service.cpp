@@ -70,12 +70,41 @@ int main() {
               fake_driver::state()->card.event_count == 0, "no stream/event leaked");
     }
 
-    // Driver mem_info failure fails init and releases card state.
+    // Driver mem_info failure fails init AND closes the opened card.
     fake_driver::reset();
     fake_driver::state()->card.fail_mem_info = true;
     {
         ModelMemoryService bad;
         check(!bad.init(drv, 0, cfg, &err), "mem_info failure rejects init");
+        check(fake_driver::state()->open_calls == 1 && fake_driver::state()->close_calls == 1,
+              "mem_info failure closes opened card");
+    }
+    fake_driver::reset();
+
+    // Fail-closed shutdown: stream_sync failure keeps resources intact and
+    // shutdown can be retried after the stream recovers.
+    {
+        ModelMemoryService svc;
+        check(svc.init(drv, 0, cfg, &err), "init for fail-closed shutdown test");
+        si_vram_backend_ops_t *ops = const_cast<si_vram_backend_ops_t *>(svc.adapter()->ops());
+        uint32_t slot = 0;
+        check(ops->allocate(ops->user_data, SI_VRAM_TIER_HBM, 4096, &slot) == 0,
+              "allocate before failed shutdown");
+        fake_driver::state()->fail_stream_sync = true;
+        check(!svc.shutdown(), "shutdown returns false when stream_sync fails");
+        check(svc.initialized(), "failed shutdown keeps service initialized for retry");
+        check(fake_driver::state()->open_calls == 1 && fake_driver::state()->close_calls == 0,
+              "failed shutdown keeps card open");
+        check(fake_driver::state()->card.live_allocations >= 1,
+              "failed shutdown keeps HBM allocation alive");
+        fake_driver::state()->fail_stream_sync = false;
+        check(svc.shutdown(), "retry shutdown succeeds after stream recovers");
+        check(!svc.initialized(), "retry shutdown clears service");
+        check(fake_driver::state()->card.live_allocations == 0,
+              "retry shutdown releases HBM allocations");
+        check(fake_driver::state()->card.stream_count == 0 &&
+              fake_driver::state()->card.event_count == 0,
+              "retry shutdown releases stream/events");
     }
     fake_driver::reset();
     // Card index beyond max rejected.
