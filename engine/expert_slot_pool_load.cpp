@@ -49,8 +49,16 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
                 if (!ptr) throw std::runtime_error("ExpertCache: expert slot lease failed");
                 *lease_ids[m] = id;
                 if (ptr != static_cast<uint8_t *>(devs[m]) +
-                             static_cast<size_t>(slot) * strides[m])
+                             static_cast<size_t>(slot) * strides[m]) {
+                    const int pidx = broker_.poolIndex(pool_names[m]);
+                    const size_t spec_slot = pidx >= 0 ? broker_.manager()->plan().pools[static_cast<size_t>(pidx)].slot_bytes : 0;
+                    std::fprintf(stderr, "[debug-mismatch] L%d e%d slot%d m%d pool=%s ptr=%p base=%p stride=%zu off=%lld expected=%p spec_slot_bytes=%zu host_stride(gate/up/down)=%zu/%zu/%zu\n",
+                                 p.layer, expert, slot, m, pool_names[m].c_str(), ptr, devs[m], strides[m],
+                                 (long long)((uint8_t*)ptr - (uint8_t*)devs[m]),
+                                 static_cast<uint8_t *>(devs[m]) + static_cast<size_t>(slot) * strides[m],
+                                 spec_slot, p.host.gate_stride, p.host.up_stride, p.host.down_stride);
                     throw std::runtime_error("ExpertCache: lease pointer offset mismatch");
+                }
             }
             // Stage 3: leases are retained across evict/reload; refresh the tag.
             broker_.tag(*lease_ids[m], static_cast<uint32_t>(p.layer), -1, expert);
