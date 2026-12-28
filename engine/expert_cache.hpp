@@ -231,10 +231,18 @@ struct ExpertLayerStats {
     uint64_t demand_wait_ns_max = 0;       // max single demand host wait (issue/finalize)
     uint64_t demand_steady_blocking = 0;   // blocking demand ops after warmup forwards
     uint64_t demand_steady_wait_ns = 0;
+    // Legacy synchronous eviction-drain counters (pre-stage-3).  The
+    // deferred-generation path below never increments them; they are kept in
+    // the async/v1 schema so old gate dashboards stay valid (always zero).
     uint64_t evict_host_drained = 0;       // evictSlot invocations that host-drained
     uint64_t evict_host_drain_syncs = 0;
     uint64_t evict_host_drain_polls = 0;
     uint64_t evict_host_drain_ns = 0;
+    // Stage 3 ASYNC-002: evictions retired without a host drain.  The three
+    // slot leases are retained for the slot lifetime; a compute marker is
+    // enqueued on the copy stream (eventWaitCopy) to order the replacement
+    // H2D after prior compute reads.
+    uint64_t evict_async_markers = 0;
     uint64_t slotmap_drain_syncs = 0;      // legacy busy map-event sync in flushSlotMapAsync
     size_t resident = 0;
     size_t slots_free = 0, slots_loading = 0, slots_ready = 0, slots_in_use = 0;
@@ -346,9 +354,14 @@ public:
     int residentExpert(int layer, int slot) const; // -1 if empty
     int slotOfExpert(int layer, int expert) const; // -1 if absent
     // VramManager generation of the gate lease backing a slot (0 in mock
-    // mode); evict+reload into the same slot bumps it, so stale slot_maps can
-    // be detected by expert_id + generation.
+    // mode).  Since stage-3 deferred eviction retains the lease for the
+    // slot's lifetime, this is stable across evict+reload; use
+    // slotContentGeneration() for the per-admission content generation that
+    // stale slot_map detection keys on (expert_id + generation).
     uint64_t slotLeaseGeneration(int layer, int slot) const;
+    // Monotonic cache-slot content generation, bumped on every admission and
+    // evict+reload into the slot (identical in mock and VRAM modes).
+    uint64_t slotContentGeneration(int layer, int slot) const;
     uint64_t slotLeaseId(int layer, int slot, int matrix = 0) const;
     bool vramMode() const { return broker_.vram(); }
     ExpertLayerStats layerStats(int layer) const;
@@ -390,6 +403,7 @@ public:
         uint64_t evict_host_drain_syncs = 0;
         uint64_t evict_host_drain_polls = 0;
         uint64_t evict_host_drain_ns = 0;
+        uint64_t evict_async_markers = 0;
         uint64_t slotmap_drain_syncs = 0;
         uint64_t batch_poll_calls = 0; // token-boundary drainDemandLoads sweeps
     };

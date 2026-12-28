@@ -312,22 +312,25 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
         vram_pool::expertDown(p.layer)};
     uint64_t * lease_ids[3] = {&s.lease_gate, &s.lease_up, &s.lease_down};
 
-    // VRAM mode: acquire the three matrix slot leases (stable cache slot ==
-    // manager slot index); eviction releases them and reload re-acquires,
-    // bumping the manager generation for stale slot_map detection.
+    // VRAM mode: acquire the three matrix slot leases on first use (stable
+    // cache slot == manager slot index).  Stage-3 deferred eviction retains
+    // them for the slot lifetime and only refreshes tags on reload; the
+    // per-admission content generation lives in ESlot::generation.
     if (broker_.vram()) {
         for (int m = 0; m < 3; ++m) {
-            if (*lease_ids[m] != 0) continue;
-            uint64_t id = 0;
-            void * ptr = broker_.acquireSlot(pool_names[m], mem::Owner::ExpertCache, 0,
-                                             slot, &id,
-                                             static_cast<uint32_t>(p.layer), -1, expert);
-            if (!ptr) throw std::runtime_error("ExpertCache: expert slot lease failed");
-            *lease_ids[m] = id;
-            if (ptr != static_cast<uint8_t *>(devs[m]) +
-                         static_cast<size_t>(slot) * strides[m]) {
-                throw std::runtime_error("ExpertCache: lease pointer offset mismatch");
+            if (*lease_ids[m] == 0) {
+                uint64_t id = 0;
+                void * ptr = broker_.acquireSlot(pool_names[m], mem::Owner::ExpertCache, 0,
+                                                 slot, &id,
+                                                 static_cast<uint32_t>(p.layer), -1, expert);
+                if (!ptr) throw std::runtime_error("ExpertCache: expert slot lease failed");
+                *lease_ids[m] = id;
+                if (ptr != static_cast<uint8_t *>(devs[m]) +
+                             static_cast<size_t>(slot) * strides[m])
+                    throw std::runtime_error("ExpertCache: lease pointer offset mismatch");
             }
+            // Stage 3: leases are retained across evict/reload; refresh the tag.
+            broker_.tag(*lease_ids[m], static_cast<uint32_t>(p.layer), -1, expert);
         }
     }
 
@@ -977,6 +980,7 @@ ExpertCache::GlobalStats ExpertCache::globalStats() const {
         g.evict_host_drain_syncs += s.evict_host_drain_syncs;
         g.evict_host_drain_polls += s.evict_host_drain_polls;
         g.evict_host_drain_ns += s.evict_host_drain_ns;
+        g.evict_async_markers += s.evict_async_markers;
         g.slotmap_drain_syncs += s.slotmap_drain_syncs;
     }
     g.batch_poll_calls = batch_poll_calls_;

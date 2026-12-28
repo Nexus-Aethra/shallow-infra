@@ -475,9 +475,11 @@ void gpu_smoke() {
         W4_CHECK(std::memcmp(got.data(), tier.gate.data(), stride) == 0);
         std::printf("W4_GPU_SMOKE: expert gate slot round-trip OK (%zu bytes)\n", stride);
 
-        // Evict 0,1 with 3,4,5 (marker/copy-wait fence + fenced lease release),
-        // then reload expert 0 and verify bytes + generation bump on real HBM.
-        const uint64_t gen_before = cache.slotLeaseGeneration(0, slot0);
+        // Evict 0,1 with 3,4,5 (compute marker -> copy-stream wait; leases
+        // retained for the stable slot lifetime), then reload expert 0 and
+        // verify bytes + content-generation bump on real HBM.
+        const uint64_t gen_before = cache.slotContentGeneration(0, slot0);
+        const uint64_t lease_before = cache.slotLeaseId(0, slot0, 0);
         cache.planLayer(0, {3, 4, 5}, nullptr);
         cache.endStep();
         W4_CHECK_EQ(cache.slotOfExpert(0, 0), -1);
@@ -485,7 +487,8 @@ void gpu_smoke() {
         cache.endStep();
         const int slot0b = cache.slotOfExpert(0, 0);
         W4_CHECK(slot0b >= 0);
-        W4_CHECK(cache.slotLeaseGeneration(0, slot0b) > gen_before);
+        W4_CHECK(cache.slotContentGeneration(0, slot0b) > gen_before);
+        W4_CHECK_EQ(cache.slotLeaseId(0, slot0b, 0), lease_before);
         (void)cache.waitForCompute(0); // W5 boundary API must stay callable
         cache.buildMoeArgs(0, 1, nullptr, nullptr, args);
         W4_CHECK(gpu_d2h_sync(h, got.data(),

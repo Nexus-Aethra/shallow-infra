@@ -703,6 +703,7 @@ std::string EngineRuntime::statsJson() const {
             << ",\"prediction_resident_rate\":" << prediction_resident_rate
             << ",\"evictions\":" << es.evictions
             << ",\"evicted_next\":" << es.evicted_next
+            << ",\"evict_async_markers\":" << es.evict_async_markers
             << ",\"skipped\":" << es.skipped
             << ",\"prefetch_dropped\":" << es.prefetch_dropped
             << ",\"prefetch_candidates\":" << es.prefetch_candidates
@@ -792,7 +793,7 @@ std::string EngineRuntime::statsJson() const {
             << "},"
             << "\"eviction\":{"
             << "\"host_drained_count\":" << evict_host_drain_ops
-            << ",\"async_marker_count\":0"
+            << ",\"async_marker_count\":" << es.evict_async_markers
             << ",\"host_drain_wait_ms\":" << ms_f(es.evict_host_drain_ns)
             << ",\"host_syncs\":" << es.evict_host_drain_syncs
             << ",\"host_polls\":" << es.evict_host_drain_polls

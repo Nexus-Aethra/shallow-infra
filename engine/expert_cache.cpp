@@ -152,55 +152,43 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         for (uint64_t ev : vs.events) be_->eventRelease(ev);
         vs.events.clear();
         // VRAM mode: the host expert tier is canonical, so an evicted GPU
-        // slot is dropped (no writeback).  Cross-stream fence: the compute
-        // stream may still be running the MoE kernels that read these weights.
-        // Record a compute marker and make the copy stream wait for it before
-        // the replacement H2D overwrites the slot; fence-gate the lease
-        // releases with the same marker.  The slot is re-acquired immediately
-        // by the load issued below, so drain the marker at this planning
-        // boundary before re-acquiring (demand loads already host-drain their
-        // H2D; this is one boundary wait per eviction, not a per-token sync).
+        // slot is dropped (no writeback).
+        //
+        // Stage 3 ASYNC-002 deferred generation reclamation.  The three
+        // FixedSlot leases stay bound to this stable cache slot for the
+        // slot's lifetime: issueExpertLoad reuses non-zero lease ids and its
+        // pointer-offset check proves the manager slot index equals the B
+        // slot index.  Eviction therefore never releases/re-acquires through
+        // the allocator, so no fence-gated poll_reap() is needed before the
+        // immediate same-slot reload.
+        //
+        // The GPU hazard is closed purely by stream ordering: record a
+        // compute marker and enqueue a copy-stream wait; the replacement H2D
+        // issued below is FIFO-after that wait on the same copy stream and
+        // cannot overwrite weights the previous generation's MoE kernels may
+        // still be reading.  The marker host handle is released once the wait
+        // is enqueued; the copy stream retains the event until the wait
+        // completes (same pattern as page_manager.cpp LRU eviction).
+        //
+        // Fail closed: without a marker/wait primitive we must not overwrite
+        // the slot.  There is deliberately no host eventSync/poll fallback on
+        // this hot path; a backend that cannot enqueue the wait is fatal.
         if (broker_.vram()) {
-            // D async/v1 milestone timing for the ASYNC-002 eviction drain.
-            // Stage 3 replaces the host sync/poll tail with an EVICTING
-            // generation ring + copy-stream wait; until then every VRAM
-            // eviction is counted here so the gate sees the true cost.
-            const auto evict_t0 = std::chrono::steady_clock::now();
-            uint64_t ev_syncs = 0, ev_polls = 0;
             const uint64_t compute_fence = be_->computeMarker();
-            if (compute_fence && !be_->eventWaitCopy(compute_fence)) {
-                // Fail closed: if the copy stream cannot be ordered behind the
-                // compute marker, drain on the host instead of overwriting a
-                // slot the kernel may still be reading (W7-08).
-                if (!be_->eventSync(compute_fence))
-                    throw std::runtime_error(
-                        "ExpertCache: eviction compute fence wait failed");
-                ++ev_syncs;
+            if (compute_fence == 0 || !be_->eventWaitCopy(compute_fence)) {
+                throw std::runtime_error(
+                    "ExpertCache: eviction compute fence enqueue failed at layer " +
+                    std::to_string(p->layer) + " slot " + std::to_string(slot));
             }
+            // Normalize lease residency to Ready so the reload's beginLoad()
+            // (Ready|Reserved -> Loading) is accepted.  This is a non-blocking
+            // ledger transition only; leases are retained, so there is no
+            // retire/reap and no broker sweep at this planning boundary.
             broker_.deactivate(vs.lease_gate);
             broker_.deactivate(vs.lease_up);
             broker_.deactivate(vs.lease_down);
-            broker_.releaseSlot(vs.lease_gate, compute_fence);
-            broker_.releaseSlot(vs.lease_up, compute_fence);
-            broker_.releaseSlot(vs.lease_down, compute_fence);
-            broker_.poll();
-            ++ev_polls;
-            if (compute_fence) {
-                if (!be_->eventReady(compute_fence)) {
-                    be_->eventSync(compute_fence);
-                    ++ev_syncs;
-                }
-                broker_.poll(); // reap the fence-ready leases so hint alloc succeeds
-                ++ev_polls;
-                be_->eventRelease(compute_fence);
-            }
-            if (ev_syncs > 0) ++p->stats.evict_host_drained;
-            p->stats.evict_host_drain_syncs += ev_syncs;
-            p->stats.evict_host_drain_polls += ev_polls;
-            p->stats.evict_host_drain_ns += static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - evict_t0).count());
-            vs.lease_gate = vs.lease_up = vs.lease_down = 0;
+            be_->eventRelease(compute_fence);
+            ++p->stats.evict_async_markers;
         }
     };
 
@@ -390,6 +378,12 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     waitForCompute(layer);
 
     return plan;
+}
+
+uint64_t ExpertCache::slotContentGeneration(int layer, int slot) const {
+    const LayerPool * p = pool(layer);
+    if (!p || slot < 0 || slot >= cfg_.slots_per_layer) return 0;
+    return p->slots[static_cast<size_t>(slot)].generation;
 }
 
 } // namespace si
