@@ -1,0 +1,11 @@
+--- run_w3_tests.sh	2026-12-28 15:52:29.328436288 +0800
++++ _c3_w3.sh	2026-12-28 15:55:23.830395235 +0800
+@@ -61,7 +61,7 @@
+ echo "    log: $LOG_FILE"
+ 
+ set +e
+-flock -w 3600 "$LOCK_FILE" bash -c '
++bash -c '
+   status=0
+   for bin in "$@"; do
+     echo "===== $(basename "$bin") ====="

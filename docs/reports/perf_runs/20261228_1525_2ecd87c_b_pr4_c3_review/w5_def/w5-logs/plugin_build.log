@@ -1,0 +1,17 @@
+regenerated SDK header via /home/wpp/nexus/clevis/target/release/clevis
+[1/3] compiling memory/src/*.cpp (shallow-infra-memory)
+[2/3] compiling engine/*.cpp (except main.cpp)
+[3/3] compiling entry and linking plugin .so
+----
+-rwxrwxr-x 1 wpp wpp 1.5M Dec 28 16:09 /home/wpp/si-wt/gpu-audit/.review-c3/plugins/shallow-infra-qwen4-core/build/clevis-plugin/libclevis_shallow_infra_qwen4_core.so
+exported symbols (should be only the two C entry points):
+0000000000026030 T clevis_plugin_descriptor
+0000000000026110 T clevis_plugin_entry
+NEEDED:
+ 0x0000000000000001 (NEEDED)             共享库：[libshallow_infra_hip_gfx906.so]
+ 0x0000000000000001 (NEEDED)             共享库：[libstdc++.so.6]
+ 0x0000000000000001 (NEEDED)             共享库：[libm.so.6]
+ 0x0000000000000001 (NEEDED)             共享库：[libgomp.so.1]
+ 0x0000000000000001 (NEEDED)             共享库：[libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             共享库：[libc.so.6]
+ 0x0000000000000001 (NEEDED)             共享库：[ld-linux-x86-64.so.2]

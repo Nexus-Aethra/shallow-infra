@@ -1,0 +1,11 @@
+--- run_w1_tests.sh	2026-12-28 15:52:29.328436288 +0800
++++ _c3_w1.sh	2026-12-28 15:55:23.806882916 +0800
+@@ -111,7 +111,7 @@
+ echo "== [4/4] run under flock: $LOCK =="
+ export W1_BUILD_DIR="$BUILD_DIR" W1_ENGINE_DIR="$ENGINE_DIR" W1_ROOT="$ROOT"
+ RUN_RC=0
+-flock -w 3600 "$LOCK" bash -c '
++bash -c '
+   set -euo pipefail
+   cd "$W1_ENGINE_DIR"
+   export W1_CONFIG_DIR="$W1_ROOT/configs"

@@ -10,6 +10,8 @@
 > **【2026-12-28 14:55 更新 · C2 纯拆分 delta 复审完成】** B 已推送纯拆分 commit **`2fbe23ecbcfda14321a8524a0d84637051d20046`**（PR #4 新 HEAD，38 files +28224/−480 为 PR 累计；C2 delta 本身仅 6 files +774/−706）。D 在隔离树 `.review-b2`（detached 已从 `c1cc30e` 移至 `2fbe23e`）完成 delta 复审：**🟢 C2 纯拆分 delta GO（可合并）**——43/43 顶层函数逐字搬移、代码行零增删（新独有 8 行全部为模块注释）、5 个 TU 最大 370 行、include/花括号/源列表/链接完整；W4 500/802 checks、W5 默认与 `SI_W5_EXPERT_ASYNC_DEMAND=1` 两口径均 rc0，计数与 `c1cc30e` 逐项一致，测后卫生回 90,603,520 B/KFD=0/:8080 free。详见 **§11**。
 >
 > **合并状态提醒（14:52 实时 gh + 只读 merge-tree）**：main 已前进至 **`ab515785c5d7a4f15e564ad64e6f17c19345c64f`**（A PR #3 已合并），PR #4 实时 **mergeable=CONFLICTING / mergeStateStatus=DIRTY**；`git merge-tree --write-tree 2fbe23e ab51578` 显示**唯一内容冲突为 `engine/tests/check_w5_stats.py`**（B 的 W9 守恒断言 × A 的 W7 sync 断言，需做并集；C 的 MTP 断言已在 c98d945 基线内），引擎 .cpp/.hpp 无冲突。PR #4 整体仍沿用 §1 的 🟡 CONDITIONAL GO 分期口径：**C2 行数债本次清偿**，C3 合并树联合 W5 集成验证待 B merge main `ab51578` 解冲突后在 GPU 独占下执行。
+>
+> **【2026-12-28 16:25 更新 · C3 最终合并树独立集成复核完成】** B 已合入 origin/main `48baab3`（含 E PR#5），PR #4 最终 HEAD **`2ecd87cc35e9d61c3c489dcbfcce012d4d077808`** 经 gh 核验 **MERGEABLE/CLEAN**。D 在全局 flock 独占下干净重跑 W1–W4 + W5 默认/`SI_W5_EXPERT_ASYNC_DEMAND=1` 双口径，六步全部 rc=0、`W5_TESTS: ALL PASSED`：W7 守恒（10629→6162，reasons 求和守恒、fallbacks=0）、async demand 阻塞等待 428.113ms/4467 同步 → 0、blocking_loads 1489→0、async finalized 1489、wait_events 4467、eviction marker=11/host_drained=0、MTP cleanup events=140、ids/text 逐字一致、双口径字节/峰值零漂移；静态扫描 43 条（P0×2 存量 ASYNC-001/P1×21/P2×20），**ASYNC-002 已净消除**；卫生 VRAM 全程 90,603,520 B/KFD 空/:8080 free。**最终结论：🟢 GO（仅余阶段 3 存量条件，无 PR #4 合并阻断）**。完整报告：[`REVIEW_B_PR4_C3_2ECD87C_20261228.md`](REVIEW_B_PR4_C3_2ECD87C_20261228.md)；证据 `perf_runs/20261228_1525_2ecd87c_b_pr4_c3_review/`。
 
 ---
 

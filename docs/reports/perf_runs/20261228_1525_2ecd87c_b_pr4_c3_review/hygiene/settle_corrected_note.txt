@@ -1,0 +1,10 @@
+NOTE (2026-12-28 16:2x): driver settle.txt parser bug — `grep -oE '[0-9]+' | head -1`
+matched the GPU index "0" in "GPU[0]" instead of the VRAM byte count, so the
+recorded "vram=0" is a parsing artifact, NOT a measured VRAM value.
+Authoritative post-run measurements (raw, unparsed):
+- hygiene/99_final.txt  16:16:21  VRAM Total Used = 90,603,520 B; KFD proc list empty; :8080 free; no residual procs
+- hygiene/100_after_release.txt 16:16:21 identical
+- w5_def/w5-logs/rocm_after.txt 16:1x 90,603,520 B; rocm_pids_after.log "No KFD PIDs currently running"
+- w5_async/w5-logs/rocm_after.txt same; both run.log hygiene tails: "post-run VRAM used bytes: 90603520"
+- hygiene/00_preflight.txt 15:55:50 baseline 90,603,520 B
+Therefore VRAM delta across the whole exclusive window = 0 B (baseline 90,603,520 B).

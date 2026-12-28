@@ -1,0 +1,11 @@
+--- run_w2_tests.sh	2026-12-28 15:52:29.328436288 +0800
++++ _c3_w2.sh	2026-12-28 15:55:23.819394720 +0800
+@@ -167,7 +167,7 @@
+ echo "== [run] flock -w 3600 $LOCK"
+ set +e
+ # Run both binaries even if the first fails, so one run reports every module.
+-flock -w 3600 "$LOCK" bash -c "cd '$ENGINE_DIR'; '$BUILD_DIR/test_gpu_qsa_indexer'; rc1=\$?; '$BUILD_DIR/test_gpu_qsa_attention'; rc2=\$?; echo \"[run] indexer_rc=\$rc1 attention_rc=\$rc2\"; if [ \$rc1 -ne 0 ] || [ \$rc2 -ne 0 ]; then exit 1; fi"
++bash -c "cd '$ENGINE_DIR'; '$BUILD_DIR/test_gpu_qsa_indexer'; rc1=\$?; '$BUILD_DIR/test_gpu_qsa_attention'; rc2=\$?; echo \"[run] indexer_rc=\$rc1 attention_rc=\$rc2\"; if [ \$rc1 -ne 0 ] || [ \$rc2 -ne 0 ]; then exit 1; fi"
+ TEST_RC=$?
+ set -e
+ 

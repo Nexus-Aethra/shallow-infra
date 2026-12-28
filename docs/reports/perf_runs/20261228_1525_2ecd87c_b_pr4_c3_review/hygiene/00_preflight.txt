@@ -1,0 +1,9 @@
+timestamp 2026-12-28 15:55:50
+-- vram --
+GPU[0]		: VRAM Total Used Memory (B): 90603520
+-- kfd --
+
+-- :8080 --
+free
+-- procs --
+none

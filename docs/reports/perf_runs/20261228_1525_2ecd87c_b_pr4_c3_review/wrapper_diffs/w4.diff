@@ -1,0 +1,11 @@
+--- run_w4_tests.sh	2026-12-28 15:52:29.328436288 +0800
++++ _c3_w4.sh	2026-12-28 15:55:23.842473815 +0800
+@@ -93,7 +93,7 @@
+   # skip the mandatory hygiene checks below.
+   GPU_RC=0
+   set +e
+-  flock -w 3600 /home/wpp/si-wt/.gpu_test.lock bash -c \
++  bash -c \
+     "W4_GPU_TEST=1 '$BIN_DIR/test_expert_cache' ../configs"
+   GPU_RC=$?
+   set -e
