@@ -42,6 +42,17 @@ run_suite() {
     -o "$dir/test_model_slots"
   "$dir/test_model_slots"
 
+  "$CXX" "${flags[@]}" -I"$ROOT/engine" \
+    "$ROOT/engine/tests/test_backend_automation.cpp" "$ROOT/engine/model_slot.cpp" \
+    -o "$dir/test_backend_automation"
+  "$dir/test_backend_automation"
+
+  "$CXX" "${flags[@]}" -I"$ROOT/engine" -I"$ROOT/plugins/shallow-infra-backend-mi50/cpp" \
+    "$ROOT/plugins/shallow-infra-backend-mi50/tests/test_gfx906_automation.cpp" \
+    "$ROOT"/plugins/shallow-infra-backend-mi50/cpp/gfx906_automation*.cpp \
+    -o "$dir/test_gfx906_automation"
+  "$dir/test_gfx906_automation"
+
   if [[ -n "$NEXUSDB_REAL_LIB" ]]; then
     "$CXX" "${flags[@]}" -I"$ROOT/engine" -I"$ROOT/memory/include" -I"$ROOT/memory/tests" \
       "$ROOT/engine/tests/test_nexusdb_model_slot_authority.cpp" \

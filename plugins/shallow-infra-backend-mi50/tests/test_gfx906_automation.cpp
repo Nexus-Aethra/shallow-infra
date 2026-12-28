@@ -1,0 +1,400 @@
+// CPU-only tests for the MI50 backend automation adapter.  Raw gfx906 kernel
+// symbols are replaced by recording stubs; no HIP runtime or GPU is needed.
+#include "gfx906_automation.hpp"
+
+#include "gfx906_moe_grouped_abi.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace si;
+using namespace si::mi50;
+
+namespace {
+
+int g_fails = 0;
+void check(bool ok, const char * msg) {
+    if (!ok) { std::printf("FAIL: %s\n", msg); ++g_fails; }
+}
+
+struct Calls {
+    int add = 0, rmsnorm = 0, argmax = 0, qgemv = 0, qgemm = 0, fgemm = 0;
+    int softmax = 0, topk = 0, grouped = 0;
+    int swiglu = 0, hc_mix = 0, qsa_attn = 0, gdn_norm = 0, ple_gate = 0;
+    void * last_stream = nullptr;
+    int last_qgemv_type = -1, last_qgemv_rows = 0, last_qgemv_cols = 0;
+    size_t last_qgemv_row_bytes = 0;
+    int last_rmsnorm_rows = 0, last_rmsnorm_n = 0, last_rmsnorm_stride = -1;
+    float last_rmsnorm_eps = 0.0f;
+    SiGfxMoeGroupedArgs last_grouped{};
+    int64_t last_softmax_tokens = 0, last_softmax_experts = 0;
+    int last_topk_k = 0;
+    int return_code = 0;
+} g_calls;
+
+} // namespace
+
+extern "C" {
+int si_hip_gfx906_vec_add_f32(void * stream, float *, const float *, const float *, int n) {
+    (void)n; g_calls.add++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_vec_rmsnorm_f32(void * stream, const float *, const float *, float *,
+                                  int rows, int n, float eps, int w_row_stride) {
+    g_calls.rmsnorm++; g_calls.last_stream = stream; g_calls.last_rmsnorm_rows = rows;
+    g_calls.last_rmsnorm_n = n; g_calls.last_rmsnorm_eps = eps;
+    g_calls.last_rmsnorm_stride = w_row_stride; return g_calls.return_code;
+}
+int si_hip_gfx906_vec_argmax_f32(void * stream, const float *, int32_t *, int, int) {
+    g_calls.argmax++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_qgemv_on_stream(void * stream, int w_type, const void *, const float *,
+                                  float *, int rows, int cols, size_t row_bytes) {
+    g_calls.qgemv++; g_calls.last_stream = stream; g_calls.last_qgemv_type = w_type;
+    g_calls.last_qgemv_rows = rows; g_calls.last_qgemv_cols = cols;
+    g_calls.last_qgemv_row_bytes = row_bytes; return g_calls.return_code;
+}
+int si_hip_gfx906_qgemm_on_stream(void * stream, int, const void *, const float *,
+                                  float *, int, int, int, size_t) {
+    g_calls.qgemm++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_fgemm_on_stream(void * stream, int, const void *, const float *,
+                                  float *, int, int, int, size_t) {
+    g_calls.fgemm++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_moe_softmax_f32(void * stream, const float *, float *, int tokens, int n_experts) {
+    g_calls.softmax++; g_calls.last_stream = stream; g_calls.last_softmax_tokens = tokens;
+    g_calls.last_softmax_experts = n_experts; return g_calls.return_code;
+}
+int si_hip_gfx906_moe_topk_renorm_f32(void * stream, const float *, int32_t *, float *,
+                                      int, int, int top_k, float, int) {
+    g_calls.topk++; g_calls.last_stream = stream; g_calls.last_topk_k = top_k;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_moe_grouped_on_stream(void * stream, const SiGfxMoeGroupedArgs * args) {
+    g_calls.grouped++; g_calls.last_stream = stream;
+    if (args) g_calls.last_grouped = *args;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_vec_swiglu_f32(void * stream, const float *, const float *, float *, int) {
+    g_calls.swiglu++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_vec_fill_zero_f32(void * stream, float *, int) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_vec_rope_partial_f32(void * stream, float *, const int32_t *, int,
+                                      int, int, int, int, float) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_hc_prepare_f32(void * stream, const float *, float *, float *,
+                                int, int, float, int) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_hc_mix_f32(void * stream, const float *, const float *, float *, int, int) {
+    g_calls.hc_mix++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_hc_combine_f32(void * stream, float *, const float *, const float *, int, int) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_gdn_gate_f32(void * stream, const float *, const float *, const float *,
+                              float *, float *, int, int, int) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_gdn_conv1d_silu_f32(void * stream, const float *, int, const float *,
+                                     float *, float *, int, int, int, int, int) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_gdn_delta_f32(void * stream, const float *, const float *, const float *,
+                               const float *, const float *, float *, float *,
+                               int, int, int, int, int, int, float) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_gdn_gated_rmsnorm_f32(void * stream, const float *, const float *,
+                                       const float *, float *, int, int, float, int) {
+    g_calls.gdn_norm++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_ple_gate_f32(void * stream, const float *, const float *, const float *,
+                              float *, float *, int, int) {
+    g_calls.ple_gate++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_ple_conv_residual_f32(void * stream, const float *, const float *,
+                                       const float *, float *, float *, float *,
+                                       int, int, int, int) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_attn_qk_preprocess(void * stream, float *, float *,
+                                        const float *, const float *, int, int,
+                                        int, int, int, int, int, float, float) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_attn_kv_append(void * stream, const float *, const float *,
+                                    float *, float *, const int32_t *, int, int,
+                                    int, int, int, int, int, int32_t *) {
+    g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_attn_f32(void * stream, const float *, const float *, const float *,
+                              const int32_t *, const int32_t *, const int32_t *,
+                              float *, int32_t *, int, int, int, int, int, int,
+                              int, int, int, int, int, int, float) {
+    g_calls.qsa_attn++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+} // extern "C"
+
+namespace {
+
+struct Fixture {
+    std::vector<uint8_t> xbuf = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> wbuf = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> ybuf = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> idxbuf = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> logits = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> probs = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> ids = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> weights = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> gate = std::vector<uint8_t>(1024, 0);
+    std::vector<uint8_t> up = std::vector<uint8_t>(1024, 0);
+    std::vector<uint8_t> down = std::vector<uint8_t>(1024, 0);
+    std::vector<uint8_t> slotmap = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> tokexp = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> tokw = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> moe_out = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> ws = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> arena = std::vector<uint8_t>(256, 0);
+    std::vector<uint8_t> qbuf = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> kpool = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> vpool = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> blocktable = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> qout = std::vector<uint8_t>(512, 0);
+    uint32_t gen_table[4] = {};
+
+    std::vector<NonExpertParamRegion> regions;
+    ExpertLayerRuntime expert{};
+    ModelSlotView view{};
+    ModelMountPlan plan{};
+
+    void addRegion(const std::string & name, std::vector<uint8_t> & buf) {
+        NonExpertParamRegion r;
+        r.name = name;
+        r.bytes = buf.size();
+        r.device_ptr = buf.data();
+        r.resident = true;
+        regions.push_back(r);
+    }
+    void addTensor(const std::string & name, const std::string & region,
+                   uint64_t bytes, const char * quant = "0") {
+        (void)quant;
+        plan.tensors.push_back({name, region, 0, bytes, 0, 0, 0});
+    }
+    Fixture() {
+        addRegion("x", xbuf);
+        addRegion("w", wbuf);
+        addRegion("y", ybuf);
+        addRegion("idx", idxbuf);
+        addRegion("logits", logits);
+        addRegion("probs", probs);
+        addRegion("ids", ids);
+        addRegion("weights", weights);
+        addRegion("gate", gate);
+        addRegion("up", up);
+        addRegion("down", down);
+        addRegion("slotmap", slotmap);
+        addRegion("tokexp", tokexp);
+        addRegion("tokw", tokw);
+        addRegion("moe_out", moe_out);
+        addRegion("q", qbuf);
+        addRegion("kpool", kpool);
+        addRegion("vpool", vpool);
+        addRegion("blocktable", blocktable);
+        addRegion("qout", qout);
+
+        expert.layer = 0;
+        expert.num_experts = 4;
+        expert.reserved_slots = 2;
+        expert.segment_bytes = 128;
+        expert.slot_arena = arena.data();
+        expert.generation_table = gen_table;
+
+        view.slot_id = 0;
+        view.generation = 11;
+        view.model_id = "mi50-test";
+        view.non_expert_regions = regions.data();
+        view.non_expert_count = regions.size();
+        view.expert_layers = &expert;
+        view.expert_layer_count = 1;
+        view.workspace = ws.data();
+        view.workspace_bytes = ws.size();
+
+        addTensor("x", "non_expert:x", 512);
+        addTensor("w", "non_expert:w", 512);
+        addTensor("y", "non_expert:y", 64);
+        addTensor("idx", "non_expert:idx", 16);
+        addTensor("logits", "non_expert:logits", 16);
+        addTensor("probs", "non_expert:probs", 16);
+        addTensor("ids", "non_expert:ids", 8);
+        addTensor("weights", "non_expert:weights", 8);
+        addTensor("gate", "non_expert:gate", 512);
+        addTensor("up", "non_expert:up", 512);
+        addTensor("down", "non_expert:down", 512);
+        addTensor("slotmap", "non_expert:slotmap", 16);
+        addTensor("tokexp", "non_expert:tokexp", 8);
+        addTensor("tokw", "non_expert:tokw", 8);
+        addTensor("moe_out", "non_expert:moe_out", 16);
+        addTensor("scratch", "workspace", 64);
+        addTensor("arena", "expert:0", 16);
+        addTensor("q", "non_expert:q", 64);
+        addTensor("kpool", "non_expert:kpool", 512);
+        addTensor("vpool", "non_expert:vpool", 512);
+        addTensor("blocktable", "non_expert:blocktable", 16);
+        addTensor("qout", "non_expert:qout", 64);
+
+        plan.model_id = "mi50-test";
+        auto addOp = [&](const std::string & name, const std::string & op,
+                         std::vector<std::string> ins, std::vector<std::string> outs,
+                         std::map<std::string, std::string> attrs) {
+            ModelOpDesc d;
+            d.name = name; d.op = op; d.inputs = std::move(ins);
+            d.outputs = std::move(outs); d.attrs = std::move(attrs);
+            plan.operations.push_back(std::move(d));
+        };
+        addOp("rmsnorm", "vec.rmsnorm", {"x", "w"}, {"y"},
+              {{"rows", "1"}, {"n", "4"}, {"eps", "1e-5"}, {"w_row_stride", "0"}});
+        addOp("argmax", "vec.argmax", {"y"}, {"idx"}, {{"rows", "1"}, {"n", "4"}});
+        addOp("gemm", "gemm", {"w", "x"}, {"y"},
+              {{"w_type", "8"}, {"rows", "4"}, {"cols", "32"}, {"m", "1"},
+               {"row_bytes", "34"}});
+        addOp("softmax", "moe.softmax", {"logits"}, {"probs"},
+              {{"tokens", "1"}, {"n_experts", "4"}});
+        addOp("topk", "moe.topk", {"probs"}, {"ids", "weights"},
+              {{"tokens", "1"}, {"n_experts", "4"}, {"top_k", "2"},
+               {"renorm_floor", "0"}, {"renorm", "1"}});
+        addOp("grouped", "moe.grouped",
+              {"gate", "up", "down", "slotmap", "tokexp", "tokw", "x", "scratch"},
+              {"moe_out"},
+              {{"w_type", "8"}, {"down_w_type", "0"}, {"n_tokens", "1"},
+               {"top_k", "2"}, {"n_slots", "2"}, {"n_experts", "4"},
+               {"hidden", "4"}, {"ff", "4"}, {"slot_stride_gate_up", "136"},
+               {"slot_stride_down", "136"}, {"scratch_bytes", "64"}});
+        addOp("add", "vec.add", {"x", "y"}, {"y"}, {{"n", "8"}});
+        addOp("swiglu", "vec.swiglu", {"x", "y"}, {"y"}, {{"n", "8"}});
+        addOp("hcmix", "hc.mix", {"x", "y"}, {"y"}, {{"hc", "2"}, {"hidden", "4"}});
+        addOp("gdnnorm", "gdn.gated_rmsnorm", {"y", "x"}, {"y"},
+              {{"n_v_heads", "1"}, {"v_dim", "4"}, {"eps", "1e-5"},
+               {"w_row_stride", "0"}});
+        addOp("plegate", "ple.gate", {"x", "y", "q"}, {"qout"},
+              {{"hc", "2"}, {"hidden", "4"}});
+        addOp("qsaattn", "qsa.attn", {"q", "kpool", "vpool", "blocktable"}, {"qout"},
+              {{"M", "1"}, {"pos0", "0"}, {"n_heads", "1"}, {"n_kv_heads", "1"},
+               {"head_dim", "4"}, {"page_tokens", "4"}, {"n_phys_pages", "2"},
+               {"n_logical_pages", "2"}, {"page_stride_elems", "16"},
+               {"cells_stride", "0"}, {"dense", "1"}, {"has_gate", "0"},
+               {"scale", "0.5"}});
+    }
+};
+
+void resetCalls() { g_calls = Calls{}; }
+
+void testAutomationFlow() {
+    resetCalls();
+    Fixture f;
+    Mi50BackendSlotPlugin plugin;
+    void * script = nullptr;
+    std::string err;
+    check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
+          "MI50 generateScript succeeds");
+    check(script != nullptr && plugin.opCount(script) == 12, "twelve MI50 ops compiled");
+    BackendRunRequest req;
+    req.stream = reinterpret_cast<void *>(0xabc);
+    req.expected_generation = 11;
+    check(plugin.runToken(script, req, &err), "MI50 runToken succeeds");
+    check(g_calls.rmsnorm == 1 && g_calls.last_stream == req.stream,
+          "rmsnorm launched on request stream");
+    check(g_calls.last_rmsnorm_rows == 1 && g_calls.last_rmsnorm_n == 4 &&
+              g_calls.last_rmsnorm_stride == 0,
+          "rmsnorm attrs forwarded");
+    check(g_calls.argmax == 1, "argmax launched");
+    check(g_calls.qgemv == 1 && g_calls.last_qgemv_type == 8 &&
+              g_calls.last_qgemv_rows == 4 && g_calls.last_qgemv_cols == 32 &&
+              g_calls.last_qgemv_row_bytes == 34, "qgemv launched with attrs");
+    check(g_calls.softmax == 1 && g_calls.last_softmax_tokens == 1 &&
+              g_calls.last_softmax_experts == 4, "moe.softmax launched");
+    check(g_calls.topk == 1 && g_calls.last_topk_k == 2, "moe.topk launched");
+    check(g_calls.grouped == 1 && g_calls.last_grouped.n_tokens == 1 &&
+              g_calls.last_grouped.top_k == 2 && g_calls.last_grouped.hidden == 4 &&
+              g_calls.last_grouped.ff == 4 && g_calls.last_grouped.scratch != nullptr &&
+              g_calls.last_grouped.scratch_bytes == 64,
+          "moe.grouped args assembled");
+    check(g_calls.add == 1, "vec.add launched");
+    check(g_calls.swiglu == 1 && g_calls.hc_mix == 1 && g_calls.qsa_attn == 1 &&
+              g_calls.gdn_norm == 1 && g_calls.ple_gate == 1,
+          "extended vec/hc/qsa/gdn/ple ops launched");
+    plugin.destroyScript(script);
+}
+
+void testErrors() {
+    resetCalls();
+    Fixture f;
+    Mi50BackendSlotPlugin plugin;
+    std::string err;
+    void * script = nullptr;
+
+    ModelMountPlan bad = f.plan;
+    bad.operations[0].attrs.erase("rows");
+    check(!plugin.generateScript(f.view, bad, nullptr, 0, &script, &err),
+          "missing attr rejected");
+    check(err.find("rows") != std::string::npos, "missing attr named in error");
+
+    bad = f.plan;
+    bad.operations[2].attrs["rows"] = "999";
+    check(!plugin.generateScript(f.view, bad, nullptr, 0, &script, &err),
+          "too-small tensor rejected");
+
+    bad = f.plan;
+    bad.operations[5].inputs.pop_back();
+    check(!plugin.generateScript(f.view, bad, nullptr, 0, &script, &err),
+          "moe.grouped missing scratch rejected");
+
+    resetCalls();
+    g_calls.return_code = -7;
+    check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
+          "generate before injected launch failure");
+    BackendRunRequest req;
+    req.stream = reinterpret_cast<void *>(0x1);
+    check(!plugin.runToken(script, req, &err), "kernel error propagates");
+    plugin.destroyScript(script);
+    g_calls.return_code = 0;
+}
+
+void testCFactory() {
+    resetCalls();
+    void * raw = si_mi50_backend_slot_plugin_create();
+    check(raw != nullptr, "C ABI factory creates plugin");
+    if (!raw) return;
+    auto * derived = static_cast<Mi50BackendSlotPlugin *>(raw);
+    auto * plugin = static_cast<IBackendSlotPlugin *>(derived);
+    auto * exec = static_cast<IBackendSlotExecutor *>(derived);
+    Fixture f;
+    void * script = nullptr;
+    std::string err;
+    check(plugin->generateScript(f.view, f.plan, nullptr, 0, &script, &err),
+          "factory plugin generates script");
+    BackendRunRequest req;
+    req.stream = reinterpret_cast<void *>(0x9);
+    check(exec->runToken(script, req, &err), "factory plugin executes script");
+    plugin->destroyScript(script);
+    si_mi50_backend_slot_plugin_destroy(raw);
+}
+
+} // namespace
+
+int main() {
+    testAutomationFlow();
+    testErrors();
+    testCFactory();
+    if (g_fails != 0) {
+        std::printf("test_gfx906_automation: %d FAILURES\n", g_fails);
+        return 1;
+    }
+    std::printf("test_gfx906_automation: OK\n");
+    return 0;
+}

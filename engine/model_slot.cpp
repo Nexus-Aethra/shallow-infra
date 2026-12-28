@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <set>
 #include <sstream>
 
 namespace si {
@@ -52,6 +53,16 @@ uint64_t planHash(const ModelMountPlan & plan) {
     }
     for (const auto & s : plan.state_layouts) {
         mixU(s.kind); mixU(s.page_bytes); mixU(s.reserved_hint_bytes);
+    }
+    for (const auto & t : plan.tensors) {
+        mix(t.name); mix(t.region); mixU(t.offset); mixU(t.bytes);
+        mixU(t.quant); mixU(t.layer); mixU(t.flags);
+    }
+    for (const auto & o : plan.operations) {
+        mix(o.name); mix(o.op); mixU(o.layer);
+        for (const auto & in : o.inputs) mix(in);
+        for (const auto & out : o.outputs) mix(out);
+        for (const auto & kv : o.attrs) { mix(kv.first); mix(kv.second); }
     }
     return h ? h : 1;
 }
@@ -228,6 +239,40 @@ bool ModelSlotManager::normalizePlan(ModelMountPlan * plan, std::string * err) {
             return false;
         }
         expert_bytes += static_cast<uint64_t>(e.reserved_slots) * e.segment_bytes;
+    }
+    std::set<std::string> tensor_names;
+    for (const auto & t : plan->tensors) {
+        if (t.name.empty() || t.region.empty() || t.bytes == 0) {
+            setErr(err, "tensor descriptor requires name, region and non-zero bytes");
+            return false;
+        }
+        if (!tensor_names.insert(t.name).second) {
+            setErr(err, "duplicate tensor name in mount plan: " + t.name);
+            return false;
+        }
+    }
+    std::set<std::string> op_names;
+    for (const auto & o : plan->operations) {
+        if (o.name.empty() || o.op.empty()) {
+            setErr(err, "operation descriptor requires name and op key");
+            return false;
+        }
+        if (!op_names.insert(o.name).second) {
+            setErr(err, "duplicate operation name in mount plan: " + o.name);
+            return false;
+        }
+        for (const auto & in : o.inputs) {
+            if (!tensor_names.count(in)) {
+                setErr(err, "operation " + o.name + " references unknown input tensor: " + in);
+                return false;
+            }
+        }
+        for (const auto & out : o.outputs) {
+            if (!tensor_names.count(out)) {
+                setErr(err, "operation " + o.name + " references unknown output tensor: " + out);
+                return false;
+            }
+        }
     }
     const uint64_t computed = non_expert_bytes + expert_bytes;
     if (plan->total_required_bytes == 0) plan->total_required_bytes = computed;

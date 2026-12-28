@@ -135,3 +135,21 @@
 - 测试：`test_nexusdb_model_slot_authority`（真实 `libnexusdb.so` + fake driver）验证
   mount/metadata/lease 数量/对象数/HBM bytes/卸载后 catalog=0 与 VramManager used=0，以及
   HBM 池耗尽时 reserve 失败回滚无对象/lease 残留；已纳入 `engine/tests/run_model_slot_tests.sh`。
+
+
+## D-015 Backend 自动化层 v1（2026-12-29）
+
+- 新增 `engine/backend_automation.hpp`：模型声明式 tensor/op 描述经
+  `AutomatedBackendSlotPlugin::generateScript()` 解析为固定 device 绑定的连续脚本，
+  `runToken()` 按依赖顺序异步分发所有 op；无分配、无同步、generation guard、prepare/launch
+  失败回滚与逆序销毁、统计计数。`ModelMountPlan` 增加 `tensors/operations`，
+  `ModelSlotView` 增加可选 `workspace/workspace_bytes`；plan hash 纳入两者。
+- 新增 MI50 backend 适配 `plugins/shallow-infra-backend-mi50/cpp/gfx906_automation*.cpp`：
+  `Mi50BackendSlotPlugin` 在 `BackendOpRegistry` 注册 22 个基于现有 gfx906 raw ABI 的 op
+  （vec/gemm/moe/hc/gdn/ple/qsa），导出 C ABI factory
+  `si_mi50_backend_slot_plugin_create/destroy`；不分配显存、不同步、不嵌入 memory。
+- 测试：`engine/tests/run_model_slot_tests.sh` 新增 `test_backend_automation` 与
+  `test_gfx906_automation`（plain + ASan/UBSan）；插件构建门禁检查 factory 导出。
+- 范围边界：本 PR 只做 backend 自动化脚本与算子包装；Qwen4 model 插件 emit op/tensor、
+  engine runtime 接线、workspace authority 分配、状态页 device pointer、HIP Graph 优化
+  留待后续 PR。

@@ -19,6 +19,7 @@
 | `06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md` | 验收硬指标、静态扫描、测试命令、质量/预测/显存/性能门 | 子代理并行线 C（`s_000qvVYVupk`） | `/home/wpp/si-wt/test-gates-design` · `gpu/design-test-gates` | 已提交并 push（commit `8ae23fbd5153f82f6794b2a2d9ad0250ccc9936f`，344 行；含 97.10% 口径校正） |
 | `07_CLEVIS_DIRECT_ABI_AND_MEMORY_SERVICE.md` | Clevis 可信直连动态库/纯 C ABI/加载期校验/生命周期/HostServices + 显存独立共享库与 direct wrapper | 架构文档协调线 | `/home/wpp/si-wt/arch-docs` · `gpu/design-arch-docs` | 已提交并 push（随 `gpu/design-arch-docs`） |
 | `10_BACKEND_DRIVER_AND_MODEL_SLOTS.md` | Backend driver contract、ModelMemoryService、ModelSlot 抽象与参数导入 | Main/实现线 | `/home/wpp/si-wt/backend-slot` · `feat/backend-driver-model-slots` | 实现并测试（2026-12-29） |
+| `11_BACKEND_AUTOMATION_LAYER.md` | Backend 自动化层：声明式 tensor/op 组装、op registry、连续脚本 runToken | Main/实现线 | `/home/wpp/si-wt/backend-automation` · `feat/backend-automation` | 实现并测试（2026-12-29） |
 | `08_ENGINE_MODEL_BACKEND_PLUGIN_LAYOUT.md` | 主 engine / 模型子插件 / 硬件子插件分解、所有权、bundle/v-kernel 逻辑分层与 primary group | 架构文档协调线 | `/home/wpp/si-wt/arch-docs` · `gpu/design-arch-docs` | 已提交并 push（随 `gpu/design-arch-docs`） |
 | `DESIGN_LOG.md` | 设计决策留痕（D-001…）、口径变更、superseded 记录 | 架构文档协调线 | `/home/wpp/si-wt/arch-docs` · `gpu/design-arch-docs` | 随本批维护 |
 

@@ -66,6 +66,37 @@ struct ModelStateLayoutDesc {
     uint64_t reserved_hint_bytes = 0; // budget hint only; not force-allocated
 };
 
+// Declarative tensor view described by the model plugin.  `region` selects a
+// slot-owned allocation resolved by engine/backend automation:
+//   * "workspace"             -> ModelSlotView::workspace + offset
+//   * "non_expert:<name>"     -> matching NonExpertParamRegion + offset
+//   * "expert:<layer>"        -> matching ExpertLayerRuntime slot arena + offset
+// The model plugin owns layout semantics; engine only validates bounds and
+// exposes device pointers.  State pages are intentionally not addressable
+// here until the state-paging API exposes a device base pointer.
+struct ModelTensorDesc {
+    std::string name;
+    std::string region;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    uint32_t quant = 0;
+    uint32_t layer = 0;
+    uint32_t flags = 0;
+};
+
+// One linear command in the model's per-token execution graph.  `inputs` and
+// `outputs` reference ModelTensorDesc names.  Operations execute in vector
+// order; the model plugin emits a dependency-ordered list.  `op` is an opaque
+// backend op key; engine never interprets model-specific semantics.
+struct ModelOpDesc {
+    std::string name;
+    std::string op;
+    uint32_t layer = 0;
+    std::vector<std::string> inputs;
+    std::vector<std::string> outputs;
+    std::map<std::string, std::string> attrs;
+};
+
 struct ModelMountPlan {
     std::string model_id;
     std::string model_family;
@@ -74,6 +105,8 @@ struct ModelMountPlan {
     std::vector<ModelParamObjectDesc> non_expert;
     std::vector<ModelExpertLayerDesc> expert_layers;
     std::vector<ModelStateLayoutDesc> state_layouts;
+    std::vector<ModelTensorDesc> tensors;
+    std::vector<ModelOpDesc> operations;
     uint64_t total_required_bytes = 0; // normalized by ModelSlotManager
 };
 
@@ -145,6 +178,10 @@ struct ModelSlotView {
     const ExpertLayerRuntime * expert_layers = nullptr;
     size_t expert_layer_count = 0;
     const StateNamespaceReservation * state = nullptr;
+    // Optional engine-owned scratch allocation for activation/scratch tensors.
+    // It is not part of the parameter/expert reservation ledger.
+    void * workspace = nullptr;
+    uint64_t workspace_bytes = 0;
 };
 
 struct ModelSlotStats {
