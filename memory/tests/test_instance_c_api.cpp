@@ -86,6 +86,9 @@ static void testInstanceLifecycleAndPool(MockBackend & b, si_memory_backend_ops_
     uint32_t live = 99;
     CHECK_ST(si_memory_instance_live_handles(inst, &live), SI_MEMORY_OK);
     CHECK(live == 0);
+    // P2-4: bad token while an instance exists -> INVALID_ARGUMENT
+    CHECK_ST(si_memory_instance_live_handles((si_memory_instance_t *)0x1, &live),
+             SI_MEMORY_ERR_INVALID_ARGUMENT);
 
     // ---- page pool C API ----
     si_page_pool_config_t pc{};
@@ -151,6 +154,53 @@ static void testInstanceLifecycleAndPool(MockBackend & b, si_memory_backend_ops_
     CHECK_ST(si_page_pool_device_base(pool, &base), SI_MEMORY_OK);
     CHECK(base != nullptr);
     CHECK_ST(si_page_pool_generation_table(pool, (const uint32_t **)&base), SI_MEMORY_OK);
+    // P1-4/P2: dirty READY rejects begin_load; explicit discard is the only
+    // way to drop dirty content -> FREE; then reallocate/load/retire cleanly.
+    CHECK_ST(si_page_pool_mark_dirty(pool, phys), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_begin_load(pool, phys, src, sizeof(src)),
+             SI_MEMORY_ERR_BAD_STATE);
+    // Explicit promote/demote swap interface: dirty D2H writeback via demote,
+    // fail-closed while borrowed, clean/poll clears dirty, inactive fail-closed.
+    CHECK_ST(si_page_pool_promote(pool, phys, src, sizeof(src)),
+             SI_MEMORY_ERR_BAD_STATE);  // dirty READY rejected (P1-4)
+    CHECK_ST(si_page_pool_acquire(pool, phys), SI_MEMORY_OK);
+    uint8_t dst[4096];
+    std::memset(dst, 0, sizeof(dst));
+    CHECK_ST(si_page_pool_demote(pool, phys, dst, sizeof(dst)),
+             SI_MEMORY_ERR_BAD_STATE);  // borrowed page cannot demote
+    CHECK_ST(si_page_pool_release(pool, phys), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_demote(pool, phys, dst, sizeof(dst)), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_page_state(pool, phys, &stv), SI_MEMORY_OK);
+    CHECK(stv == SI_PAGE_STATE_SPILLING);
+    CHECK_ST(si_page_pool_acquire(pool, phys), SI_MEMORY_ERR_BAD_STATE);
+    CHECK_ST(si_page_pool_poll(pool, &done, &errs), SI_MEMORY_OK);
+    CHECK(done == 1 && errs == 0);
+    CHECK_ST(si_page_pool_page_info(pool, phys, &pi), SI_MEMORY_OK);
+    CHECK(pi.state == SI_PAGE_STATE_READY && pi.dirty == 0 && pi.generation == 1);
+    CHECK(dst[0] == 0xAB && dst[sizeof(dst) - 1] == 0xAB);
+    // clean READY can be explicitly promoted again (H2D), then discarded.
+    std::memset(dst, 0xCD, sizeof(dst));
+    CHECK_ST(si_page_pool_promote(pool, phys, dst, sizeof(dst)), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_poll(pool, &done, &errs), SI_MEMORY_OK);
+    CHECK(done == 1 && errs == 0);
+    CHECK_ST(si_page_pool_promote(pool, phys, nullptr, sizeof(dst)),
+             SI_MEMORY_ERR_INVALID_ARGUMENT);
+    CHECK_ST(si_page_pool_demote(pool, phys, dst, 0),
+             SI_MEMORY_ERR_OUT_OF_RANGE);
+    CHECK_ST(si_page_pool_discard(pool, phys), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_page_state(pool, phys, &stv), SI_MEMORY_OK);
+    CHECK(stv == SI_PAGE_STATE_FREE);
+    // unmapped/FREE page: promote & demote fail closed (no silent overwrite)
+    CHECK_ST(si_page_pool_promote(pool, phys, dst, sizeof(dst)),
+             SI_MEMORY_ERR_BAD_STATE);
+    CHECK_ST(si_page_pool_demote(pool, phys, dst, sizeof(dst)),
+             SI_MEMORY_ERR_BAD_STATE);
+    CHECK_ST(si_page_pool_alloc(pool, &phys), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_begin_load(pool, phys, src, sizeof(src)), SI_MEMORY_OK);
+    CHECK_ST(si_page_pool_poll(pool, &done, &errs), SI_MEMORY_OK);
+    CHECK(done == 1 && errs == 0);
+    CHECK_ST(si_page_pool_page_info(pool, phys, &pi), SI_MEMORY_OK);
+    CHECK(pi.generation == 2);
     // retire clean page -> free, then destroy pool succeeds
     CHECK_ST(si_page_pool_retire(pool, phys, nullptr), SI_MEMORY_OK);
     CHECK_ST(si_page_pool_poll(pool, &done, &errs), SI_MEMORY_OK);
@@ -268,8 +318,8 @@ static void testPageTableAndSegmentC(MockBackend & b, si_memory_backend_ops_t & 
     spc.alignment = 256;
     si_segment_pool_t * sp = nullptr;
     CHECK_ST(si_segment_pool_create(inst, &spc, &sp), SI_MEMORY_OK);
-    uint32_t slot = 99, ev_slot = 99, ev_gen = 99;
-    CHECK_ST(si_segment_pool_alloc(sp, &slot, &ev_slot, &ev_gen), SI_MEMORY_OK);
+    uint32_t slot = 99;
+    CHECK_ST(si_segment_pool_alloc(sp, &slot), SI_MEMORY_OK);
     CHECK(slot < 2);
     CHECK_ST(si_segment_pool_destroy(sp), SI_MEMORY_ERR_BUSY);  // Reserved slot
     uint8_t src[512];

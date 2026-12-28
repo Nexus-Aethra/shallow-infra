@@ -78,10 +78,13 @@ si_memory_instance_create(const si_memory_instance_desc_t * desc,
         (desc->hbm_budget_bytes != 0 && desc->hbm_budget_bytes < 1024))
         return SI_MEMORY_ERR_INVALID_ARGUMENT;
 
+    // P1-1: hold the SAME lifecycle mutex across the created() check,
+    // MemoryInstance::create() and g_c_backend assignment so destroy() cannot
+    // reset a freshly-created bridge (no TOCTOU).
+    std::lock_guard<std::mutex> lock(g_cbackend_mu);
     MemoryInstance & inst = MemoryInstance::global();
     if (inst.created()) return SI_MEMORY_ERR_ALREADY_EXISTS;
 
-    std::lock_guard<std::mutex> lock(g_cbackend_mu);
     std::unique_ptr<CBackend> bridge(new CBackend(*desc->backend_ops));
     std::string err;
     const MemoryStatus cst = inst.create(bridge.get(),
@@ -98,6 +101,7 @@ SI_MEMORY_API si_memory_status_t
 si_memory_instance_get(si_memory_instance_t ** out_instance) {
     SI_MEMORY_CAPI_TRY
     if (!out_instance) return SI_MEMORY_ERR_INVALID_ARGUMENT;
+    std::lock_guard<std::mutex> lock(g_cbackend_mu);
     if (!MemoryInstance::global().created()) {
         *out_instance = nullptr;
         return SI_MEMORY_ERR_NO_INSTANCE;
@@ -111,6 +115,11 @@ SI_MEMORY_API si_memory_status_t
 si_memory_instance_destroy(si_memory_instance_t * instance) {
     SI_MEMORY_CAPI_TRY
     if (!instance) return SI_MEMORY_ERR_INVALID_ARGUMENT;
+    // P1-1: keep the lifecycle mutex across instanceAlive + destroy + reset
+    // so a concurrent create() in another thread can never have its brand-new
+    // CBackend destroyed by this thread; the bridge is only reset after the
+    // instance really transitioned to destroyed under the same lock.
+    std::lock_guard<std::mutex> lock(g_cbackend_mu);
     if (!si::memory::capi::instanceAlive(instance)) {
         return MemoryInstance::global().created()
                    ? SI_MEMORY_ERR_INVALID_ARGUMENT
@@ -118,10 +127,7 @@ si_memory_instance_destroy(si_memory_instance_t * instance) {
     }
     std::string err;
     const MemoryStatus st = MemoryInstance::global().destroy(&err);
-    if (st == MemoryStatus::Ok) {
-        std::lock_guard<std::mutex> lock(g_cbackend_mu);
-        g_c_backend.reset();
-    }
+    if (st == MemoryStatus::Ok) g_c_backend.reset();
     return si::memory::capi::toStatus(st);
     SI_MEMORY_CAPI_CATCH_STATUS
 }
@@ -131,7 +137,14 @@ si_memory_instance_live_handles(si_memory_instance_t * instance,
                                 uint32_t * out_count) {
     SI_MEMORY_CAPI_TRY
     if (!instance || !out_count) return SI_MEMORY_ERR_INVALID_ARGUMENT;
-    if (!si::memory::capi::instanceAlive(instance)) return SI_MEMORY_ERR_NO_INSTANCE;
+    std::lock_guard<std::mutex> lock(g_cbackend_mu);
+    if (!si::memory::capi::instanceAlive(instance)) {
+        // P2-4: consistent error code: bad token while instance exists ->
+        // INVALID_ARGUMENT (same as every other API); no instance -> NO_INSTANCE.
+        return MemoryInstance::global().created()
+                   ? SI_MEMORY_ERR_INVALID_ARGUMENT
+                   : SI_MEMORY_ERR_NO_INSTANCE;
+    }
     *out_count = MemoryInstance::global().liveHandles();
     return SI_MEMORY_OK;
     SI_MEMORY_CAPI_CATCH_STATUS

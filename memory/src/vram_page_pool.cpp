@@ -106,9 +106,7 @@ void VramPagePool::resetState() {
 void VramPagePool::shutdown() {
     if (backend_) {
         for (Slot & s : slots_) {
-            if (s.event && s.event_owned) backend_->event_destroy(s.event);
-            s.event = nullptr;
-            s.event_owned = false;
+            releaseOwnedEvent(s);
             s.fence = nullptr;
         }
     }
@@ -162,6 +160,7 @@ uint32_t VramPagePool::allocPage() {
     s.refcount = 0;
     s.pinned = false;
     s.dirty = false;
+    s.tainted = false;
     s.event = nullptr;
     s.event_owned = false;
     s.fence = nullptr;
@@ -174,6 +173,10 @@ bool VramPagePool::beginLoad(uint32_t phys, const void * host_src, size_t bytes)
     if (bytes == 0 || bytes > page_bytes_) return false;
     Slot & s = slots_[phys];
     if (s.state != PageState::Reserved && s.state != PageState::Ready) return false;
+    // P1-4: fail-closed on dirty READY (never silently overwrite dirty data;
+    // spill first or explicit authority discard()).
+    if (s.dirty) return false;
+    if (s.tainted) return false;
     if (s.event != nullptr || s.fence != nullptr) return false;
 
     void * ev = backend_->event_create(false);
@@ -190,7 +193,7 @@ bool VramPagePool::beginLoad(uint32_t phys, const void * host_src, size_t bytes)
         // The copy may already be queued without a tracking event: quiesce the
         // stream on this error path before rolling the state back.
         backend_->event_destroy(ev);
-        backend_->stream_sync(copy_stream_);
+        if (!quiesceStream()) s.tainted = true;  // fail-closed: never reuse
         ++stats_.event_errors;
         return false;
     }
@@ -198,6 +201,7 @@ bool VramPagePool::beginLoad(uint32_t phys, const void * host_src, size_t bytes)
     s.event_owned = true;
     s.state = PageState::Loading;
     ++stats_.load_calls;
+    ++stats_.owned_events;
     return true;
 }
 
@@ -206,6 +210,7 @@ bool VramPagePool::beginSpill(uint32_t phys, void * host_dst, size_t bytes) {
     if (bytes == 0 || bytes > page_bytes_) return false;
     Slot & s = slots_[phys];
     if (s.state != PageState::Ready || s.refcount != 0 || s.pinned) return false;
+    if (s.tainted) return false;
     if (s.event != nullptr || s.fence != nullptr) return false;
 
     void * ev = backend_->event_create(false);
@@ -220,7 +225,7 @@ bool VramPagePool::beginSpill(uint32_t phys, void * host_dst, size_t bytes) {
     }
     if (!backend_->event_record(ev, copy_stream_)) {
         backend_->event_destroy(ev);
-        backend_->stream_sync(copy_stream_);
+        if (!quiesceStream()) s.tainted = true;
         ++stats_.event_errors;
         return false;
     }
@@ -228,6 +233,7 @@ bool VramPagePool::beginSpill(uint32_t phys, void * host_dst, size_t bytes) {
     s.event_owned = true;
     s.state = PageState::Spilling;
     ++stats_.spill_calls;
+    ++stats_.owned_events;
     return true;
 }
 
@@ -276,7 +282,7 @@ bool VramPagePool::retire(uint32_t phys, void * fence_event) {
     if (!initialized() || phys >= num_pages_) return false;
     Slot & s = slots_[phys];
     if (s.state != PageState::Ready || s.refcount != 0 || s.pinned) return false;
-    if (s.event != nullptr || s.fence != nullptr) return false;
+    if (s.event != nullptr || s.fence != nullptr || s.tainted) return false;
     if (s.dirty) {
         ++stats_.dirty_retire_rejected;  // fail-closed until writeback
         return false;
@@ -284,6 +290,19 @@ bool VramPagePool::retire(uint32_t phys, void * fence_event) {
     s.state = PageState::Evicting;
     s.fence = fence_event;
     ++stats_.retire_calls;
+    return true;
+}
+
+bool VramPagePool::discard(uint32_t phys) {
+    if (!initialized() || phys >= num_pages_) return false;
+    Slot & s = slots_[phys];
+    if (s.state != PageState::Ready || s.refcount != 0 || s.pinned) return false;
+    if (s.event != nullptr || s.fence != nullptr || s.tainted) return false;
+    // Explicit authority discard (drops dirty content without writeback).
+    s.state = PageState::Free;
+    s.dirty = false;
+    s.refcount = 0;
+    s.pinned = false;
     return true;
 }
 
@@ -316,6 +335,15 @@ bool VramPagePool::unpin(uint32_t phys) {
     if (!s.pinned) return false;
     s.pinned = false;
     if (s.state == PageState::Pinned) s.state = PageState::Ready;
+    return true;
+}
+
+bool VramPagePool::quiesceStream() noexcept {
+    if (!backend_) return true;
+    if (!backend_->stream_sync(copy_stream_)) {
+        ++stats_.event_errors;
+        return false;
+    }
     return true;
 }
 

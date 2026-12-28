@@ -267,8 +267,97 @@ static void testCopiesAndFences() {
     f.backend.delay_events = false;
 }
 
+static void testShutdownDrainAndTainting() {
+    // P1-2: shutdown must quiesce the copy stream BEFORE destroying events or
+    // freeing slots; a stream_sync failure leaves state intact (fail-closed).
+    {
+        ManagerFixture f;
+        CHECK(f.init(1u << 20));
+        VramBackendAdapter a;
+        std::string err;
+        CHECK(a.init(&f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+        const si_vram_backend_ops_t * ops = a.ops();
+        uint32_t hbm = 0, ram = 0;
+        CHECK(ops->allocate(ops->user_data, SI_VRAM_TIER_HBM, 4096, &hbm) == 0);
+        CHECK(ops->allocate(ops->user_data, SI_VRAM_TIER_HOST_RAM, 4096, &ram) == 0);
+        uint8_t payload[64] = {1};
+        si_vram_copy_req_t req{};
+        req.src_tier = SI_VRAM_TIER_HBM;
+        req.src_slot = hbm;
+        req.dst_tier = SI_VRAM_TIER_HOST_RAM;
+        req.dst_slot = ram;
+        req.bytes = sizeof(payload);
+        f.backend.delay_events = true;
+        uint64_t fence = 0;
+        CHECK(ops->begin_copy(ops->user_data, &req, &fence) == 0);
+        const int events_before = f.backend.events_live;
+        CHECK(events_before >= 1);
+        f.backend.fail_stream_sync_times = 1;
+        CHECK(!a.shutdown());                 // drain failed -> keep everything
+        CHECK(a.initialized());
+        CHECK(a.liveSlots() == 2);
+        CHECK(f.backend.events_live == events_before);
+        CHECK(f.mgr.live_leases() >= 1);
+        CHECK(a.shutdown());                  // retry succeeds: drain->destroy->free
+        CHECK(!a.initialized());
+        CHECK(a.liveSlots() == 0);
+        CHECK(f.backend.events_live == 0);
+        CHECK(f.backend.host_live_bytes == 0);
+        CHECK(f.mgr.live_leases() == 0);
+    }
+    // P0-2/P2-3: event_record fail + stream_sync fail => both slots tainted,
+    // begin_copy/deallocate fail-closed, shutdown still releases after sync.
+    {
+        ManagerFixture f;
+        CHECK(f.init(1u << 20));
+        VramBackendAdapter a;
+        std::string err;
+        CHECK(a.init(&f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+        const si_vram_backend_ops_t * ops = a.ops();
+        uint32_t hbm = 0, ram = 0;
+        CHECK(ops->allocate(ops->user_data, SI_VRAM_TIER_HBM, 4096, &hbm) == 0);
+        CHECK(ops->allocate(ops->user_data, SI_VRAM_TIER_HOST_RAM, 4096, &ram) == 0);
+        si_vram_copy_req_t req{};
+        req.src_tier = SI_VRAM_TIER_HBM;
+        req.src_slot = hbm;
+        req.dst_tier = SI_VRAM_TIER_HOST_RAM;
+        req.dst_slot = ram;
+        req.bytes = 64;
+        f.backend.fail_event_record_times = 1;
+        f.backend.fail_stream_sync_times = 1;
+        uint64_t fence = 0;
+        CHECK(ops->begin_copy(ops->user_data, &req, &fence) != 0);
+        CHECK(fence == 0);
+        CHECK(f.backend.events_live == 0);
+        CHECK(ops->deallocate(ops->user_data, SI_VRAM_TIER_HBM, hbm) != 0);
+        CHECK(ops->deallocate(ops->user_data, SI_VRAM_TIER_HOST_RAM, ram) != 0);
+        CHECK(ops->begin_copy(ops->user_data, &req, &fence) != 0);
+        CHECK(a.shutdown());
+        CHECK(a.liveSlots() == 0 && f.backend.host_live_bytes == 0 &&
+              f.mgr.live_leases() == 0 && f.backend.events_live == 0);
+    }
+    // synchronous write_slot stream_sync failure taints the slot
+    {
+        ManagerFixture f;
+        CHECK(f.init(1u << 20));
+        VramBackendAdapter a;
+        std::string err;
+        CHECK(a.init(&f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+        const si_vram_backend_ops_t * ops = a.ops();
+        uint32_t hbm = 0;
+        CHECK(ops->allocate(ops->user_data, SI_VRAM_TIER_HBM, 256, &hbm) == 0);
+        uint8_t buf[256] = {0};
+        f.backend.fail_stream_sync_times = 1;
+        CHECK(ops->write_slot(ops->user_data, SI_VRAM_TIER_HBM, hbm, buf, sizeof(buf)) != 0);
+        CHECK(ops->deallocate(ops->user_data, SI_VRAM_TIER_HBM, hbm) != 0);
+        CHECK(a.shutdown());
+        CHECK(a.liveSlots() == 0 && f.mgr.live_leases() == 0);
+    }
+}
+
 int main() {
     testInitAndSlots();
     testCopiesAndFences();
+    testShutdownDrainAndTainting();
     return finishTest("test_vram_adapter");
 }

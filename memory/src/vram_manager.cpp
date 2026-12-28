@@ -326,65 +326,83 @@ uint64_t VramManager::alloc_in_pool(uint32_t pool_index, Owner owner, Purpose pu
     info.purpose = (purpose == Purpose::Custom) ? p.spec.purpose : purpose;
     info.session_id = session_id;
     info.bytes = bytes;
+    info.id = impl_->next_lease_id + 1;
+    info.generation = impl_->generation_counter + 1;
 
-    if (p.spec.kind == PoolKind::FixedSlot) {
-        // Whole-slot allocations only; size is rounded up to slot multiple.
-        size_t slots = (bytes + p.spec.slot_bytes - 1) / p.spec.slot_bytes;
-        if (slots != 1) return kInvalidLease; // multi-slot use alloc_slot in a loop or a bigger pool
-        for (uint32_t s = 0; s < p.slot_count; ++s) {
-            if (!p.slot_used[s]) {
-                p.slot_used[s] = 1;
-                ++p.live_slots;
-                info.slot_index = static_cast<int32_t>(s);
-                info.offset = static_cast<size_t>(s) * p.spec.slot_bytes;
-                info.bytes = p.spec.slot_bytes;
-                break;
+    // Strong exception safety (P0-2): perform all potentially-throwing
+    // allocation before mutating persistent pool/lease state; on bad_alloc
+    // return kInvalidLease so callers never see a half-carved lease.
+    try {
+        if (p.spec.kind == PoolKind::FixedSlot) {
+            size_t slots = (bytes + p.spec.slot_bytes - 1) / p.spec.slot_bytes;
+            if (slots != 1) return kInvalidLease;
+            int32_t chosen = -1;
+            for (uint32_t s = 0; s < p.slot_count; ++s) {
+                if (!p.slot_used[s]) {
+                    chosen = static_cast<int32_t>(s);
+                    break;
+                }
             }
-        }
-        if (info.slot_index < 0) return kInvalidLease;
-    } else {
-        const size_t align = alignment ? alignment : p.spec.alignment;
-        if (!is_power_of_two(align)) return kInvalidLease;
-        // First-fit with alignment padding; returned block keeps the trailing
-        // fragment in the free list.
-        std::vector<FreeBlock>::iterator chosen = p.free_blocks.end();
-        size_t chosen_off = 0;
-        for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
-            size_t off = align_up(it->offset, align);
-            size_t pad = off - it->offset;
-            if (it->size >= pad && it->size - pad >= bytes) {
-                chosen = it;
-                chosen_off = off;
-                break;
+            if (chosen < 0) return kInvalidLease;
+            info.slot_index = chosen;
+            info.offset = static_cast<size_t>(chosen) * p.spec.slot_bytes;
+            info.bytes = p.spec.slot_bytes;
+            LeaseRec rec;
+            rec.info = info;
+            impl_->leases.emplace(info.id, rec);  // may throw before mutation
+            p.slot_used[static_cast<size_t>(chosen)] = 1;
+            ++p.live_slots;
+        } else {
+            const size_t align = alignment ? alignment : p.spec.alignment;
+            if (!is_power_of_two(align)) return kInvalidLease;
+            std::vector<FreeBlock>::iterator chosen = p.free_blocks.end();
+            size_t chosen_off = 0;
+            for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
+                size_t off = align_up(it->offset, align);
+                size_t pad = off - it->offset;
+                if (it->size >= pad && it->size - pad >= bytes) {
+                    chosen = it;
+                    chosen_off = off;
+                    break;
+                }
             }
+            if (chosen == p.free_blocks.end()) return kInvalidLease;
+            const size_t blk_off = chosen->offset;
+            const size_t blk_size = chosen->size;
+            // Build the next free list off to the side (may throw; no state
+            // has been modified yet).
+            std::vector<FreeBlock> next;
+            next.reserve(p.free_blocks.size() + 1);
+            for (auto it = p.free_blocks.begin(); it != p.free_blocks.end(); ++it) {
+                if (it != chosen) next.push_back(*it);
+            }
+            if (chosen_off > blk_off) {
+                next.push_back(FreeBlock{blk_off, chosen_off - blk_off});
+            }
+            const size_t end = chosen_off + bytes;
+            const size_t blk_end = blk_off + blk_size;
+            if (end < blk_end) {
+                next.push_back(FreeBlock{end, blk_end - end});
+            }
+            std::sort(next.begin(), next.end(),
+                      [](const FreeBlock & a, const FreeBlock & b) { return a.offset < b.offset; });
+            info.offset = chosen_off;
+            info.slot_index = -1;
+            LeaseRec rec;
+            rec.info = info;
+            impl_->leases.emplace(info.id, rec);  // may throw before mutation
+            p.free_blocks.swap(next);             // noexcept commit
         }
-        if (chosen == p.free_blocks.end()) return kInvalidLease;
-        const size_t blk_off = chosen->offset;
-        const size_t blk_size = chosen->size;
-        p.free_blocks.erase(chosen);
-        // Leading padding stays free.
-        if (chosen_off > blk_off) {
-            p.free_blocks.push_back(FreeBlock{blk_off, chosen_off - blk_off});
-        }
-        // Trailing fragment stays free.
-        const size_t end = chosen_off + bytes;
-        const size_t blk_end = blk_off + blk_size;
-        if (end < blk_end) {
-            p.free_blocks.push_back(FreeBlock{end, blk_end - end});
-        }
-        std::sort(p.free_blocks.begin(), p.free_blocks.end(),
-                  [](const FreeBlock & a, const FreeBlock & b) { return a.offset < b.offset; });
-        info.offset = chosen_off;
-        info.slot_index = -1;
+    } catch (...) {
+        return kInvalidLease;
     }
 
-    info.id = impl_->next_lease_id++;
-    info.generation = ++impl_->generation_counter;
+    impl_->next_lease_id = info.id;
+    impl_->generation_counter = info.generation;
     info.ptr = static_cast<char *>(p.base) + info.offset;
-
-    LeaseRec rec;
-    rec.info = info;
-    impl_->leases.emplace(info.id, rec);
+    // Patch the stored LeaseRec.ptr/id view (LeaseRec holds a copy).
+    auto it = impl_->leases.find(info.id);
+    if (it != impl_->leases.end()) it->second.info.ptr = info.ptr;
     p.used_bytes += info.bytes;
     ++p.live_leases;
     impl_->maybe_update_peak();

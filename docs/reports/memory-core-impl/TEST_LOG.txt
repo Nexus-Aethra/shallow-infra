@@ -1,114 +1,547 @@
-=== shallow-infra-memory PR #6 NexusDB main@ea40744 alignment + real lib smoke test log (2026-12-28T20:46:03+08:00) ===
+=== shallow-infra-memory PR #6 d56ef93 NO-GO remediation + explicit swap scope test log (2026-12-28T21:30:30+08:00) ===
 worktree: /home/wpp/si-wt/memory-core-impl
-base commit: b62331fcfb3e4a8f585f37b5459fe8cbfba33fdb (uncommitted alignment on gpu/memory-core-impl; includes new test_nexusdb_lib_smoke.cpp)
-NexusDB main HEAD: ea40744837ca7702bcfa9ea48f8bb66dc90587ff (PR #78 merge commit ea40744837ca7702bcfa9ea48f8bb66dc90587ff)
-NexusDB cdylib worktree HEAD: a6e085fc5624ede9476708a3da42c5b4cece5413 (a6e085f; include/nexusdb_vram_engine.h & src/vram_engine & Cargo.toml identical to main@ea40744)
+branch: gpu/memory-core-impl (previous head d56ef935b85140f23e34261c0fb3eddf40903e62)
+NexusDB vendored header: main@ea40744837ca7702bcfa9ea48f8bb66dc90587ff / a6e085f
 real libnexusdb.so: /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/debug/libnexusdb.so
-  sha256: 127b7fefba13ce9128a0f6c58628b95ecb2dc2b5e8d3fb4438628682a2af59e5
-  size: 96230344 bytes
-  si_vram_* dynamic T symbols: 51
-vendored header: memory/include/shallow_infra/memory/nexusdb_vram_engine.h
-  sha256: 539dd37228dacd2ea28c6fbc52c019c64edb248a91f9864219a8f60f357cd190 (6-line provenance prefix + byte-identical main@ea40744 include/nexusdb_vram_engine.h, 434 lines; total 440)
-  verified: python3 assert vendored.endswith(nexusdb_main_header)
+command: NEXUSDB_LIB=... bash memory/tests/run_tests.sh
 
-=== commands ===
-bash memory/tests/run_tests.sh   # plain + ASan/UBSan, C11/C++ layout static asserts,
-                                 # build_memory.sh (nm export gate), pocs/state_paging/run_tests.sh
-                                 # test_nexusdb_lib_smoke dlopens the above libnexusdb.so via NEXUSDB_LIB
-                                 # (candidate paths fallback; SKIP exit 77 if absent)
-
-=== output ===
 NexusDB real cdylib smoke target: /home/wpp/nexus/NexusDB/.worktrees/vram-engine/target/debug/libnexusdb.so
 ==== suite [plain] flags: <none> ====
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_manager.cpp: In function ‘int main()’:
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_manager.cpp:207:30: warning: ‘bool si::memory::VramManager::init_from_layout(const si::memory::StateLayout&, size_t, size_t, si::memory::IMemoryBackend*, std::string*)’ is deprecated: legacy VramManager compatibility only; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  207 |     check(vm.init_from_layout(layout, 1 << 20, 1 << 16, &backend, &err), "init_from_layout");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_manager.cpp:5:
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:64:10: note: declared here
+   64 |     bool init_from_layout(const StateLayout & layout, size_t usable_bytes, size_t reserve_bytes,
+      |          ^~~~~~~~~~~~~~~~
 test_vram_manager: OK (59 checks)
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp: In function ‘int main()’:
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:69:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   69 |     check(vm.residency(page) == ResidencyState::Ready, "fresh lease is READY");
+      |           ~~~~~~~~~~~~^~~~~~
+In file included from /home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:4:
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:70:21: warning: ‘bool si::memory::VramManager::set_tag(uint64_t, uint32_t, int32_t, int32_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   70 |     check(vm.set_tag(page, 7, 42, -1), "set_tag(layer=7, block=42)");
+      |           ~~~~~~~~~~^~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:111:10: note: declared here
+  111 |     bool set_tag(uint64_t lease_id, uint32_t layer, int32_t block_id, int32_t expert_id);
+      |          ^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:75:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   75 |     check(vm.mark_dirty(page) && vm.is_dirty(page), "mark_dirty KV page");
+      |           ~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:75:45: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   75 |     check(vm.mark_dirty(page) && vm.is_dirty(page), "mark_dirty KV page");
+      |                                  ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:76:24: warning: ‘bool si::memory::VramManager::begin_load(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   76 |     check(vm.begin_load(page, 101), "begin_load starts");
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:124:10: note: declared here
+  124 |     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:77:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   77 |     check(vm.residency(page) == ResidencyState::Loading, "LOADING while event pending");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:78:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   78 |     check(vm.poll_transitions(event_ready) == 0, "poll while DMA pending -> 0");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:80:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   80 |     check(vm.poll_transitions(event_ready) == 1, "poll after DMA ready -> 1");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:81:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   81 |     check(vm.residency(page) == ResidencyState::Ready, "LOADING -> READY");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:82:22: warning: ‘bool si::memory::VramManager::activate(uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   82 |     check(vm.activate(page) && vm.residency(page) == ResidencyState::Active, "READY -> ACTIVE");
+      |           ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:120:10: note: declared here
+  120 |     bool activate(uint64_t lease_id);    // Ready -> Active (current compute step)
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:82:44: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   82 |     check(vm.activate(page) && vm.residency(page) == ResidencyState::Active, "READY -> ACTIVE");
+      |                                ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:83:26: warning: ‘bool si::memory::VramManager::begin_spill(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   83 |     check(!vm.begin_spill(page, 102), "ACTIVE cannot spill/evict");
+      |            ~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:126:10: note: declared here
+  126 |     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+      |          ^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:85:24: warning: ‘bool si::memory::VramManager::deactivate(uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   85 |     check(vm.deactivate(page) && vm.residency(page) == ResidencyState::Ready, "ACTIVE -> READY");
+      |           ~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:122:10: note: declared here
+  122 |     bool deactivate(uint64_t lease_id);  // Active -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:85:46: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   85 |     check(vm.deactivate(page) && vm.residency(page) == ResidencyState::Ready, "ACTIVE -> READY");
+      |                                  ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:89:25: warning: ‘bool si::memory::VramManager::begin_spill(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   89 |     check(vm.begin_spill(page, 102), "READY -> SPILLING");
+      |           ~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:126:10: note: declared here
+  126 |     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+      |          ^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:90:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   90 |     check(vm.residency(page) == ResidencyState::Spilling, "SPILLING while pending");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:91:22: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   91 |     check(vm.is_dirty(page), "still dirty while writeback in flight");
+      |           ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:92:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   92 |     check(vm.poll_transitions(event_ready) == 0, "spill pending -> not complete");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:94:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   94 |     check(vm.poll_transitions(event_ready) == 1, "spill complete");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:95:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   95 |     check(vm.residency(page) == ResidencyState::Ready, "SPILLING -> READY");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:96:23: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   96 |     check(!vm.is_dirty(page), "dirty cleared after spill");
+      |            ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:99:24: warning: ‘bool si::memory::VramManager::begin_load(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   99 |     check(vm.begin_load(page, 103) && vm.poll_transitions(event_ready) == 1 &&
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:124:10: note: declared here
+  124 |     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:99:58: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   99 |     check(vm.begin_load(page, 103) && vm.poll_transitions(event_ready) == 1 &&
+      |                                       ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:100:27: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  100 |               vm.residency(page) == ResidencyState::Ready,
+      |               ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:104:39: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  104 |     check(vm.pin(page) && vm.residency(page) == ResidencyState::Pinned, "READY -> PINNED");
+      |                           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:105:26: warning: ‘bool si::memory::VramManager::begin_spill(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  105 |     check(!vm.begin_spill(page, 104), "PINNED cannot spill");
+      |            ~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:126:10: note: declared here
+  126 |     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+      |          ^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:107:41: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  107 |     check(vm.unpin(page) && vm.residency(page) == ResidencyState::Ready, "PINNED -> READY");
+      |                             ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:113:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  113 |     check(vm.mark_dirty(tent), "tentative page dirty");
+      |           ~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:116:46: warning: ‘uint64_t si::memory::VramManager::commit_speculative(uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  116 |     uint64_t g_commit = vm.commit_speculative(tent);
+      |                         ~~~~~~~~~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:131:14: note: declared here
+  131 |     uint64_t commit_speculative(uint64_t lease_id);                     // keep lease, clear dirty, new generation
+      |              ^~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:121:39: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  121 |     check(!after.dirty && vm.residency(tent) == ResidencyState::Ready,
+      |                           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:126:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  126 |     check(vm.mark_dirty(tent2), "tentative2 dirty");
+      |           ~~~~~~~~~~~~~^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:128:34: warning: ‘bool si::memory::VramManager::rollback_speculative(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  128 |     check(vm.rollback_speculative(tent2, 105), "rollback retires tentative page after fence");
+      |           ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:133:10: note: declared here
+  133 |     bool rollback_speculative(uint64_t lease_id, uint64_t fence_event); // drop dirty data, retire after fence
+      |          ^~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:130:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  130 |     check(vm.residency(tent2) == ResidencyState::Evicting, "EVICTING until fence ready");
+      |           ~~~~~~~~~~~~^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:131:23: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  131 |     check(!vm.is_dirty(tent2), "rollback drops dirty flag (no writeback)");
+      |            ~~~~~~~~~~~^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:138:34: warning: ‘bool si::memory::VramManager::set_tag(uint64_t, uint32_t, int32_t, int32_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  138 |     check(slot != 0 && vm.set_tag(slot, 2, -1, 33), "expert slot tag(expert=33)");
+      |                        ~~~~~~~~~~^~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:111:10: note: declared here
+  111 |     bool set_tag(uint64_t lease_id, uint32_t layer, int32_t block_id, int32_t expert_id);
+      |          ^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:143:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  143 |     check(vm.mark_dirty(slot, false), "expert slot not dirty");
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:154:24: warning: ‘bool si::memory::VramManager::begin_load(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  154 |     check(vm.begin_load(slot2, 107) && vm.poll_transitions(event_ready) == 1,
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:124:10: note: declared here
+  124 |     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:154:59: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  154 |     check(vm.begin_load(slot2, 107) && vm.poll_transitions(event_ready) == 1,
+      |                                        ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:158:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  158 |     check(vm.mark_dirty(page, false) && vm.release(page), "release KV page");
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:166:34: warning: ‘bool si::memory::VramManager::rollback_speculative(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  166 |     check(vm.rollback_speculative(tent, 108) && vm.poll_reap(nullptr) == 1, "cleanup tentative");
+      |           ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:133:10: note: declared here
+  133 |     bool rollback_speculative(uint64_t lease_id, uint64_t fence_event); // drop dirty data, retire after fence
+      |          ^~~~~~~~~~~~~~~~~~~~
 test_vram_residency: OK (55 checks)
-test_page_pool: OK (8372 checks)
+test_page_pool: OK (12508 checks)
 test_page_table: OK (134 checks)
-test_segment_table: OK (1233 checks)
-test_vram_adapter: OK (6274 checks)
+test_segment_table: OK (1245 checks)
+test_vram_adapter: OK (6310 checks)
+test_vram_adapter_throw: OK (345 checks)
 test_nexusdb_lib_smoke: OK (74 checks)
-test_instance_c_api: OK (157 checks)
+test_instance_c_api: OK (189 checks)
+test_instance_concurrent: OK (created=799 already=1 destroyed=798 noinst=2 same_token=799)
 test_layout_cpp: OK (static_assert layout parity)
 test_c_header_c11: OK (C11 compile + layout static asserts)
-test_c_host: OK (58 checks, pure C11)
+test_c_host: OK (61 checks, pure C11)
 ==== suite [asan_ubsan] flags: -fsanitize=address,undefined -fno-omit-frame-pointer -g ====
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_manager.cpp: In function ‘int main()’:
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_manager.cpp:207:30: warning: ‘bool si::memory::VramManager::init_from_layout(const si::memory::StateLayout&, size_t, size_t, si::memory::IMemoryBackend*, std::string*)’ is deprecated: legacy VramManager compatibility only; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  207 |     check(vm.init_from_layout(layout, 1 << 20, 1 << 16, &backend, &err), "init_from_layout");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_manager.cpp:5:
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:64:10: note: declared here
+   64 |     bool init_from_layout(const StateLayout & layout, size_t usable_bytes, size_t reserve_bytes,
+      |          ^~~~~~~~~~~~~~~~
 test_vram_manager: OK (59 checks)
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp: In function ‘int main()’:
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:69:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   69 |     check(vm.residency(page) == ResidencyState::Ready, "fresh lease is READY");
+      |           ~~~~~~~~~~~~^~~~~~
+In file included from /home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:4:
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:70:21: warning: ‘bool si::memory::VramManager::set_tag(uint64_t, uint32_t, int32_t, int32_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   70 |     check(vm.set_tag(page, 7, 42, -1), "set_tag(layer=7, block=42)");
+      |           ~~~~~~~~~~^~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:111:10: note: declared here
+  111 |     bool set_tag(uint64_t lease_id, uint32_t layer, int32_t block_id, int32_t expert_id);
+      |          ^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:75:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   75 |     check(vm.mark_dirty(page) && vm.is_dirty(page), "mark_dirty KV page");
+      |           ~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:75:45: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   75 |     check(vm.mark_dirty(page) && vm.is_dirty(page), "mark_dirty KV page");
+      |                                  ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:76:24: warning: ‘bool si::memory::VramManager::begin_load(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   76 |     check(vm.begin_load(page, 101), "begin_load starts");
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:124:10: note: declared here
+  124 |     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:77:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   77 |     check(vm.residency(page) == ResidencyState::Loading, "LOADING while event pending");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:78:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   78 |     check(vm.poll_transitions(event_ready) == 0, "poll while DMA pending -> 0");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:80:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   80 |     check(vm.poll_transitions(event_ready) == 1, "poll after DMA ready -> 1");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:81:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   81 |     check(vm.residency(page) == ResidencyState::Ready, "LOADING -> READY");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:82:22: warning: ‘bool si::memory::VramManager::activate(uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   82 |     check(vm.activate(page) && vm.residency(page) == ResidencyState::Active, "READY -> ACTIVE");
+      |           ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:120:10: note: declared here
+  120 |     bool activate(uint64_t lease_id);    // Ready -> Active (current compute step)
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:82:44: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   82 |     check(vm.activate(page) && vm.residency(page) == ResidencyState::Active, "READY -> ACTIVE");
+      |                                ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:83:26: warning: ‘bool si::memory::VramManager::begin_spill(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   83 |     check(!vm.begin_spill(page, 102), "ACTIVE cannot spill/evict");
+      |            ~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:126:10: note: declared here
+  126 |     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+      |          ^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:85:24: warning: ‘bool si::memory::VramManager::deactivate(uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   85 |     check(vm.deactivate(page) && vm.residency(page) == ResidencyState::Ready, "ACTIVE -> READY");
+      |           ~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:122:10: note: declared here
+  122 |     bool deactivate(uint64_t lease_id);  // Active -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:85:46: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   85 |     check(vm.deactivate(page) && vm.residency(page) == ResidencyState::Ready, "ACTIVE -> READY");
+      |                                  ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:89:25: warning: ‘bool si::memory::VramManager::begin_spill(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   89 |     check(vm.begin_spill(page, 102), "READY -> SPILLING");
+      |           ~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:126:10: note: declared here
+  126 |     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+      |          ^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:90:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   90 |     check(vm.residency(page) == ResidencyState::Spilling, "SPILLING while pending");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:91:22: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   91 |     check(vm.is_dirty(page), "still dirty while writeback in flight");
+      |           ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:92:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   92 |     check(vm.poll_transitions(event_ready) == 0, "spill pending -> not complete");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:94:30: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   94 |     check(vm.poll_transitions(event_ready) == 1, "spill complete");
+      |           ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:95:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   95 |     check(vm.residency(page) == ResidencyState::Ready, "SPILLING -> READY");
+      |           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:96:23: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   96 |     check(!vm.is_dirty(page), "dirty cleared after spill");
+      |            ~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:99:24: warning: ‘bool si::memory::VramManager::begin_load(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   99 |     check(vm.begin_load(page, 103) && vm.poll_transitions(event_ready) == 1 &&
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:124:10: note: declared here
+  124 |     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:99:58: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+   99 |     check(vm.begin_load(page, 103) && vm.poll_transitions(event_ready) == 1 &&
+      |                                       ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:100:27: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  100 |               vm.residency(page) == ResidencyState::Ready,
+      |               ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:104:39: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  104 |     check(vm.pin(page) && vm.residency(page) == ResidencyState::Pinned, "READY -> PINNED");
+      |                           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:105:26: warning: ‘bool si::memory::VramManager::begin_spill(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  105 |     check(!vm.begin_spill(page, 104), "PINNED cannot spill");
+      |            ~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:126:10: note: declared here
+  126 |     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
+      |          ^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:107:41: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  107 |     check(vm.unpin(page) && vm.residency(page) == ResidencyState::Ready, "PINNED -> READY");
+      |                             ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:113:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  113 |     check(vm.mark_dirty(tent), "tentative page dirty");
+      |           ~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:116:46: warning: ‘uint64_t si::memory::VramManager::commit_speculative(uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  116 |     uint64_t g_commit = vm.commit_speculative(tent);
+      |                         ~~~~~~~~~~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:131:14: note: declared here
+  131 |     uint64_t commit_speculative(uint64_t lease_id);                     // keep lease, clear dirty, new generation
+      |              ^~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:121:39: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  121 |     check(!after.dirty && vm.residency(tent) == ResidencyState::Ready,
+      |                           ~~~~~~~~~~~~^~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:126:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  126 |     check(vm.mark_dirty(tent2), "tentative2 dirty");
+      |           ~~~~~~~~~~~~~^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:128:34: warning: ‘bool si::memory::VramManager::rollback_speculative(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  128 |     check(vm.rollback_speculative(tent2, 105), "rollback retires tentative page after fence");
+      |           ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:133:10: note: declared here
+  133 |     bool rollback_speculative(uint64_t lease_id, uint64_t fence_event); // drop dirty data, retire after fence
+      |          ^~~~~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:130:23: warning: ‘si::memory::ResidencyState si::memory::VramManager::residency(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  130 |     check(vm.residency(tent2) == ResidencyState::Evicting, "EVICTING until fence ready");
+      |           ~~~~~~~~~~~~^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:117:20: note: declared here
+  117 |     ResidencyState residency(uint64_t lease_id) const;
+      |                    ^~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:131:23: warning: ‘bool si::memory::VramManager::is_dirty(uint64_t) const’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  131 |     check(!vm.is_dirty(tent2), "rollback drops dirty flag (no writeback)");
+      |            ~~~~~~~~~~~^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:115:10: note: declared here
+  115 |     bool is_dirty(uint64_t lease_id) const;
+      |          ^~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:138:34: warning: ‘bool si::memory::VramManager::set_tag(uint64_t, uint32_t, int32_t, int32_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  138 |     check(slot != 0 && vm.set_tag(slot, 2, -1, 33), "expert slot tag(expert=33)");
+      |                        ~~~~~~~~~~^~~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:111:10: note: declared here
+  111 |     bool set_tag(uint64_t lease_id, uint32_t layer, int32_t block_id, int32_t expert_id);
+      |          ^~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:143:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  143 |     check(vm.mark_dirty(slot, false), "expert slot not dirty");
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:154:24: warning: ‘bool si::memory::VramManager::begin_load(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  154 |     check(vm.begin_load(slot2, 107) && vm.poll_transitions(event_ready) == 1,
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:124:10: note: declared here
+  124 |     bool begin_load(uint64_t lease_id, uint64_t dma_event);   // Ready/Reserved -> Loading -> Ready
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:154:59: warning: ‘size_t si::memory::VramManager::poll_transitions(const std::function<bool(long unsigned int)>&)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  154 |     check(vm.begin_load(slot2, 107) && vm.poll_transitions(event_ready) == 1,
+      |                                        ~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:128:12: note: declared here
+  128 |     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+      |            ^~~~~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:158:24: warning: ‘bool si::memory::VramManager::mark_dirty(uint64_t, bool)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  158 |     check(vm.mark_dirty(page, false) && vm.release(page), "release KV page");
+      |           ~~~~~~~~~~~~~^~~~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:113:10: note: declared here
+  113 |     bool mark_dirty(uint64_t lease_id, bool dirty = true);
+      |          ^~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/tests/test_vram_residency.cpp:166:34: warning: ‘bool si::memory::VramManager::rollback_speculative(uint64_t, uint64_t)’ is deprecated: legacy VramManager compatibility API; authority is NexusDB vram-engine [-Wdeprecated-declarations]
+  166 |     check(vm.rollback_speculative(tent, 108) && vm.poll_reap(nullptr) == 1, "cleanup tentative");
+      |           ~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~
+/home/wpp/si-wt/memory-core-impl/memory/include/shallow_infra/memory/vram_manager.hpp:133:10: note: declared here
+  133 |     bool rollback_speculative(uint64_t lease_id, uint64_t fence_event); // drop dirty data, retire after fence
+      |          ^~~~~~~~~~~~~~~~~~~~
 test_vram_residency: OK (55 checks)
-test_page_pool: OK (8372 checks)
+test_page_pool: OK (12508 checks)
 test_page_table: OK (134 checks)
-test_segment_table: OK (1233 checks)
-test_vram_adapter: OK (6274 checks)
+test_segment_table: OK (1245 checks)
+test_vram_adapter: OK (6310 checks)
+test_vram_adapter_throw: OK (345 checks)
 test_nexusdb_lib_smoke: OK (74 checks)
-test_instance_c_api: OK (157 checks)
+test_instance_c_api: OK (189 checks)
+test_instance_concurrent: OK (created=799 already=1 destroyed=798 noinst=2 same_token=799)
 test_layout_cpp: OK (static_assert layout parity)
 test_c_header_c11: OK (C11 compile + layout static asserts)
-test_c_host: OK (58 checks, pure C11)
+test_c_host: OK (61 checks, pure C11)
 ==== library build + nm export gate ====
-built: /tmp/si-memory-tests/lib/libshallow_infra_memory.a
 built: /tmp/si-memory-tests/lib/libshallow_infra_memory.so.0.1.0 (soname libshallow_infra_memory.so.0)
-symbols: exported=79 si_*=79 non-si=0
+symbols: exported=82 si_*=82 non-si=0
+==== P0-1 cross-DSO host+dlopen plugin singleton gate ====
+test_cross_dso_host: OK (21 checks)
+cross-DSO gate: OK (single libshallow_infra_memory.so.0; plugin has no embedded singleton)
+==== P1-1 TSan concurrent lifecycle gate ====
+test_instance_concurrent: OK (created=799 already=1 destroyed=798 noinst=1 same_token=799)
+==== POC tests ====
 test_state_paging: OK (191 checks)
-ALL memory test suites passed (plain + asan_ubsan + export gate + POC)
-
-=== layout / status namespace assertions added ===
-C11 _Static_assert + C++ static_assert (test_c_header_c11.c / test_layout_cpp.cpp):
-  sizeof(si_vram_page_info_t)==80; offsetof retiring==56, bytes==64, host_ram_ptr==72;
-  sizeof(si_vram_config_t)==88 (backend off 40, store off 48); sizeof(si_vram_pte_table_stats_t)==64;
-  SI_VRAM_OK==0, SI_VRAM_ERR_INVALID_ARGUMENT==1, SI_VRAM_ERR_BUSY==9,
-  SI_VRAM_ERR_BACKEND==14, SI_VRAM_ERR_STORE==15, SI_VRAM_ERR_INTERNAL==16;
-  SI_VRAM_ERR_BUSY != SI_MEMORY_ERR_BUSY (namespaces explicitly distinct; adapter ops only 0/non-zero).
-
-=== real-lib smoke coverage (test_nexusdb_lib_smoke: 74 checks, plain + ASan/UBSan) ===
-dlopen/dlsym (no -lnexusdb static link) -> engine_create with VramBackendAdapter ops ->
-ensure_page/lookup_page/page_info (80B, retiring=0) -> write_page/read_page via Host-RAM/HBM
-backend copies -> stale write SI_VRAM_ERR_STALE_GENERATION + engine_last_error ->
-promote_page/poll (HBM resident, hbm_phys/hbm_generation set) -> read back HBM ->
-acquire_lease + demote LEASE_CONFLICT + stale release STALE_GENERATION ->
-release_lease(has_fence=1,fence=4242) observes retiring==1 -> markFenceReady+poll ->
-retiring==0 and tier back to HOST_RAM -> pte_table_create(8)/begin_update/make_pte/set_pte/
-publish/commit_generation(1)/active_generation(1)/active_table(8) -> device_lookup valid KV
-returns hbm_phys, wrong kind / unmapped returns SI_VRAM_INVALID_PAGE -> stats(pages=1) ->
-drop_page -> stats(pages=0) -> engine_destroy -> adapter liveSlots/liveBytes==0,
-host_live_bytes/events_live==0, mgr.live_leases()==baseline.
-
-=== file line counts ===
-   118 memory/include/shallow_infra/memory/page_types.hpp
-   332 memory/include/shallow_infra/memory/segment_table.hpp
-    47 memory/include/shallow_infra/memory/status.hpp
-   198 memory/include/shallow_infra/memory/types.hpp
-   136 memory/include/shallow_infra/memory/vram_manager.hpp
-   185 memory/include/shallow_infra/memory/vram_page_pool.hpp
-    80 memory/src/c_api_internal.hpp
-   140 memory/src/c_api_manager.cpp
-   689 memory/src/c_api_paging.cpp
-   594 memory/src/c_api_segment.cpp
-   117 memory/src/c_backend.cpp
-    72 memory/src/device_page_table.cpp
-   181 memory/src/instance.cpp
-   341 memory/src/nexusdb_adapter.cpp
-   561 memory/src/segment_table.cpp
-   800 memory/src/vram_manager.cpp
-   455 memory/src/vram_page_pool.cpp
-    85 memory/tests/c_test_backend.hpp
-    65 memory/tests/fake_backend.hpp
-   273 memory/tests/mock_backend.hpp
-   168 memory/tests/test_c_header_c11.c
-   284 memory/tests/test_c_host.c
-   349 memory/tests/test_instance_c_api.cpp
-    77 memory/tests/test_layout_cpp.cpp
-   279 memory/tests/test_nexusdb_lib_smoke.cpp
-   351 memory/tests/test_page_pool.cpp
-   263 memory/tests/test_page_table.cpp
-   379 memory/tests/test_segment_table.cpp
-    85 memory/tests/test_util.hpp
-   274 memory/tests/test_vram_adapter.cpp
-   217 memory/tests/test_vram_manager.cpp
-   175 memory/tests/test_vram_residency.cpp
-   123 pocs/state_paging/include/si_state_paging/device_page_table.hpp
-   119 pocs/state_paging/include/si_state_paging/page_types.hpp
-   176 pocs/state_paging/include/si_state_paging/vram_page_pool.hpp
-   217 pocs/state_paging/src/device_page_table.cpp
-   405 pocs/state_paging/src/vram_page_pool.cpp
-   143 pocs/state_paging/tests/mock_backend.hpp
-   669 pocs/state_paging/tests/test_state_paging.cpp
- 12036 total
+ALL memory test suites passed (plain + asan_ubsan + throwing + concurrent + TSan + export + cross-DSO + smoke + POC)

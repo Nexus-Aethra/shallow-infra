@@ -14,7 +14,6 @@ using si::memory::SegmentPoolConfig;
 using si::memory::SegmentSlotPool;
 using si::memory::SegmentTable;
 using si::memory::SegmentTableConfig;
-using si::memory::EvictedSlot;
 using si::memory::kInvalidSlot;
 
 namespace {
@@ -91,8 +90,7 @@ si_segment_pool_destroy(si_segment_pool_t * pool) {
 }
 
 SI_MEMORY_API si_memory_status_t si_segment_pool_alloc(
-    si_segment_pool_t * pool, uint32_t * out_slot,
-    uint32_t * out_evicted_slot, uint32_t * out_evicted_generation) {
+    si_segment_pool_t * pool, uint32_t * out_slot) {
     SI_MEMORY_CAPI_TRY
     if (!out_slot) return SI_MEMORY_ERR_INVALID_ARGUMENT;
     SegmentSlotPool * p = liveHandle<SegmentSlotPool>(
@@ -100,15 +98,12 @@ SI_MEMORY_API si_memory_status_t si_segment_pool_alloc(
     if (!p) return MemoryInstance::global().created()
                         ? SI_MEMORY_ERR_INVALID_ARGUMENT
                         : SI_MEMORY_ERR_NO_INSTANCE;
-    EvictedSlot ev;
-    const uint32_t slot = p->allocSlot(&ev);
+    const uint32_t slot = p->allocSlot();  // FREE slots only; no autonomous LRU
     if (slot == kInvalidSlot) {
         *out_slot = SI_MEMORY_INVALID_SLOT;
         return SI_MEMORY_ERR_BUSY;
     }
     *out_slot = slot;
-    if (out_evicted_slot) *out_evicted_slot = ev.slot;
-    if (out_evicted_generation) *out_evicted_generation = ev.generation;
     return SI_MEMORY_OK;
     SI_MEMORY_CAPI_CATCH_STATUS
 }
@@ -172,7 +167,8 @@ SI_MEMORY_API si_memory_status_t si_segment_pool_release_after(
 }
 
 SI_MEMORY_API si_memory_status_t si_segment_pool_retire(
-    si_segment_pool_t * pool, uint32_t slot, si_memory_event_t fence) {
+    si_segment_pool_t * pool, uint32_t slot, uint32_t expected_generation,
+    si_memory_event_t fence) {
     SI_MEMORY_CAPI_TRY
     SegmentSlotPool * p = liveHandle<SegmentSlotPool>(
         si::memory::capi::tokenOf(pool), HandleKind::SegmentPool);
@@ -180,7 +176,8 @@ SI_MEMORY_API si_memory_status_t si_segment_pool_retire(
                         ? SI_MEMORY_ERR_INVALID_ARGUMENT
                         : SI_MEMORY_ERR_NO_INSTANCE;
     if (slot >= p->numSlots()) return SI_MEMORY_ERR_OUT_OF_RANGE;
-    return p->retire(slot, fence) ? SI_MEMORY_OK : SI_MEMORY_ERR_BAD_STATE;
+    return p->retire(slot, expected_generation, fence) ? SI_MEMORY_OK
+                                                       : SI_MEMORY_ERR_BAD_STATE;
     SI_MEMORY_CAPI_CATCH_STATUS
 }
 
@@ -259,7 +256,7 @@ SI_MEMORY_API si_memory_status_t si_segment_pool_slot_info(
     out->refcount = info.refcount;
     out->pinned = info.pinned ? 1u : 0u;
     out->reserved0 = 0;
-    out->lru_step = info.lru_step;
+    out->reserved1 = 0;
     return SI_MEMORY_OK;
     SI_MEMORY_CAPI_CATCH_STATUS
 }
@@ -283,7 +280,7 @@ SI_MEMORY_API si_memory_status_t si_segment_pool_stats(
     out->evicting_slots = s.evicting_slots;
     out->owned_events = s.owned_events;
     out->alloc_calls = s.alloc_calls;
-    out->evict_calls = s.evict_calls;
+    out->alloc_full_rejected = s.alloc_full_rejected;
     out->generation_bumps = s.generation_bumps;
     out->load_calls = s.load_calls;
     out->retire_calls = s.retire_calls;

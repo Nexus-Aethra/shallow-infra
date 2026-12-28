@@ -119,6 +119,7 @@ public:
         committed_count_ = 0;
         updating_ = false;
         pending_commit_ = false;
+        stream_tainted_ = false;
         stats_ = TableBufferStats{};
         if (err) err->clear();
         return MemoryStatus::Ok;
@@ -151,6 +152,7 @@ public:
         active_generation_ = 0;
         updating_ = false;
         pending_commit_ = false;
+        stream_tainted_ = false;
         stats_ = TableBufferStats{};
     }
 
@@ -175,6 +177,10 @@ public:
         };
         if (!initialized()) return fail("not initialized");
         ++stats_.begin_update_calls;
+        if (stream_tainted_) {
+            ++stats_.rejected_update_inflight;
+            return fail("copy stream tainted by failed sync");
+        }
         if (pending_commit_) {
             ++stats_.rejected_update_pending_commit;
             return fail("previous publish is not committed yet");
@@ -211,6 +217,7 @@ public:
             return false;
         };
         if (!initialized()) return fail("not initialized");
+        if (stream_tainted_) return fail("copy stream tainted by failed sync");
         if (!updating_) return fail("beginUpdate() not called");
         Buffer & st = buffers_[staging_];
         if (st.in_flight) return fail("staging buffer already in flight");
@@ -228,7 +235,14 @@ public:
         }
         if (!backend_->event_record(ev, copy_stream_)) {
             backend_->event_destroy(ev);
-            backend_->stream_sync(copy_stream_);  // quiesce untracked copy
+            if (!backend_->stream_sync(copy_stream_)) {
+                // P2-3: quiesce failed -> untracked copy may be in flight on
+                // the staging device buffer.  Fail closed: poison the table
+                // so no future upload can overwrite while the copy is live.
+                stream_tainted_ = true;
+                ++stats_.event_errors;
+                return fail("event_record failed and stream_sync failed (tainted)");
+            }
             ++stats_.event_errors;
             return fail("event_record failed");
         }
@@ -320,8 +334,9 @@ public:
     }
     void * uploadEvent() const { return initialized() ? buffers_[staging_].event : nullptr; }
     bool pendingCommit() const { return pending_commit_; }
-    // Destroy guard: in-flight upload or published-but-uncommitted state.
-    bool busy() const { return pending_commit_ || uploadInFlight(); }
+    // Destroy guard: in-flight upload, published-but-uncommitted state or a
+    // poisoned copy stream.
+    bool busy() const { return pending_commit_ || uploadInFlight() || stream_tainted_; }
     uint32_t publishGeneration() const { return publish_count_; }
     uint32_t committedPublishCount() const { return committed_count_; }
     bool hostEntry(uint32_t buffer, uint32_t idx, EntryT * out) const {
@@ -379,6 +394,7 @@ private:
     uint32_t committed_count_ = 0;
     bool updating_ = false;
     bool pending_commit_ = false;
+    bool stream_tainted_ = false;
     TableBufferStats stats_;
 };
 

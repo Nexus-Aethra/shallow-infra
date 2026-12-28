@@ -311,6 +311,80 @@ static void testFailurePaths() {
     pool.shutdown();
 }
 
+static void testDirtyLoadDiscardAndSyncFailures() {
+    ManagerFixture f;
+    CHECK(f.init());
+    VramPagePool pool;
+    std::string err;
+    CHECK(pool.init(cfg(4, 4096), &f.mgr, &f.backend, f.stream, &err) == MemoryStatus::Ok);
+    uint8_t src[4096], src2[4096];
+    for (int i = 0; i < 4096; ++i) {
+        src[i] = static_cast<uint8_t>(i * 3 + 1);
+        src2[i] = static_cast<uint8_t>(~src[i]);
+    }
+    const uint32_t p = pool.allocPage();
+    CHECK(p < 4);
+    CHECK(pool.beginLoad(p, src, sizeof(src)));
+    CHECK(pool.poll() == 1);
+    CHECK(pool.pageState(p) == PageState::Ready);
+    CHECK(pool.markDirty(p));
+    PageInfo info;
+    CHECK(pool.pageInfo(p, &info) && info.dirty && info.state == PageState::Ready);
+
+    // P1-4: beginLoad on a dirty READY page is fail-closed (never overwrite)
+    const uint64_t h2d_before = f.backend.h2d_bytes;
+    CHECK(!pool.beginLoad(p, src2, sizeof(src2)));
+    CHECK(f.backend.h2d_bytes == h2d_before);
+    CHECK(pool.pageState(p) == PageState::Ready);
+    CHECK(pool.pageInfo(p, &info) && info.dirty);
+    uint8_t got[4096];
+    CHECK(f.backend.readDev(pool.pagePtr(p), got, sizeof(got)));
+    for (int i = 0; i < 4096; ++i) CHECK(got[i] == src[i]);
+
+    // explicit authority discard is the ONLY way to drop dirty content
+    CHECK(!pool.retire(p, nullptr));  // still rejected (dirty)
+    CHECK(pool.discard(p));
+    CHECK(pool.pageState(p) == PageState::Free);
+    CHECK(pool.pageInfo(p, &info) && !info.dirty);
+    uint32_t p2 = pool.allocPage();
+    CHECK(p2 == p);
+    CHECK(pool.pageState(p2) == PageState::Reserved);
+    CHECK(pool.pageInfo(p2, &info) && info.generation == 2 && !info.dirty);
+
+    // P2-2: owned_events tracked across load and spill
+    f.backend.delay_events = true;
+    CHECK(pool.beginLoad(p2, src, sizeof(src)));
+    CHECK(pool.stats().owned_events == 1);
+    f.backend.completeAll();
+    CHECK(pool.poll() == 1);
+    CHECK(pool.stats().owned_events == 0);
+    CHECK(pool.markDirty(p2));
+    CHECK(pool.beginSpill(p2, got, sizeof(got)));
+    CHECK(pool.stats().owned_events == 1);
+    f.backend.completeAll();
+    CHECK(pool.poll() == 1);
+    CHECK(pool.stats().owned_events == 0);
+    CHECK(pool.pageInfo(p2, &info) && !info.dirty);
+
+    // P2-3: event_record fail + stream_sync fail => tainted slot, fail-closed
+    f.backend.delay_events = false;
+    CHECK(pool.retire(p2, nullptr));
+    CHECK(pool.poll() == 1);
+    uint32_t p3 = pool.allocPage();
+    CHECK(p3 < 4);
+    f.backend.fail_event_record_times = 1;
+    f.backend.fail_stream_sync_times = 1;
+    const uint64_t event_errors_before = pool.stats().event_errors;
+    CHECK(!pool.beginLoad(p3, src, sizeof(src)));
+    CHECK(pool.stats().event_errors == event_errors_before + 2);  // record + sync
+    CHECK(pool.pageState(p3) == PageState::Reserved);
+    CHECK(!pool.beginLoad(p3, src, sizeof(src)));  // tainted: no retry
+    CHECK(!pool.discard(p3));                      // tainted: not discarded
+    CHECK(pool.pageState(p3) == PageState::Reserved);
+    pool.shutdown();
+    CHECK(f.backend.events_live == 0);
+}
+
 static void testGuardedDeviceMemory() {
     // P0-2: device memory mapped PROT_NONE outside backend ops.  If any code
     // path writes device pointers from the CPU (generation table, page arena)
@@ -346,6 +420,7 @@ int main() {
     testInitFailures();
     testAllocLoadLeaseCycle();
     testFailurePaths();
+    testDirtyLoadDiscardAndSyncFailures();
     testGuardedDeviceMemory();
     return finishTest("test_page_pool");
 }

@@ -1,7 +1,21 @@
 # shallow-infra-memory
 
-HBM / device backend adapter library (`libshallow_infra_memory.a` + `libshallow_infra_memory.so.0`),
-model-agnostic, backend-agnostic and storage-agnostic.
+HBM / device backend adapter library — **one shared object `libshallow_infra_memory.so.0`**
+(model-agnostic, backend-agnostic, storage-agnostic).
+
+**Scope boundary (2026-12-28 clarification):** this library only provides the explicit device↔host
+swap interfaces for UlaCache/virtual-VRAM control: page `promote`/`demote`
+(`si_page_pool_promote`/`si_page_pool_demote`, == `begin_load`/`begin_spill`: async H2D promote,
+async D2H writeback demote with dirty-clearing poll, lease/fence/generation, unmapped/borrowed/
+dirty-promote/tainted fail-closed) and host-canonical expert segment HBM load (`beginLoad`, async
+H2D) / explicit HBM-copy release (`retire(slot, expected_generation, fence)`; no FREE slot → `BUSY`,
+caller picks the victim explicitly; no autonomous LRU).  Host RAM is **not** preallocated as one
+big contiguous pool: page/segment backing is pageable-allocated and accounted per allocation
+(`host_alloc(pageable)` / unified ledger stats).  **Out of scope, not gaps/acceptance items:**
+`plan_residency`, active prefetch, LRU/victim scheduling algorithms.
+  Every consumer MUST dynamically link this
+unique shared library (or have the host inject the same instance); the static archive is NOT a
+multi-module deliverable and is no longer built by default (P0-1 cross-DSO singleton).
 
 **Architecture (2026-12-28 review-remediated; docs/design/09, 01 §3.6/§3.7, 05 §3.5/§10.6):**
 NexusDB vram-engine (Rust, PR #78 merged to `main@ea40744`; `include/nexusdb_vram_engine.h` —
@@ -18,16 +32,38 @@ This library is **only the HBM/device adapter**:
   slots are pageable `host_alloc`, `read_slot/write_slot` are synchronous control-plane copies,
   `begin_copy` is an async HBM↔Host-RAM copy (event created before copy, recorded after) returning
   a fence id, `poll_fence` = 1 ready / 0 pending / non-zero failed (engine rolls back fail-closed).
+  **P0-2**: all six C vtable callbacks catch all exceptions at the boundary (never unwind into
+  Rust), `allocate`/`begin_copy` have the strong exception guarantee (bad_alloc rolls back
+  lease/host/event and quiesces the stream; taints slots if stream_sync fails), and
+  `markFenceReady`/`trackFence` are `noexcept` returning bool.  **P1-2**: `shutdown()`/destructor
+  first `stream_sync`s in-flight copies (failure returns false and keeps state retryable), then
+  destroys events and releases HBM/host slots.
+- Explicit swap aliases: `VramPagePool::promote/demote` (C ABI `si_page_pool_promote/demote`)
+  are the named UlaCache page swap interface; `beginLoad`/`beginSpill` are the underlying ops.
 - `VramPagePool` is a **physical-only** anonymous HBM page pool with page generations, async
   load/spill, releaseAfter/retire fences and dirty fail-closed; it has **NO PageKey / findPage /
   LRU / victim selection / eviction policy / session protection set** — NexusDB decides placement
   and eviction.  `allocPage()` fails (never steals or evicts) when no FREE page exists.
+  **P1-4**: `beginLoad` on a dirty READY page is fail-closed; dropping dirty content requires the
+  explicit authority `discard()` / `si_page_pool_discard` API.  **P2-2/P2-3**: `owned_events` is
+  really tracked; `event_record` failure checks `stream_sync` and taints the page on failure.
 - `DevicePageTable` / `SegmentTable` publish double-buffered active device PTE / segment tables
   (event_create → h2d → event_record → commit with compute fence), zeroed via
-  `backend->memset_device` (never CPU stores to device pointers).
+  `backend->memset_device` (never CPU stores to device pointers); `stream_sync` failure on
+  event_record-error path poisons the table fail-closed.
+- `SegmentSlotPool` (**P1-3**): **no autonomous LRU/victim selection**.  When no FREE slot exists
+  `allocSlot()` / `si_segment_pool_alloc` fails (`kInvalidSlot` / `BUSY`, counted in
+  `alloc_full_rejected`); the NexusDB vram-engine/predictor authority picks the victim explicitly
+  and calls `retire(slot, expected_generation, fence)` / `si_segment_pool_retire(pool, slot,
+  expected_generation, fence)` (ABA generation guard), then `poll()` reaps it to FREE.
+  `SegmentSlotPool` is only a physical state machine like `VramPagePool`.
 - `MemoryInstance` owns the single process-wide `VramManager` (constructor guard; a second
   instance throws) with pool 0 `device_arena`; page pool / page tables / segment pool+table /
-  adapter HBM slots all lease from pool 0 (no direct `device_alloc` bypass).
+  adapter HBM slots all lease from pool 0 (no direct `device_alloc` bypass).  It lives ONLY inside
+  the unique shared library: cross-DSO plugin create returns `ALREADY_EXISTS` and
+  `si_memory_instance_get` returns the host's same token (P0-1 gate).  C ABI lifecycle
+  create/get/destroy/live_handles are serialized by one lifecycle mutex (P1-1 TOCTOU fix); handle
+  payload objects remain single-control-thread, not thread-safe.
 - Pure-C self-contained C ABI v0.1.0 (`abi.h`, `c_api.h`): `si_memory_backend_ops_t` vtable,
   `si_memory_instance_*`, `si_page_pool_*`, `si_page_table_*`, `si_segment_pool_*`,
   `si_segment_table_*`, pure device helpers.  Handles are external-registry tokens (generation +
@@ -64,27 +100,41 @@ Hot path reads only device pointers (`activeTable()+activeGeneration()`, `device
 - `abi_exports.map` — linker version script (only `si_*` exported).
 - `tests/` — CPU-only tests: `mock_backend.hpp` (failure injection + `PROT_NONE` guarded device
   memory), `test_util.hpp`, `test_page_pool.cpp`, `test_page_table.cpp`, `test_segment_table.cpp`,
-  `test_vram_adapter.cpp`, `test_nexusdb_lib_smoke.cpp` (real `libnexusdb.so` dlopen smoke, skipped
-  if no cdylib; `NEXUSDB_LIB` overrides path), `test_instance_c_api.cpp`, `test_layout_cpp.cpp`,
-  `test_c_header_c11.c`, `test_c_host.c` (pure C11 runtime).  Legacy `test_vram_manager.cpp` / `test_vram_residency.cpp`
-  exercise the source-compatible VramManager ledger only.
+  `test_vram_adapter.cpp`, `test_vram_adapter_throw.cpp` (throwing allocator / C vtable exception
+  isolation), `test_nexusdb_lib_smoke.cpp` (real `libnexusdb.so` dlopen smoke; missing lib is a
+  FAIL unless `SI_ALLOW_SKIP_NEXUSDB_SMOKE=1`), `test_instance_c_api.cpp`,
+  `test_instance_concurrent.cpp` (plain/ASan + TSan), `test_cross_dso_host.c` +
+  `test_cross_dso_plugin.c`, `test_layout_cpp.cpp`, `test_c_header_c11.c`, `test_c_host.c`.
+  Layout static asserts for all POD configs/infos/stats live in the public headers (`abi.h`/`c_api.h`).
 
 ## Build & test
 
 ```bash
 bash memory/build_memory.sh [out_dir]
-# -> <out>/libshallow_infra_memory.a
 # -> <out>/libshallow_infra_memory.so.0.1.0 (soname libshallow_infra_memory.so.0)
 #    hidden visibility + abi_exports.map; nm -D gate asserts non-si_* == 0
+#    (NO static archive by default; SI_MEMORY_BUILD_LEGACY_STATIC=1 is deprecated
+#     single-binary-only escape hatch, forbidden for multi-module consumers)
 
-bash memory/tests/run_tests.sh   # plain + ASan/UBSan suites + build/symbol gate + POC
+bash memory/tests/run_tests.sh   # plain + ASan/UBSan + throwing + concurrent + TSan +
+                                 # build/export gate + cross-DSO gate + real-libnexusdb smoke + POC
 ```
 
-Consumers (static archive, in-process direct calls, zero RPC):
-- standalone engine (`engine/build_engine.sh`, links `build/memory/libshallow_infra_memory.a`),
-- `plugins/shallow-infra-qwen4-core` (`build_clevis_plugin.sh`),
-- any future model plugin / model adapter; shared library exposes only the C ABI for external
-  tooling / adapters (C++ API delivered via static archive + headers).
+**Consumers (P0-1 rule):** dynamic-link the ONE `libshallow_infra_memory.so.0` and call the
+`si_*` C ABI (or have the host create the instance and inject/hand the same token through
+`si_memory_instance_get`).  Never embed a static archive into engine and plugin: each embedded
+copy duplicates `MemoryInstance`/`VramManager` and breaks the process-wide singleton.  The C++
+symbols are hidden in the `.so` (exports `si_*` only); `si_*` is the cross-DSO surface.
+- Old standalone engine (`engine/build_engine.sh`) / `shallow-infra-qwen4-core` dynamic-link
+  `libshallow_infra_memory.so.0` (NEEDED) and compile ONLY the deprecated legacy C++
+  `VramManager` compatibility object (`vram_manager.cpp`, residency/migration methods marked
+  `[[deprecated]]`); they do NOT embed `MemoryInstance`/C ABI registries/adapters into plugin
+  modules and never link a static `libshallow_infra_memory.a`.  Their full conversion to the
+  shared-library `si_*` C ABI is stage 4; new plugins/modules must use the shared library C ABI.
+- Host + `dlopen` plugin probe (`test_cross_dso_host.c` / `test_cross_dso_plugin.c`) is part of
+  `run_tests.sh`: second create in the plugin returns `ALREADY_EXISTS`, `get` returns the host's
+  exact token, and `nm`/`readelf` verify the plugin has no embedded singleton/global registry and
+  `NEEDED` is `libshallow_infra_memory.so.0`.
 
 Backends: `plugins/shallow-infra-backend-hip-gfx906/cpp/gfx906_memory.cpp` implements
 `IMemoryBackend` and exports `si_hip_gfx906_memory_backend()` (`gfx906_memory_abi.h`).

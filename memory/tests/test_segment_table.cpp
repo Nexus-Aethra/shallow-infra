@@ -1,6 +1,7 @@
 // SegmentSlotPool + SegmentTable unit tests: physical expert segment slots
-// carved from the single VramManager lease, generation H2D, LRU eviction
-// predicate, async load + event failure paths, fence retirement, poll
+// carved from the single VramManager lease, generation H2D, NO autonomous
+// eviction (alloc BUSY when full; authority retires explicitly with
+// generation+fence), async load + event failure paths, fence retirement, poll
 // event_query()<0, guarded device memory, double-buffered per-layer segment
 // table publish/commit/fence + deviceSegmentLookup fail-closed branches.
 #include "shallow_infra/memory/segment_table.hpp"
@@ -59,10 +60,8 @@ static void testSegmentPoolLifecycle() {
     for (int i = 0; i < 3; ++i) CHECK(gens[i] == 0);
 
     // alloc a FREE slot -> Reserved, generation 1 published via H2D
-    EvictedSlot ev;
-    uint32_t s0 = p.allocSlot(&ev);
+    uint32_t s0 = p.allocSlot();
     CHECK(s0 == 0);
-    CHECK(ev.slot == kInvalidSlot);
     SegmentSlotInfo info;
     CHECK(p.slotInfo(s0, &info));
     CHECK(info.state == SegmentSlotState::Reserved && info.generation == 1);
@@ -84,13 +83,13 @@ static void testSegmentPoolLifecycle() {
     CHECK(f.backend.readDev(p.slotPtr(s0), got, sizeof(got)));
     for (int i = 0; i < 1024; ++i) CHECK(got[i] == src[i]);
 
-    // acquire -> InUse; release -> Ready; LRU ordering tracked
+    // acquire -> InUse; release -> Ready; no LRU clock
     CHECK(p.acquire(s0));
     CHECK(p.slotState(s0) == SegmentSlotState::InUse);
     CHECK(p.release(s0));
     CHECK(p.slotState(s0) == SegmentSlotState::Ready);
 
-    // fill remaining slots (s1, s2) to Ready, touching s1 last so s0 is LRU
+    // fill remaining slots (s1, s2) to Ready
     uint32_t s1 = p.allocSlot();
     uint32_t s2 = p.allocSlot();
     CHECK(s1 == 1 && s2 == 2);
@@ -98,30 +97,42 @@ static void testSegmentPoolLifecycle() {
     CHECK(p.poll() == 1);
     CHECK(p.beginLoad(s2, src, sizeof(src)));
     CHECK(p.poll() == 1);
-    CHECK(p.acquire(s1) && p.release(s1));  // s1 more recent than s0
-    // protect s2 (pin), hold s1 (InUse): only eligible victim is s0
+    // protect s2 (pin), hold s1 (InUse), s0 Ready: pool must NOT evict on its
+    // own; alloc returns kInvalidSlot and increments alloc_full_rejected.
     CHECK(p.pin(s2));
     CHECK(p.acquire(s1));
-    uint32_t victim = kInvalidSlot;
-    CHECK(p.chooseVictim(&victim) && victim == s0);
-    // alloc must evict s0 (LRU Ready), bump its generation to 2, publish
-    EvictedSlot ev2;
-    uint32_t s3 = p.allocSlot(&ev2);
+    const uint64_t rejected0 = p.stats().alloc_full_rejected;
+    CHECK(p.allocSlot() == kInvalidSlot);
+    CHECK(p.stats().alloc_full_rejected == rejected0 + 1);
+    CHECK(p.slotState(s0) == SegmentSlotState::Ready);   // untouched
+    CHECK(p.slotState(s1) == SegmentSlotState::InUse);   // untouched
+    CHECK(p.slotState(s2) == SegmentSlotState::Pinned);  // untouched
+    // authority explicitly retires victim s0 with expected generation + fence
+    CHECK(p.slotInfo(s0, &info) && info.generation == 1);
+    CHECK(!p.retire(s0, info.generation + 7, nullptr));  // stale gen rejected
+    CHECK(p.slotState(s0) == SegmentSlotState::Ready);
+    CHECK(p.retire(s0, info.generation, nullptr));
+    CHECK(p.slotState(s0) == SegmentSlotState::Evicting);
+    CHECK(p.poll() == 1);
+    CHECK(p.slotState(s0) == SegmentSlotState::Free);
+    uint32_t s3 = p.allocSlot();
     CHECK(s3 == s0);
-    CHECK(ev2.slot == s0 && ev2.generation == 1);
     CHECK(p.slotInfo(s0, &info) && info.generation == 2);
     CHECK(p.slotState(s0) == SegmentSlotState::Reserved);
-    CHECK(p.stats().evict_calls == 1);
     CHECK(f.backend.readDev(p.deviceGenerationTable(), gens, sizeof(gens)));
     CHECK(gens[s0] == 2);
 
-    // no legal victim: s0 Reserved, s1 InUse, s2 Pinned -> alloc fails
+    // full again: s0 Reserved, s1 InUse, s2 Pinned -> alloc fails
     CHECK(p.allocSlot() == kInvalidSlot);
-    // release s1, unpin s2 -> s0 Reserved still not legal; s1/s2 Ready legal
+    // release s1, unpin s2 -> s1/s2 Ready, but alloc still fails until the
+    // authority explicitly retires a victim.
     CHECK(p.release(s1));
     CHECK(p.unpin(s2));
-    uint32_t s4 = p.allocSlot(&ev2);
-    CHECK(s4 == s1 || s4 == s2);  // LRU among Ready
+    CHECK(p.allocSlot() == kInvalidSlot);
+    CHECK(p.retire(s1, 1, nullptr));  // explicit victim with generation guard
+    CHECK(p.poll() == 1);
+    uint32_t s4 = p.allocSlot();
+    CHECK(s4 == s1);
     const uint32_t other = (s4 == s1) ? s2 : s1;
     // releases/fences: pin + releaseAfter keeps Pinned
     CHECK(p.acquire(other));
@@ -146,7 +157,8 @@ static void testSegmentPoolLifecycle() {
     f.backend.delay_events = false;
     CHECK(p.beginLoad(s4, src, sizeof(src)));
     CHECK(p.poll() == 1);
-    CHECK(p.retire(s4, nullptr));
+    CHECK(p.slotInfo(s4, &info));
+    CHECK(p.retire(s4, info.generation, nullptr));
     CHECK(p.slotState(s4) == SegmentSlotState::Evicting);
     CHECK(p.poll() == 1);
     CHECK(p.slotState(s4) == SegmentSlotState::Free);
@@ -215,7 +227,9 @@ static void testSegmentPoolFailuresAndGuarded() {
     // Evicting fence with event_query<0 stays Evicting until resolved
     f.backend.delay_events = true;
     void * fence = f.backend.event_create(false);
-    CHECK(p.retire(s, fence));
+    SegmentSlotInfo sinfo;
+    CHECK(p.slotInfo(s, &sinfo));
+    CHECK(p.retire(s, sinfo.generation, fence));
     f.backend.fail_event_query_negative_times = 1;
     CHECK(p.poll(&errors) == 0 && errors == 1);
     CHECK(p.slotState(s) == SegmentSlotState::Evicting);

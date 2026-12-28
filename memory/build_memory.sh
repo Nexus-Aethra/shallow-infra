@@ -18,18 +18,26 @@
 #     instance-held VramManager (never direct device_alloc from adapters).
 #
 # Outputs under <out_dir> (default: ./build):
-#   libshallow_infra_memory.a        static archive (C++ API + C ABI)
 #   libshallow_infra_memory.so.0.1.0 shared library, soname
 #                                    libshallow_infra_memory.so.0, exports ONLY
 #                                    the si_* C ABI symbols (hidden visibility +
 #                                    linker version script abi_exports.map;
 #                                    nm -D check below fails on any non-si_*).
+#
+# P0-1 (single process-wide instance across DSOs):
+#   Every consumer (engine, model plugin, tools) MUST dynamically link the ONE
+#   libshallow_infra_memory.so.0 so MemoryInstance/VramManager/CBackend live in
+#   exactly one shared object.  Embedding a static archive into multiple
+#   modules creates duplicate singletons and breaks ALREADY_EXISTS / the shared
+#   handle registry; the static archive is therefore NOT built by default.
+#   (SI_MEMORY_BUILD_LEGACY_STATIC=1 is a deprecated escape hatch for old
+#   single-binary legacy tests only; never use it for multi-module plugins.)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${1:-$ROOT/build}"
 OBJ_DIR="$OUT_DIR/obj"
 SOBJ_DIR="$OUT_DIR/obj_shared"
-mkdir -p "$OBJ_DIR" "$SOBJ_DIR"
+mkdir -p "$SOBJ_DIR"
 CXX="${CXX:-g++}"
 CXXFLAGS=(-std=c++17 -O3 -fPIC -Wall -Wextra -Werror -I"$ROOT/include")
 SHARED_FLAGS=(-DSI_MEMORY_BUILDING_SHARED -fvisibility=hidden
@@ -39,16 +47,21 @@ MINOR=1
 PATCH=0
 VERSION="$ABI_MAJOR.$MINOR.$PATCH"
 
-# ---- static archive (PIC objects; embedded into plugin .so too) ----------
-OBJS=()
-for src in "$ROOT"/src/*.cpp; do
-  base="$(basename "$src" .cpp)"
-  obj="$OBJ_DIR/$base.o"
-  "$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj"
-  OBJS+=("$obj")
-done
-ar rcs "$OUT_DIR/libshallow_infra_memory.a" "${OBJS[@]}"
-echo "built: $OUT_DIR/libshallow_infra_memory.a"
+# ---- deprecated opt-in static archive (single-binary legacy only) ---------
+if [ "${SI_MEMORY_BUILD_LEGACY_STATIC:-0}" = "1" ]; then
+  echo "WARNING: SI_MEMORY_BUILD_LEGACY_STATIC=1 is deprecated; multi-module" >&2
+  echo "         plugins MUST link the shared libshallow_infra_memory.so.0." >&2
+  mkdir -p "$OBJ_DIR"
+  OBJS=()
+  for src in "$ROOT"/src/*.cpp; do
+    base="$(basename "$src" .cpp)"
+    obj="$OBJ_DIR/$base.o"
+    "$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj"
+    OBJS+=("$obj")
+  done
+  ar rcs "$OUT_DIR/libshallow_infra_memory.a" "${OBJS[@]}"
+  echo "built (legacy): $OUT_DIR/libshallow_infra_memory.a"
+fi
 
 # ---- shared library (C ABI only) ------------------------------------------
 SOBJS=()

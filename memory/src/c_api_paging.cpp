@@ -149,6 +149,17 @@ SI_MEMORY_API si_memory_status_t si_page_pool_begin_spill(
     SI_MEMORY_CAPI_CATCH_STATUS
 }
 
+SI_MEMORY_API si_memory_status_t si_page_pool_promote(
+    si_page_pool_t * pool, uint32_t phys, const void * host_src,
+    uint64_t bytes) {
+    return si_page_pool_begin_load(pool, phys, host_src, bytes);
+}
+
+SI_MEMORY_API si_memory_status_t si_page_pool_demote(
+    si_page_pool_t * pool, uint32_t phys, void * host_dst, uint64_t bytes) {
+    return si_page_pool_begin_spill(pool, phys, host_dst, bytes);
+}
+
 SI_MEMORY_API si_memory_status_t si_page_pool_acquire(si_page_pool_t * pool,
                                                       uint32_t phys) {
     SI_MEMORY_CAPI_TRY
@@ -199,6 +210,19 @@ SI_MEMORY_API si_memory_status_t si_page_pool_retire(si_page_pool_t * pool,
                         : SI_MEMORY_ERR_NO_INSTANCE;
     if (phys >= p->numPages()) return SI_MEMORY_ERR_OUT_OF_RANGE;
     return p->retire(phys, fence) ? SI_MEMORY_OK : SI_MEMORY_ERR_BAD_STATE;
+    SI_MEMORY_CAPI_CATCH_STATUS
+}
+
+SI_MEMORY_API si_memory_status_t si_page_pool_discard(si_page_pool_t * pool,
+                                                      uint32_t phys) {
+    SI_MEMORY_CAPI_TRY
+    VramPagePool * p = liveHandle<VramPagePool>(
+        si::memory::capi::tokenOf(pool), HandleKind::PagePool);
+    if (!p) return MemoryInstance::global().created()
+                        ? SI_MEMORY_ERR_INVALID_ARGUMENT
+                        : SI_MEMORY_ERR_NO_INSTANCE;
+    if (phys >= p->numPages()) return SI_MEMORY_ERR_OUT_OF_RANGE;
+    return p->discard(phys) ? SI_MEMORY_OK : SI_MEMORY_ERR_BAD_STATE;
     SI_MEMORY_CAPI_CATCH_STATUS
 }
 

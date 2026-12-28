@@ -179,7 +179,12 @@ public:
         ++event_create_calls;
         if (shouldFail(fail_event_create_times)) return nullptr;
         auto * ev = new Ev();
-        events_.push_back(ev);
+        try {
+            events_.push_back(ev);
+        } catch (...) {
+            delete ev;  // exception-safe for throwing-allocator tests
+            throw;
+        }
         ++events_live;
         return ev;
     }

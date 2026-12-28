@@ -112,10 +112,23 @@ public:
     uint32_t allocPage();
 
     // ---- async load / spill (copy stream, event created first) ------------
-    // RESERVED/READY -> LOADING; H2D host_src -> page.
+    // RESERVED/clean READY -> LOADING; H2D host_src -> page.  Dirty READY
+    // pages are fail-closed (refused): the authority must first beginSpill()
+    // to write them back, or explicitly discard() them.
     bool beginLoad(uint32_t phys, const void * host_src, size_t bytes);
     // READY (refcount 0, unpinned) -> SPILLING; D2H page -> host_dst.
     bool beginSpill(uint32_t phys, void * host_dst, size_t bytes);
+    // Explicit UlaCache swap interface names (no autonomous policy):
+    //   promote == beginLoad  (Host RAM -> HBM, async H2D, clean/Reserved only)
+    //   demote  == beginSpill (HBM -> Host RAM, async D2H writeback, dirty ok)
+    // Only the caller/authority decides when to swap a page; unmapped/FREE,
+    // borrowed (InUse/Pinned), dirty-on-promote and tainted pages fail closed.
+    bool promote(uint32_t phys, const void * host_src, size_t bytes) {
+        return beginLoad(phys, host_src, bytes);
+    }
+    bool demote(uint32_t phys, void * host_dst, size_t bytes) {
+        return beginSpill(phys, host_dst, bytes);
+    }
 
     // ---- compute leases (IN_USE protection) -------------------------------
     bool acquire(uint32_t phys);  // READY -> IN_USE (refcount++); IN_USE ++
@@ -128,6 +141,12 @@ public:
     bool releaseAfter(uint32_t phys, void * fence_event);
     // Explicit recycle of an unprotected, clean READY page behind a fence.
     bool retire(uint32_t phys, void * fence_event);
+    // Explicit authority-driven drop of an unprotected READY/clean-or-dirty
+    // page straight back to FREE (dirty content discarded; bypasses
+    // writeback).  Refuses InUse/Pinned/Loading/Spilling/Evicting/tainted or
+    // pending event/fence.  This is the ONLY way to drop dirty content, and
+    // only the NexusDB vram-engine / authority may call it.
+    bool discard(uint32_t phys);
 
     // ---- protection -------------------------------------------------------
     bool markDirty(uint32_t phys);  // READY/IN_USE -> dirty=true
@@ -157,6 +176,7 @@ private:
         uint32_t refcount = 0;
         bool pinned = false;
         bool dirty = false;
+        bool tainted = false;     // untracked copy + failed stream_sync
         void * event = nullptr;   // owned copy event (Loading/Spilling)
         bool event_owned = false;
         void * fence = nullptr;   // caller-owned fence (Evicting)
@@ -164,6 +184,7 @@ private:
 
     bool publishGeneration(uint32_t phys, uint32_t generation);
     void releaseOwnedEvent(Slot & s);
+    bool quiesceStream() noexcept;
     void resetState();
 
     VramManager * mgr_ = nullptr;

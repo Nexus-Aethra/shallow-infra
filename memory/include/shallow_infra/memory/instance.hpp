@@ -20,9 +20,13 @@
 //   * the logical-page authority is the NexusDB vram-engine (Rust C ABI
 //     include/nexusdb_vram_engine.h), NOT this library.  MemoryInstance binds
 //     only HBM/device resources.
-//   * threading: create/destroy/handle registry are internally synchronized;
+//   * threading: the C ABI instance lifecycle (create/get/destroy/
+//     live_handles) is serialized by an internal lifecycle mutex (shared
+//     library process-wide; create/destroy/bridge ownership are one critical
+//     section, no TOCTOU); the handle registry is internally synchronized;
 //     handle payload operations are single-owner (not re-entrant).  Callers
-//     must not race an operation on a handle with its destroy.
+//     must not race an operation on a handle with its destroy; control-plane
+//     objects themselves are not thread-safe (single control thread).
 #pragma once
 
 #include "backend.hpp"

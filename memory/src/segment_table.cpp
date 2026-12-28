@@ -110,7 +110,6 @@ MemoryStatus SegmentSlotPool::init(const SegmentPoolConfig & cfg, VramManager * 
     stats_ = SegmentPoolStats{};
     stats_.free_slots = num_slots_;
     stats_.live_bytes = total;
-    clock_ = 1;
     if (err) err->clear();
     return MemoryStatus::Ok;
 }
@@ -126,7 +125,6 @@ void SegmentSlotPool::resetState() {
     arena_span_ = 0;
     gen_bytes_ = 0;
     lease_bytes_ = 0;
-    clock_ = 1;
     stats_ = SegmentPoolStats{};
 }
 
@@ -135,9 +133,7 @@ void SegmentSlotPool::shutdown() {
         // Owned copy events die with the pool.  Caller-owned fence events are
         // intentionally left for the caller to destroy.
         for (Slot & s : slots_) {
-            if (s.event && s.event_owned) backend_->event_destroy(s.event);
-            s.event = nullptr;
-            s.event_owned = false;
+            releaseOwnedEvent(s);
             s.fence = nullptr;
         }
     }
@@ -157,6 +153,15 @@ void * SegmentSlotPool::slotPtr(uint32_t slot) const {
            static_cast<size_t>(slot) * slot_bytes_;
 }
 
+bool SegmentSlotPool::quiesceStream() noexcept {
+    if (!backend_) return true;
+    if (!backend_->stream_sync(copy_stream_)) {
+        ++stats_.event_errors;
+        return false;
+    }
+    return true;
+}
+
 void SegmentSlotPool::releaseOwnedEvent(Slot & s) {
     if (s.event && s.event_owned && backend_) {
         backend_->event_destroy(s.event);
@@ -174,26 +179,6 @@ bool SegmentSlotPool::publishGeneration(uint32_t slot, uint32_t generation) {
                          copy_stream_);
 }
 
-bool SegmentSlotPool::chooseVictim(uint32_t * out_slot) const {
-    bool found = false;
-    uint32_t best = kInvalidSlot;
-    uint64_t best_step = 0;
-    for (uint32_t i = 0; i < num_slots_; ++i) {
-        const Slot & s = slots_[i];
-        if (s.state != SegmentSlotState::Ready) continue;  // all others immune
-        if (s.refcount != 0) continue;
-        if (s.pinned) continue;
-        if (s.event != nullptr || s.fence != nullptr) continue;  // still fenced
-        if (!found || s.lru_step < best_step) {
-            found = true;
-            best = i;
-            best_step = s.lru_step;
-        }
-    }
-    if (found && out_slot) *out_slot = best;
-    return found;
-}
-
 bool SegmentSlotPool::resetSlotForAlloc(uint32_t slot) {
     Slot & s = slots_[slot];
     const uint32_t old_gen = s.generation;
@@ -207,7 +192,7 @@ bool SegmentSlotPool::resetSlotForAlloc(uint32_t slot) {
     s.generation = new_gen;
     s.refcount = 0;
     s.pinned = false;
-    s.lru_step = clock_++;
+    s.tainted = false;
     s.event = nullptr;
     s.event_owned = false;
     s.fence = nullptr;
@@ -215,7 +200,7 @@ bool SegmentSlotPool::resetSlotForAlloc(uint32_t slot) {
     return true;
 }
 
-uint32_t SegmentSlotPool::allocSlot(EvictedSlot * out_evicted) {
+uint32_t SegmentSlotPool::allocSlot() {
     if (!initialized()) return kInvalidSlot;
     ++stats_.alloc_calls;
 
@@ -226,19 +211,12 @@ uint32_t SegmentSlotPool::allocSlot(EvictedSlot * out_evicted) {
             break;
         }
     }
-
     if (slot == kInvalidSlot) {
-        if (!chooseVictim(&slot)) return kInvalidSlot;  // nothing legal to take
-        const uint32_t victim_gen = slots_[slot].generation;
-        if (!resetSlotForAlloc(slot)) return kInvalidSlot;  // gen publish failed
-        ++stats_.evict_calls;
-        if (out_evicted) {
-            out_evicted->slot = slot;
-            out_evicted->generation = victim_gen;
-        }
-        return slot;
+        // NO autonomous eviction/LRU: the authority must retire a victim
+        // explicitly (retire(slot, expected_generation, fence) + poll()).
+        ++stats_.alloc_full_rejected;
+        return kInvalidSlot;
     }
-
     return resetSlotForAlloc(slot) ? slot : kInvalidSlot;
 }
 
@@ -252,6 +230,7 @@ bool SegmentSlotPool::beginLoad(uint32_t slot, const void * host_src,
         s.state != SegmentSlotState::Ready) {
         return false;
     }
+    if (s.tainted) return false;
     if (s.event != nullptr || s.fence != nullptr) return false;
 
     void * dst = slotPtr(slot);
@@ -269,7 +248,7 @@ bool SegmentSlotPool::beginLoad(uint32_t slot, const void * host_src,
     }
     if (!backend_->event_record(ev, copy_stream_)) {
         backend_->event_destroy(ev);
-        backend_->stream_sync(copy_stream_);  // quiesce untracked copy
+        if (!quiesceStream()) s.tainted = true;  // fail-closed: never reuse
         ++stats_.event_errors;
         return false;
     }
@@ -287,13 +266,11 @@ bool SegmentSlotPool::acquire(uint32_t slot) {
     Slot & s = slots_[slot];
     if (s.state == SegmentSlotState::InUse) {
         ++s.refcount;
-        s.lru_step = clock_++;
         return true;
     }
     if (s.state != SegmentSlotState::Ready) return false;
     s.state = SegmentSlotState::InUse;
     s.refcount = 1;
-    s.lru_step = clock_++;
     return true;
 }
 
@@ -304,7 +281,6 @@ bool SegmentSlotPool::release(uint32_t slot) {
     if (--s.refcount == 0) {
         s.state = s.pinned ? SegmentSlotState::Pinned
                            : SegmentSlotState::Ready;
-        s.lru_step = clock_++;
     }
     return true;
 }
@@ -318,7 +294,6 @@ bool SegmentSlotPool::releaseAfter(uint32_t slot, void * fence_event) {
     if (s.pinned) {
         // Protection wins over retirement; the caller fence is not retained.
         s.state = SegmentSlotState::Pinned;
-        s.lru_step = clock_++;
         return true;
     }
     s.state = SegmentSlotState::Evicting;
@@ -327,12 +302,14 @@ bool SegmentSlotPool::releaseAfter(uint32_t slot, void * fence_event) {
     return true;
 }
 
-bool SegmentSlotPool::retire(uint32_t slot, void * fence_event) {
+bool SegmentSlotPool::retire(uint32_t slot, uint32_t expected_generation,
+                             void * fence_event) {
     if (!initialized() || slot >= num_slots_) return false;
     Slot & s = slots_[slot];
     if (s.state != SegmentSlotState::Ready || s.refcount != 0 || s.pinned)
         return false;
-    if (s.event != nullptr) return false;
+    if (s.event != nullptr || s.tainted) return false;
+    if (s.generation != expected_generation) return false;  // ABA guard
     s.state = SegmentSlotState::Evicting;
     s.fence = fence_event;  // null means immediately reapable at next poll()
     ++stats_.retire_calls;
@@ -362,7 +339,6 @@ bool SegmentSlotPool::unpin(uint32_t slot) {
     s.pinned = false;
     if (s.state == SegmentSlotState::Pinned) {
         s.state = SegmentSlotState::Ready;
-        s.lru_step = clock_++;
     }
     return true;
 }
@@ -382,7 +358,6 @@ uint32_t SegmentSlotPool::poll(uint32_t * out_errors) {
             if (q == 1) {
                 releaseOwnedEvent(s);
                 s.state = SegmentSlotState::Ready;
-                s.lru_step = clock_++;
                 ++transitions;
             } else if (q < 0) {
                 releaseOwnedEvent(s);
@@ -397,7 +372,6 @@ uint32_t SegmentSlotPool::poll(uint32_t * out_errors) {
                 s.state = SegmentSlotState::Free;
                 s.refcount = 0;
                 s.pinned = false;
-                s.lru_step = 0;
                 ++transitions;
             } else {
                 const int q = backend_->event_query(s.fence);
@@ -406,7 +380,6 @@ uint32_t SegmentSlotPool::poll(uint32_t * out_errors) {
                     s.state = SegmentSlotState::Free;
                     s.refcount = 0;
                     s.pinned = false;
-                    s.lru_step = 0;
                     ++transitions;
                 } else if (q < 0) {
                     // Fence state unknown: never recycle (fail-closed).
@@ -446,7 +419,6 @@ bool SegmentSlotPool::slotInfo(uint32_t slot, SegmentSlotInfo * out) const {
     out->generation = s.generation;
     out->refcount = s.refcount;
     out->pinned = s.pinned;
-    out->lru_step = s.lru_step;
     return true;
 }
 

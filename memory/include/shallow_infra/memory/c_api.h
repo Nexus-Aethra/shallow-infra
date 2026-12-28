@@ -130,6 +130,17 @@ SI_MEMORY_API si_memory_status_t si_page_pool_begin_load(
     si_page_pool_t * pool, uint32_t phys, const void * host_src, uint64_t bytes);
 SI_MEMORY_API si_memory_status_t si_page_pool_begin_spill(
     si_page_pool_t * pool, uint32_t phys, void * host_dst, uint64_t bytes);
+// Explicit page swap (UlaCache 显存<->内存互换接口, no autonomous policy):
+//   promote: Host RAM -> HBM (async H2D; Reserved/clean READY only; dirty
+//            READY fails closed; unmapped/FREE/tainted fails closed)
+//   demote : HBM -> Host RAM (async D2H writeback; READY refcount0 unpinned;
+//            dirty allowed and cleared after poll completes)
+// Fence/generation: LOADING/SPILLING events are recorded after the copy;
+// poll() completes them and the generation table/PTE stay authoritative.
+SI_MEMORY_API si_memory_status_t si_page_pool_promote(
+    si_page_pool_t * pool, uint32_t phys, const void * host_src, uint64_t bytes);
+SI_MEMORY_API si_memory_status_t si_page_pool_demote(
+    si_page_pool_t * pool, uint32_t phys, void * host_dst, uint64_t bytes);
 SI_MEMORY_API si_memory_status_t si_page_pool_acquire(si_page_pool_t * pool,
                                                       uint32_t phys);
 SI_MEMORY_API si_memory_status_t si_page_pool_release(si_page_pool_t * pool,
@@ -139,6 +150,10 @@ SI_MEMORY_API si_memory_status_t si_page_pool_release_after(
 SI_MEMORY_API si_memory_status_t si_page_pool_retire(si_page_pool_t * pool,
                                                      uint32_t phys,
                                                      si_memory_event_t fence);
+// Explicit authority discard: unprotected READY page -> FREE (dirty content
+// discarded without writeback).  The only way to drop dirty content.
+SI_MEMORY_API si_memory_status_t si_page_pool_discard(si_page_pool_t * pool,
+                                                      uint32_t phys);
 SI_MEMORY_API si_memory_status_t si_page_pool_mark_dirty(si_page_pool_t * pool,
                                                          uint32_t phys);
 SI_MEMORY_API si_memory_status_t si_page_pool_pin(si_page_pool_t * pool,
@@ -240,7 +255,7 @@ typedef struct si_segment_slot_info {
     uint32_t refcount;
     uint32_t pinned;
     uint32_t reserved0;
-    uint64_t lru_step;
+    uint64_t reserved1;         // was lru_step; reserved (no pool LRU)
 } si_segment_slot_info_t;
 
 typedef struct si_segment_pool_stats {
@@ -253,7 +268,7 @@ typedef struct si_segment_pool_stats {
     uint32_t evicting_slots;
     uint32_t owned_events;
     uint64_t alloc_calls;
-    uint64_t evict_calls;
+    uint64_t alloc_full_rejected;
     uint64_t generation_bumps;
     uint64_t load_calls;
     uint64_t retire_calls;
@@ -287,10 +302,12 @@ si_segment_pool_create(si_memory_instance_t * instance,
                        si_segment_pool_t ** out_pool);
 SI_MEMORY_API si_memory_status_t
 si_segment_pool_destroy(si_segment_pool_t * pool);
-// Returns INVALID_SLOT (+ BUSY) when no FREE slot and no legal LRU victim.
+// Allocates a FREE slot only.  Returns BUSY and *out_slot = INVALID_SLOT
+// when no FREE slot exists; the pool NEVER evicts autonomously.  The
+// authority explicitly picks a victim and calls si_segment_pool_retire(
+// pool, slot, expected_generation, fence) then si_segment_pool_poll().
 SI_MEMORY_API si_memory_status_t si_segment_pool_alloc(
-    si_segment_pool_t * pool, uint32_t * out_slot,
-    uint32_t * out_evicted_slot, uint32_t * out_evicted_generation);
+    si_segment_pool_t * pool, uint32_t * out_slot);
 SI_MEMORY_API si_memory_status_t si_segment_pool_begin_load(
     si_segment_pool_t * pool, uint32_t slot, const void * host_src,
     uint64_t bytes);
@@ -300,8 +317,12 @@ SI_MEMORY_API si_memory_status_t si_segment_pool_release(
     si_segment_pool_t * pool, uint32_t slot);
 SI_MEMORY_API si_memory_status_t si_segment_pool_release_after(
     si_segment_pool_t * pool, uint32_t slot, si_memory_event_t fence);
+// Explicit authority-driven retire with ABA generation guard + caller fence.
+// The pool never chooses victims; slot must be Ready, refcount 0, unpinned,
+// current generation == expected_generation.  poll() reaps Evicting -> Free.
 SI_MEMORY_API si_memory_status_t si_segment_pool_retire(
-    si_segment_pool_t * pool, uint32_t slot, si_memory_event_t fence);
+    si_segment_pool_t * pool, uint32_t slot, uint32_t expected_generation,
+    si_memory_event_t fence);
 SI_MEMORY_API si_memory_status_t si_segment_pool_pin(si_segment_pool_t * pool,
                                                      uint32_t slot);
 SI_MEMORY_API si_memory_status_t si_segment_pool_unpin(si_segment_pool_t * pool,
@@ -373,6 +394,34 @@ SI_MEMORY_STATIC_ASSERT(offsetof(si_pte_t, kind) == 12,
                         "si_pte_t.kind offset frozen");
 SI_MEMORY_STATIC_ASSERT(offsetof(si_segment_entry_t, expert_id) == 12,
                         "si_segment_entry_t.expert_id offset frozen");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_page_pool_config_t) == 24,
+                        "si_page_pool_config_t must stay 24 bytes");
+SI_MEMORY_STATIC_ASSERT(offsetof(si_page_pool_config_t, page_bytes) == 16,
+                        "si_page_pool_config_t.page_bytes offset frozen");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_page_info_t) == 24,
+                        "si_page_info_t must stay 24 bytes");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_page_pool_stats_t) == 112,
+                        "si_page_pool_stats_t must stay 112 bytes");
+SI_MEMORY_STATIC_ASSERT(offsetof(si_page_pool_stats_t, live_bytes) == 104,
+                        "si_page_pool_stats_t.live_bytes offset frozen");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_page_table_config_t) == 24,
+                        "si_page_table_config_t must stay 24 bytes");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_page_table_stats_t) == 80,
+                        "si_page_table_stats_t must stay 80 bytes");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_segment_pool_config_t) == 24,
+                        "si_segment_pool_config_t must stay 24 bytes");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_segment_slot_info_t) == 32,
+                        "si_segment_slot_info_t must stay 32 bytes");
+SI_MEMORY_STATIC_ASSERT(offsetof(si_segment_slot_info_t, reserved1) == 24,
+                        "si_segment_slot_info_t.reserved1 offset frozen");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_segment_pool_stats_t) == 96,
+                        "si_segment_pool_stats_t must stay 96 bytes");
+SI_MEMORY_STATIC_ASSERT(offsetof(si_segment_pool_stats_t, alloc_full_rejected) == 40,
+                        "si_segment_pool_stats_t.alloc_full_rejected offset frozen");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_segment_table_config_t) == 16,
+                        "si_segment_table_config_t must stay 16 bytes");
+SI_MEMORY_STATIC_ASSERT(sizeof(si_segment_table_stats_t) == 80,
+                        "si_segment_table_stats_t must stay 80 bytes");
 
 #ifdef __cplusplus
 } /* extern "C" */

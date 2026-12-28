@@ -18,6 +18,14 @@
 //         NexusDB rolls the pending transition back)
 //   * Hot path: control-plane only (token boundaries/prefetch); never per
 //     token and never from GPU kernels.
+//   * C ABI exception isolation (P0-2): all six si_vram_backend_ops_t
+//     callbacks are noexcept at the vtable boundary and catch (...) so no C++
+//     exception can unwind into NexusDB (Rust).  allocate/beginCopy provide
+//     the strong exception guarantee (failed vector growth rolls back leases/
+//     host memory/events; copies are quiesced before rollback).
+//   * shutdown() first syncs the copy stream (drains in-flight copies), then
+//     destroys owned events and releases HBM/host slots.  Returns false and
+//     keeps state intact if stream_sync fails (fail-closed; retry later).
 #pragma once
 
 #include "backend.hpp"
@@ -43,7 +51,9 @@ public:
     // the engine calls allocate().
     MemoryStatus init(VramManager * mgr, IMemoryBackend * backend,
                       void * copy_stream, std::string * err);
-    void shutdown();
+    // Drain copy stream, destroy owned events, release all slots.  Returns
+    // false without freeing if the copy stream could not be quiesced.
+    bool shutdown();
     bool initialized() const { return backend_ != nullptr && mgr_ != nullptr; }
 
     // The pure-C vtable to embed in si_vram_config_t.backend for
@@ -53,8 +63,10 @@ public:
     // Register a caller-owned compute fence as already complete (the caller
     // synchronised its stream) or backed by a backend event handle.  Unknown
     // fence ids passed to poll_fence fail closed (non-zero).
-    void markFenceReady(uint64_t fence);
-    void trackFence(uint64_t fence, void * backend_event);
+    // noexcept: registration failure (validation / allocation failure) is
+    // reported via the return value and fails closed at poll_fence().
+    bool markFenceReady(uint64_t fence) noexcept;
+    bool trackFence(uint64_t fence, void * backend_event) noexcept;
 
     // ---- C vtable implementation (callable directly in tests) ------------
     int allocate(uint32_t tier, uint64_t bytes, uint32_t * out_slot);
@@ -69,6 +81,7 @@ public:
     uint64_t copyCalls() const { return copy_calls_; }
     uint64_t copyErrors() const { return copy_errors_; }
     uint64_t fenceErrors() const { return fence_errors_; }
+    uint64_t callbackExceptions() const { return callback_exceptions_; }
 
 private:
     struct Slot {
@@ -77,6 +90,7 @@ private:
         uint64_t lease_id = 0;  // HBM: VramManager lease; Host: 0
         void * ptr = nullptr;
         bool live = false;
+        bool tainted = false;  // untracked/unquiesced copy (fail-closed)
     };
     struct PendingCopy {
         uint64_t fence = 0;
@@ -100,6 +114,8 @@ private:
 
     Slot * slotAt(uint32_t tier, uint32_t slot);
     bool slotReferencedByPendingCopy(uint32_t tier, uint32_t slot) const;
+    void noteCallbackException() noexcept { ++callback_exceptions_; }
+    bool quiesceStream() noexcept;
 
     VramManager * mgr_ = nullptr;
     IMemoryBackend * backend_ = nullptr;
@@ -112,6 +128,7 @@ private:
     uint64_t copy_calls_ = 0;
     uint64_t copy_errors_ = 0;
     uint64_t fence_errors_ = 0;
+    uint64_t callback_exceptions_ = 0;
     si_vram_backend_ops_t ops_{};
 };
 

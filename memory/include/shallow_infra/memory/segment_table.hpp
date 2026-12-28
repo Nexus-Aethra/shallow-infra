@@ -5,9 +5,12 @@
 //   * SegmentSlotPool: a contiguous device arena of fixed-size expert segment
 //     slots plus a device-side uint32 generation array (one word per slot)
 //     used by kernels to reject stale table entries (ABA guard).  The pool is
-//     the physical-slot authority: FREE/RESERVED/LOADING/READY/IN_USE/PINNED/
-//     EVICTING state machine, LRU victim selection, async H2D loads on the
-//     copy stream and fence-deferred retirement.
+//     ONLY a physical-slot state machine: FREE/RESERVED/LOADING/READY/IN_USE/
+//     PINNED/EVICTING, async H2D loads on the copy stream and fence-deferred
+//     retirement.  It performs NO autonomous victim/LRU selection: when no
+//     FREE slot exists allocSlot() fails (BUSY); the NexusDB vram-engine /
+//     predictor authority decides the victim explicitly and calls
+//     retire(slot, expected_generation, fence) before allocating again.
 //
 //   * SegmentTable: one double-buffered generation table per layer.  Each
 //     entry is a 16-byte POD {slot, generation, flags, expert_id}; the
@@ -140,7 +143,6 @@ struct SegmentSlotInfo {
     uint32_t generation = 0;   // bumped on every alloc/reuse
     uint32_t refcount = 0;     // acquire/release leases
     bool pinned = false;
-    uint64_t lru_step = 0;     // last-use clock (LRU victim tie-break)
 };
 
 struct SegmentPoolStats {
@@ -153,7 +155,7 @@ struct SegmentPoolStats {
     uint32_t evicting_slots = 0;
 
     uint64_t alloc_calls = 0;
-    uint64_t evict_calls = 0;
+    uint64_t alloc_full_rejected = 0;  // allocSlot failed: no FREE slot
     uint64_t generation_bumps = 0;
     uint64_t load_calls = 0;
     uint64_t retire_calls = 0;
@@ -162,12 +164,6 @@ struct SegmentPoolStats {
 
     size_t live_bytes = 0;     // arena + device generation array lease bytes
     uint32_t owned_events = 0; // pool-created in-flight copy events
-};
-
-// Identity of a slot evicted by allocSlot() (for caller bookkeeping / logs).
-struct EvictedSlot {
-    uint32_t slot = kInvalidSlot;
-    uint32_t generation = 0;
 };
 
 class SegmentSlotPool {
@@ -194,13 +190,13 @@ public:
     // Device pointer to uint32_t[num_slots]: current generation of each slot.
     const uint32_t * deviceGenerationTable() const { return gen_dev_; }
 
-    // Allocate a slot: prefer a FREE slot; otherwise evict the LRU legal
-    // victim (Ready && refcount == 0 && !pinned && no event/fence).  Returns
-    // kInvalidSlot when no slot can be taken; never steals InUse / Loading /
-    // Pinned / Evicting / Reserved slots.  On eviction *out_evicted receives
-    // the victim identity when non-null.  Every successful allocation bumps
-    // the slot generation and publishes the new word to the device table.
-    uint32_t allocSlot(EvictedSlot * out_evicted = nullptr);
+    // Allocate a FREE slot only.  When no FREE slot exists this returns
+    // kInvalidSlot (C ABI: BUSY) and performs NO eviction/LRU selection:
+    // the NexusDB vram-engine / predictor authority must explicitly pick a
+    // victim and call retire(slot, expected_generation, fence), then poll()
+    // until the slot is FREE again.  Every successful allocation bumps the
+    // slot generation and publishes the new word to the device table.
+    uint32_t allocSlot();
 
     // Reserved/Ready -> Loading; async H2D host_src -> slot on copy_stream,
     // tracked by an owned event.  bytes must be in (0, slot_bytes].
@@ -212,8 +208,12 @@ public:
     // refcount--; at 0 retire behind caller-owned fence (Evicting).  A
     // pinned slot is held as Pinned instead.  The pool never destroys fence.
     bool releaseAfter(uint32_t slot, void * fence_event);
-    // Retire an unprotected Ready slot behind a caller-owned fence.
-    bool retire(uint32_t slot, void * fence_event);
+    // Explicit authority-driven retirement of an unprotected Ready slot
+    // behind a caller-owned fence.  `expected_generation` must match the
+    // slot's current generation (ABA guard: the authority names the exact
+    // slot generation it selected as victim).  The slot is reaped to FREE by
+    // poll() once the fence is ready; the pool never chooses victims itself.
+    bool retire(uint32_t slot, uint32_t expected_generation, void * fence_event);
     bool pin(uint32_t slot);
     bool unpin(uint32_t slot);
 
@@ -230,8 +230,6 @@ public:
     bool slotInfo(uint32_t slot, SegmentSlotInfo * out) const;
     SegmentSlotState slotState(uint32_t slot) const;
     SegmentPoolStats stats() const;
-    // Current LRU victim under the eviction predicate (also used by tests).
-    bool chooseVictim(uint32_t * out_slot) const;
 
 private:
     struct Slot {
@@ -239,7 +237,7 @@ private:
         uint32_t generation = 0;
         uint32_t refcount = 0;
         bool pinned = false;
-        uint64_t lru_step = 0;
+        bool tainted = false;      // untracked copy + failed stream_sync (fail-closed)
         void * event = nullptr;    // owned copy event (Loading)
         bool event_owned = false;
         void * fence = nullptr;     // caller-owned fence (Evicting)
@@ -248,6 +246,7 @@ private:
     bool publishGeneration(uint32_t slot, uint32_t generation);
     bool resetSlotForAlloc(uint32_t slot);
     void releaseOwnedEvent(Slot & s);
+    bool quiesceStream() noexcept;
     void resetState();
 
     VramManager * mgr_ = nullptr;
@@ -264,7 +263,6 @@ private:
     size_t arena_span_ = 0;
     size_t gen_bytes_ = 0;
     size_t lease_bytes_ = 0;
-    uint64_t clock_ = 1;
     SegmentPoolStats stats_;
 };
 

@@ -221,19 +221,28 @@ int main(void) {
     si_segment_pool_t * sp = NULL;
     CK(si_segment_pool_create(inst, &scfg, &sp) == SI_MEMORY_OK);
     {
-        uint32_t slot = SI_MEMORY_INVALID_SLOT, ev_slot = 0, ev_gen = 0;
+        uint32_t slot = SI_MEMORY_INVALID_SLOT;
+        uint32_t gen = 0;
         uint64_t trans = 0;
         uint32_t errs = 0;
         unsigned char src[512];
         memset(src, 0x5A, sizeof(src));
-        CK(si_segment_pool_alloc(sp, &slot, &ev_slot, &ev_gen) == SI_MEMORY_OK);
+        CK(si_segment_pool_alloc(sp, &slot) == SI_MEMORY_OK);
         CK(slot < 2);
         CK(si_segment_pool_begin_load(sp, slot, src, sizeof(src)) == SI_MEMORY_OK);
         CK(si_segment_pool_poll(sp, &trans, &errs) == SI_MEMORY_OK);
         CK(trans == 1 && errs == 0);
+        {
+            si_segment_slot_info_t si;
+            memset(&si, 0, sizeof(si));
+            CK(si_segment_pool_slot_info(sp, slot, &si) == SI_MEMORY_OK);
+            gen = si.generation;
+            CK(gen != 0);
+        }
         CK(si_segment_pool_acquire(sp, slot) == SI_MEMORY_OK);
         CK(si_segment_pool_release(sp, slot) == SI_MEMORY_OK);
-        CK(si_segment_pool_retire(sp, slot, NULL) == SI_MEMORY_OK);
+        CK(si_segment_pool_retire(sp, slot, gen + 1, NULL) == SI_MEMORY_ERR_BAD_STATE);
+        CK(si_segment_pool_retire(sp, slot, gen, NULL) == SI_MEMORY_OK);
         CK(si_segment_pool_poll(sp, &trans, &errs) == SI_MEMORY_OK);
         CK(trans == 1 && errs == 0);
     }
