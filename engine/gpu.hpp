@@ -80,7 +80,8 @@ bool gpu_host_unregister(void * host_ptr);
 bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
                          const void * const * src_host, const size_t * nbytes,
                          uint64_t * out_events);
-uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes);
+uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes,
+                       void * stream_override = nullptr);
 uint64_t gpu_d2d_async(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nbytes);
 
 // Record a completion marker on the compute stream, e.g. "these expert slots /
