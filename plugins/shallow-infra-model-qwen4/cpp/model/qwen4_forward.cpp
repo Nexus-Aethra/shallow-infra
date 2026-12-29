@@ -114,16 +114,21 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             }
             perf_hc_mix_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
+            float * block_dev = nullptr;
             std::vector<float> block = L.recr
-                ? gdn_forward(L, il, cur_dev)
+                ? gdn_forward(L, il, cur_dev, dev_act ? &block_dev : nullptr)
                 : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il, cur_dev);
             if (L.recr) perf_gdn_ms += perf_ms(tp);
             else perf_qsa_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
-            if (dev_act)
-                hc_combine_device(&block, nullptr);
-            else
+            if (dev_act) {
+                if (block_dev)
+                    hc_combine_device(nullptr, block_dev);
+                else
+                    hc_combine_device(&block, nullptr);
+            } else {
                 hc_combine(res, block, inject);
+            }
             perf_hc_combine_ms += perf_ms(tp);
 
             tp = std::chrono::steady_clock::now();

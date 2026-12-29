@@ -602,14 +602,16 @@ void ensure_gdn_device_temps (const GdnDims & d, GdnDeviceState & gd) ;
 
 
 std::vector<float> gdn_forward_w3 (const LayerW & L, int il,
-                                         const float * x_override = nullptr) ;
+                                         const float * x_override = nullptr,
+                                         float ** out_dev = nullptr) ;
 
 
 void sync_gdn_device_from_host (int il) ;
 
 
 std::vector<float> gdn_forward (const LayerW & L, int il,
-                                      const float * x_override = nullptr) ;
+                                      const float * x_override = nullptr,
+                                      float ** out_dev = nullptr) ;
 
 
 void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
