@@ -160,6 +160,8 @@ namespace si {
         const int nv = cfg.n_ssm_v_heads;
 
         if (runtime_ && chain) return gdn_forward_w3(L, il, x_override);
+        if (x_override)
+            throw std::runtime_error("GDN x_override requires W3 GPU runtime");
 
         std::vector<float> qkvz((size_t)(conv_channels + n_v));
         std::vector<float> ba((size_t)(nv * 2));

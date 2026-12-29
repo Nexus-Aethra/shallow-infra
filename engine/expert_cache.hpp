@@ -311,6 +311,9 @@ public:
     // Release InUse pins at the token boundary (InUse -> Ready).  Also
     // finalizes step-owned async-demand slots (see drainDemandLoads).
     void endStep();
+    // True when SI_W5_EXPERT_ASYNC_DEMAND async-demand finalization is active
+    // (drainDemandLoads requires a compute-drained endStep boundary).
+    bool asyncDemandLoads() const { return cfg_.async_demand_loads; }
     // W9-B/A2: explicit token-boundary finalization for async-demand slots.
     // Drains (fail-closed; eventSync only if still in flight), releases copy
     // events, batch-advances the VramBroker, performs activate/deactivate

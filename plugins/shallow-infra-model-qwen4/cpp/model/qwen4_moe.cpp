@@ -178,9 +178,10 @@ namespace si {
         ++chain->counters().w4_expert_launches;
 
         // The grouped-MoE output stays on device; run_w3_shared_expert consumes it
-        // on the same stream and performs the layer's single MoE boundary sync.
-        // endStep() is deferred until after that boundary (moe_forward) so the
-        // expert slot leases are not deactivated while the kernel may still read.
+        // on the same stream.  endStep() (moe_forward) only flips the residency
+        // ledger InUse->Ready; FixedSlot leases and memory are retained, and any
+        // later eviction/reload is fenced by computeMarker/eventWaitCopy, so the
+        // kernel may still be reading when endStep() runs in the keep_device path.
         float * out_dev = static_cast<float *>(moe_out_dev);
         return out_dev;
     }
@@ -195,6 +196,8 @@ namespace si {
 
         const bool use_w4 = runtime_ && chain && runtime_->experts() &&
                             il >= 0 && il < cfg.n_layer;
+        if ((x_override || out_dev) && !use_w4)
+            throw std::runtime_error("MoE x_override/out_dev requires W4 GPU runtime");
         if (use_w4) {
             // W7-05 early-return GPU branch: production W3/W4 path runs the GPU
             // router and GPU routed/shared experts only.  The retained CPU router
@@ -230,8 +233,12 @@ namespace si {
             perf_moe_shared_ms +=
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tp).count();
-            // The shared-expert boundary above drained the MoE compute stream, so
-            // the expert slot leases can be deactivated/released safely now.
+            // Legacy path: shared-expert boundary above already drained the compute
+            // stream.  keep_device (dev_act): no host boundary here; endStep only
+            // deactivates ledger residency (no lease/memory release), and later
+            // slot reuse is fenced by evictSlot's computeMarker/eventWaitCopy, while
+            // same-layer replanning is after the token-boundary sync.  dev_act is
+            // disabled when async-demand drain (needs compute-drained endStep) is on.
             runtime_->experts()->endStep();
             if (out_dev) return {};
             dump("ffn_moe_out", il, out.data(), out.size());

@@ -371,3 +371,33 @@
   `host_syncs` 9049→6629（`reasons [502,1640,20,0,4467,...]`），`compute_ops`
   13900→12300，`h2d_bytes` 10011425608→9887373128，`d2h_bytes`
   1464034080→1353252320；elapsed 472.148→433.487 ms/token，cpu_matvec_calls=0。
+
+## D-025（2026-12-29）：默认启用 device_act，异步专家 finalize/x_override fail-closed
+
+- 问题：D-024 后 `SI_W7_DEVICE_ACT=1` 路径已显著减少边界（1660 vs 5660）与
+  host_syncs（6629 vs 10629），但默认仍关闭，正常 harness 仍走 legacy host 路径；
+  同时 reviewer 指出（a）`SI_W5_EXPERT_ASYNC_DEMAND=1` 下 `endStep()->drainDemandLoads`
+  依赖 compute 已 drain，而 dev_act keep_device 不再 drain；（b）非 trunk QSA/GDN 或
+  非 W4 MoE 分支若收到 `x_override/out_dev` 会静默使用陈旧 `cur_`；（c）run_w4/moe
+  注释仍描述旧的 shared boundary 同步不变量。
+- 修复：
+  - `Qwen4Engine::Impl::device_activation_enabled()` 统一判定：runtime/chain 存在、
+    !dump_enabled、`SI_W7_DEVICE_ACT` 未设为 `0`（默认开启）且
+    `ExpertCache::asyncDemandLoads()` 为 false；forward 与 stats 共用该函数。
+  - `ExpertCache` 增加只读 `asyncDemandLoads()` getter；`SI_W5_EXPERT_ASYNC_DEMAND=1`
+    时 dev_act 自动关闭回退 legacy compute-drained endStep（fail-closed）。
+  - GDN/QSA/MoE 对非空 `x_override`（以及 MoE `out_dev`）在非对应 GPU/W2/W4 路径
+    显式 throw；更新 run_w4/moe 关于 endStep ledger-only 与 evict compute fence 的注释。
+- 验证（wpp）：
+  - 插件栈重建 RC=0；16-token greedy harness 默认路径 PASS，ids/text 与基线逐字一致，
+    `device_activation=true`，host_boundaries=1660，reasons=[502,1640,20,0,4467,0,0,0]，
+    cpu_matvec_calls=0，433.314 ms/token（同次 opt-out 491.546 ms）。
+  - `SI_W7_DEVICE_ACT=0`：PASS ids 一致，device_activation=false，boundaries=5660，
+    host_syncs=10629，491.546 ms/token。
+  - `SI_W5_EXPERT_ASYNC_DEMAND=1`（未设 SI_W7_DEVICE_ACT）：PASS ids 一致，
+    device_activation=false（自动回退 legacy），boundaries=5660，reasons 中
+    DEMAND_MISS=0。
+  - 重新构建 helper（缺失时与 shared runtime 旧 helper strip 问题，需
+    SHALLOW_HIP_RUNTIME 指向本 worktree helper）与 engine binary RC=0；
+    `--gpu --mtp --mtp-gpu --max-tokens 16` MTP GPU smoke PASS，MTP ids/text 与基线
+    逐字一致，drafts_accepted=7/10，device_activation=true，无回滚失败。

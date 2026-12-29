@@ -30,8 +30,7 @@ namespace si {
             return "{\"path\":\"legacy-reference\",\"modular_chain\":false}";
         const auto & c = chain->counters();
         const auto & pc = chain->pipe().counters();
-        const char * da_env = std::getenv("SI_W7_DEVICE_ACT");
-        const bool dev_act = da_env && da_env[0] != '0' && !dump_enabled;
+        const bool dev_act = device_activation_enabled();
         const uint64_t compute_ops = c.w1_matvec + c.w2_indexer_chunks +
             c.w2_qk_preprocess + c.w2_kv_append + c.w2_attention +
             c.w3_gdn_steps + c.w3_vec_ops + c.w4_expert_launches;
