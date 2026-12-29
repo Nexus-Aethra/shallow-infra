@@ -82,7 +82,7 @@ extern "C" int si_hip_gfx906_ple_conv_residual_f32(
     if (!xnorm || !gated || !conv_w || !hist || !res || hc_dim <= 0 ||
         conv_k <= 1 || ngram <= 0 || hist_len != (conv_k - 1) * ngram) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    const int blocks = (hc_dim + w3::kBlockThreads - 1) / w3::kBlockThreads;
+    const int blocks = (hc_dim - 1) / w3::kBlockThreads + 1;
     ple_conv_residual_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         xnorm, gated, conv_w, hist, res, conv_out, hc_dim, conv_k, ngram, hist_len);
     return launch_error(hipGetLastError());

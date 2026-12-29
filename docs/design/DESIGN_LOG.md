@@ -274,5 +274,5 @@
 - 测试/基准（wpp MI50，`run_w3_tests.sh` 全量通过）：
   - `test_gpu_gdn` 72 checks / `test_gpu_ple` 70 checks，0 failures；
   - `test_gpu_ple` qwen_style fixture 调整为实际 hidden=2048（hc_dim=8192），覆盖真实通道规模；
-  - `gdn_step_qwen_style` 241.949 us → 221.822 us（约 8% 改善）；
-  - `ple_step_qwen_style`（C=4 D=2048）58.722 us → 41.172 us（约 30% 改善）。
+  - `gdn_step_qwen_style` 241.949 us → 221.8–224.6 us（多轮约 7–8% 改善）；
+  - `ple_step_qwen_style`（C=4 D=2048 fixture，改造前后均在 main 1cf8e3e 与本分支同配置重测）58.722 us → 41.2 us 左右（约 30% 改善）。

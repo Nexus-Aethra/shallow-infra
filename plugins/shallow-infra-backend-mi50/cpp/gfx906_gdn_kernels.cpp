@@ -123,7 +123,7 @@ extern "C" int si_hip_gfx906_gdn_conv1d_silu_f32(
         hist_len != conv_k - 1 || x_row_stride < channels || out_row_stride < channels)
         return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    const int blocks = (channels + w3::kBlockThreads - 1) / w3::kBlockThreads;
+    const int blocks = (channels - 1) / w3::kBlockThreads + 1;
     gdn_conv1d_silu_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         x, x_row_stride, conv_w, hist, out, out_row_stride, T, channels, conv_k, hist_len);
     return launch_error(hipGetLastError());
