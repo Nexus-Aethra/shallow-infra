@@ -36,8 +36,49 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         qd.ready = true;
     }
 
+    void Qwen4Engine::Impl::qsa_token_boundary_request(std::vector<GpuDownload> & reqs,
+                                                       QsaTokenBoundary & b) {
+        b.stats.assign(qsa_dev.size() * 3, 0);
+        b.err.assign(qsa_dev.size(), 0);
+        b.requested.assign(qsa_dev.size(), 0);
+        for (size_t idx = 0; idx < qsa_dev.size(); ++idx) {
+            const QsaDeviceState & qd = qsa_dev[idx];
+            if (!qd.ready) continue;
+            b.requested[idx] = 1;
+            reqs.push_back(GpuDownload{&b.stats[idx * 3], qd.stats, 3 * sizeof(int64_t)});
+            reqs.push_back(GpuDownload{&b.err[idx], qd.err, sizeof(int32_t)});
+        }
+    }
+
+    void Qwen4Engine::Impl::qsa_token_boundary_finish(int position,
+                                                      const QsaTokenBoundary & b) {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const LayerW & L = layers[il];
+            if (L.recr) continue;
+            const size_t idx = (size_t)L.qsa_idx;
+            if (idx >= b.requested.size() || !b.requested[idx]) continue;
+            if (b.err[idx] != 0)
+                throw std::runtime_error("W2 QSA layer " + std::to_string(il) +
+                                         " kernel error code=" + std::to_string(b.err[idx]));
+            QsaState & st = qsa_states[idx];
+            st.idx_queries += static_cast<uint64_t>(b.stats[idx * 3 + 0]);
+            st.idx_pools_total += static_cast<uint64_t>(b.stats[idx * 3 + 1]);
+            st.idx_selected_cells_total += static_cast<uint64_t>(b.stats[idx * 3 + 2]);
+            const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
+                                         std::getenv("SI_QSA_DENSE") == nullptr;
+            if (indexer_enabled) {
+                const int kp = L.qsa.kpool > 0 ? L.qsa.kpool : cfg.compress_ratio;
+                st.idx_pools_available_total +=
+                    static_cast<uint64_t>((position + 1) / kp);
+            }
+        }
+    }
+
     std::vector<float> Qwen4Engine::Impl::qsa_forward_w2(const LayerW & L, QsaState & st, int position, int il,
-                                                        const float * x_override) {
+                                                        const float * x_override,
+                                                        float ** out_dev) {
+        if (out_dev && dump_enabled)
+            throw std::runtime_error("W2 QSA out_dev not supported with dumps");
         if (!runtime_ || !chain || !runtime_->sessions() || !runtime_->pageManagerForLayer(il))
             throw std::runtime_error("W4 PageManager/SessionManager is unavailable for QSA");
         const int hd = cfg.head_dim;
@@ -249,26 +290,35 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
             throw std::runtime_error("W2 attention launch failed");
         ++chain->counters().w2_attention;
 
-        // Output projection reads the device-resident attention output; the
-        // whole layer closes with ONE boundary sync that downloads the error
-        // code, the W7-09 indexer stats readback, the host KV mirror, and the
-        // projected layer output.
+        // Output projection reads the device-resident attention output.
         const Tensor & ow = *L.qsa.wo;
-        float * out_dev = chain->resident(GpuChainRunner::kSlotOutputStaging,
-                                          (size_t)cfg.hidden);
-        if (!out_dev || (size_t)ow.rows() > (size_t)cfg.hidden ||
+        float * out_dev_ptr = chain->resident(GpuChainRunner::kSlotOutputStaging,
+                                              (size_t)cfg.hidden);
+        if (!out_dev_ptr || (size_t)ow.rows() > (size_t)cfg.hidden ||
             ow.ne0() != (uint64_t)q_dim)
             throw std::runtime_error("W2 QSA output projection shape mismatch");
         if (!chain->matvecDev(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
-                              static_cast<const float *>(qd.attn_out), out_dev))
+                              static_cast<const float *>(qd.attn_out), out_dev_ptr))
             throw std::runtime_error("W2 QSA output projection failed");
 
-        // W7-09 device-side indexer counters are read back at the single layer
-        // boundary below (folded into the batched download; no extra host sync).
-        int64_t indexer_stats[3] = {0, 0, 0};
-
+        // Keep host mirror sizes coherent with the logical position even in
+        // the device-resident path; values are only maintained by the legacy
+        // boundary download below.
         st.k_cache.resize((size_t)(position + 1) * kv_dim);
         st.v_cache.resize((size_t)(position + 1) * kv_dim);
+
+        // dev_act: hand the device-resident projected output straight to the
+        // HC combine kernel and skip the per-layer boundary sync. Kernel error
+        // codes and indexer stats are read back once at the token boundary.
+        if (out_dev) {
+            *out_dev = out_dev_ptr;
+            return {};
+        }
+
+        // Legacy host-boundary path: ONE boundary sync downloads the error
+        // code, the W7-09 indexer stats readback, the host KV mirror, and the
+        // projected layer output.
+        int64_t indexer_stats[3] = {0, 0, 0};
         std::vector<float> out((size_t)cfg.hidden, 0.0f);
         int32_t err_code = 0;
         const GpuDownload reqs[5] = {
@@ -278,7 +328,7 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
              static_cast<size_t>(kv_dim) * sizeof(float)},
             {st.v_cache.data() + (size_t)position * kv_dim, qd.v,
              static_cast<size_t>(kv_dim) * sizeof(float)},
-            {out.data(), out_dev, static_cast<size_t>(cfg.hidden) * sizeof(float)},
+            {out.data(), out_dev_ptr, static_cast<size_t>(cfg.hidden) * sizeof(float)},
         };
         if (!chain->downloadSync(reqs, 5))
             throw std::runtime_error("W2 QSA boundary sync failed");
@@ -301,7 +351,8 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
     }
 
     std::vector<float> Qwen4Engine::Impl::qsa_forward(const LayerW & L, QsaState & st, int position, int il,
-                                                     const float * x_override) {
+                                                     const float * x_override,
+                                                     float ** out_dev) {
         const int hd = cfg.head_dim;
         const int nq = cfg.n_heads;
         const int nkv = cfg.n_kv_heads;
@@ -317,9 +368,9 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         // whole layer device-resident (projections write into W2 buffers).
         const bool trunk_w2 = runtime_ && chain && il >= 0 && il < cfg.n_layer &&
                               runtime_->pageManagerForLayer(il) != nullptr;
-        if (trunk_w2) return qsa_forward_w2(L, st, position, il, x_override);
-        if (x_override)
-            throw std::runtime_error("QSA x_override requires trunk W2 page-managed path");
+        if (trunk_w2) return qsa_forward_w2(L, st, position, il, x_override, out_dev);
+        if (x_override || out_dev)
+            throw std::runtime_error("QSA x_override/out_dev requires trunk W2 page-managed path");
         std::vector<float> qpacked((size_t)(q_dim * 2));
         std::vector<float> kcur((size_t)kv_dim);
         std::vector<float> vcur((size_t)kv_dim);

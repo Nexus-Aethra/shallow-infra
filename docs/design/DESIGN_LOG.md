@@ -423,3 +423,33 @@
     PASS，ids/text 逐字一致，drafts_accepted=7/10，device_activation=true，
     host_boundaries 2507→1757（-30×25 target forwards），d2h 69MB vs 1.72GB，
     tentative rollbacks 30 均正确，无回滚失败。
+
+## D-027（2026-12-29）：QSA dev_act 设备输出直连 HC combine，错误码/索引统计推迟到 token 边界
+
+- 问题：dev_act 下 `qsa_forward_w2` 仍每层 `downloadSync` err/stats、K/V host mirror 和
+  hidden out（10 层/fwd × 20 fwd =200 边界，2.46MB D2H），但 trunk QSA KV 存于 W4
+  PageManager 设备页池，host `qsa_states` 在 W2 前向不被读取；每层同步只为把
+  err/stats/out 取回 host，随后 `hc_combine_device` 又把 out 传回设备。
+- 修复：`qsa_forward_w2`/`qsa_forward` 增加可选 `float ** out_dev`；dev_act 传入时
+  跳过整个 per-layer downloadSync，保留 host mirror 的 resize（仅维持 position
+  长度契约，值不维护），直接返回 `kSlotOutputStaging` 上 projected output，由
+  `qwen4_forward` 直接 `hc_combine_device(nullptr, block_dev)`；kernel 错误码与
+  W7-09 indexer stats（每层独立 `qd.stats`/`qd.err`）在 head 的 TOKEN boundary
+  与 logits/res 合并下载，`QsaTokenBoundary` 一次校验错误并累加所有 QSA 层
+  `idx_queries/idx_pools_total/idx_selected_cells_total/idx_pools_available_total`。
+  dump/legacy/opt-out 传 nullptr，路径逐字不变；非 trunk W2 传 x_override/out_dev
+  throw；out_dev + dump 在入口 fail-closed。
+- 验证（wpp）：
+  - 插件栈重建 RC=0；默认 harness PASS ids/text 逐字一致，device_activation=true，
+    host_boundaries 1060→860（-200 = QSA 10 层 ×20 forward），reasons
+    [502,840,20,0,4467,0,0,0]（host_syncs 6029→5829），d2h_bytes
+    31063520→28605920（-2,457,600 = 200×12,288B），qsa 统计 queries=200 /
+    pools_available=450 / cells_selected=2100 与基线一致，445.094 ms/token
+    （同次 opt-out 482.447 ms），cpu_matvec_calls=0。
+  - SI_W7_DEVICE_ACT=0：PASS ids 一致，bounds=5660，host_syncs=10629，
+    d2h=1464034080，qsa 统计一致。
+  - helper + engine binary 重建 RC=0；MTP GPU smoke（--gpu --mtp --mtp-gpu）
+    PASS，MTP ids/text 与基线逐字一致，drafts_accepted=7/10，
+    device_activation=true，host_boundaries 1757→1507（-10×25 target forwards），
+    host_syncs 8335→8085，d2h 69,343,288→66,271,288（-3,072,000），
+    tentative_rollbacks=30 正确，无回滚失败。
