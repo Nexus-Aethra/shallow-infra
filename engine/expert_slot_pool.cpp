@@ -175,9 +175,12 @@ ExpertCache::~ExpertCache() {
     for (auto & kv : pools_) {
         for (void * pr : kv.second->pin_ranges) be_->hostUnregister(pr);
         kv.second->pin_ranges.clear();
-        if (kv.second->map_pin_range) {
-            be_->hostUnregister(kv.second->map_pin_range);
-            kv.second->map_pin_range = nullptr;
+        for (int b = 0; b < 2; ++b) {
+            if (kv.second->map_stage_pin[b]) {
+                be_->hostUnregister(kv.second->map_stage_pin[b]);
+                std::free(kv.second->map_stage_pin[b]);
+                kv.second->map_stage_pin[b] = nullptr;
+            }
         }
     }
 }
@@ -319,9 +322,12 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
     // Re-entry guard: release any previously registered ranges for this layer.
     for (void * pr : p->pin_ranges) be_->hostUnregister(pr);
     p->pin_ranges.clear();
-    if (p->map_pin_range) {
-        be_->hostUnregister(p->map_pin_range);
-        p->map_pin_range = nullptr;
+    for (int b = 0; b < 2; ++b) {
+        if (p->map_stage_pin[b]) {
+            be_->hostUnregister(p->map_stage_pin[b]);
+            std::free(p->map_stage_pin[b]);
+            p->map_stage_pin[b] = nullptr;
+        }
     }
     if (cfg_.pin_host_sources && cfg_.num_experts > 0) {
         const uint8_t * bases[3] = {src.gate, src.up, src.down};
@@ -339,16 +345,22 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
             // hrc == 1 (already registered) and hrc < 0 (failed) are not pushed.
             if (hrc == 0) p->pin_ranges.push_back(pbase);
         }
-        // map_pin_range is managed alongside pin_ranges inside setHostSource so
-        // it respects pin_host_sources (and SI_W5_EXPERT_PIN_HOST=0 opt-out) and
-        // survives the re-entry cleanup above by being re-registered right here.
-        if (!p->map_host.empty()) {
-            const size_t map_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
-            const uintptr_t mlo = reinterpret_cast<uintptr_t>(p->map_host.data()) & ~(kPage - 1);
-            const uintptr_t mhi = (reinterpret_cast<uintptr_t>(p->map_host.data()) + map_bytes + kPage - 1) & ~(kPage - 1);
-            void * mpbase = reinterpret_cast<void *>(mlo);
-            if (be_->hostRegister(mpbase, static_cast<size_t>(mhi - mlo)) == 0)
-                p->map_pin_range = mpbase;
+        // Pin exclusive posix_memalign staging pages (never map_host's own heap
+        // pages, which could share boundary pages with neighbor allocations and
+        // cause overlapping-register / double-unregister teardown aborts).
+        // Each stage[b] is fenced by map_event[b], so overwriting stage[target]
+        // after the existing target event drain is race-free.
+        const size_t raw_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
+        const size_t stage_bytes = (raw_bytes + kPage - 1) & ~(kPage - 1);
+        for (int b = 0; b < 2; ++b) {
+            void * sp = nullptr;
+            if (stage_bytes == 0 || posix_memalign(&sp, kPage, stage_bytes) != 0 || !sp) continue;
+            if (be_->hostRegister(sp, stage_bytes) == 0) {
+                p->map_stage_pin[b] = sp;
+                p->map_stage_pin_bytes = stage_bytes;
+            } else {
+                std::free(sp);
+            }
         }
     }
 }

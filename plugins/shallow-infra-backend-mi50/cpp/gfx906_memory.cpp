@@ -160,14 +160,23 @@ int si_hip_gfx906_mem_host_register(void * ptr, size_t bytes) {
 int si_hip_gfx906_mem_host_unregister(void * ptr) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (ptr == nullptr) return 0;
-    const hipError_t err = hipHostUnregister(ptr);
-    if (err == hipSuccess) {
-        const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+    {
         std::lock_guard<std::mutex> lk(g_reg_mtx);
+        bool found = false;
         for (auto it = g_reg_ranges.begin(); it != g_reg_ranges.end(); ++it) {
-            if (it->first == v) { g_reg_ranges.erase(it); break; }
+            if (it->first == v) { g_reg_ranges.erase(it); found = true; break; }
+        }
+        if (!found) {
+            // Refuse non-owned / unknown / duplicate base pointers: calling
+            // hipHostUnregister on a key missing from MemObjMap aborts inside
+            // ROCm.  Clear any stale thread-local error and fail closed.
+            (void)hipGetLastError();
+            return -1;
         }
     }
+    const hipError_t err = hipHostUnregister(ptr);
+    if (err != hipSuccess) (void)hipGetLastError();
     return hip_rc(err);
 }
 
