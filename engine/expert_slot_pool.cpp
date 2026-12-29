@@ -105,10 +105,13 @@ void ExpertCache::applyEnvPolicy() {
                   *dedup == 'o' || *dedup == 'O'))
         cfg_.poll_dedup_global = true;
     const char * async_demand = std::getenv("SI_W5_EXPERT_ASYNC_DEMAND");
-    if (async_demand && (*async_demand == '1' || *async_demand == 't' ||
-                         *async_demand == 'T' || *async_demand == 'o' ||
-                         *async_demand == 'O'))
+    if (async_demand && *async_demand == '0') {
+        cfg_.async_demand_loads = false;
+    } else if (async_demand && (*async_demand == '1' || *async_demand == 't' ||
+                                *async_demand == 'T' || *async_demand == 'o' ||
+                                *async_demand == 'O')) {
         cfg_.async_demand_loads = true;
+    }
     if (cfg_.prefill_steps < 0) cfg_.prefill_steps = 0;
     if (cfg_.prefetch_min_free_slots < 0) cfg_.prefetch_min_free_slots = 0;
 }

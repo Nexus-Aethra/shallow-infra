@@ -102,7 +102,25 @@ void test_unknown_layer_returns_zero() {
 
 } // namespace
 
+void test_async_demand_env_opt_out() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    ExpertCacheConfig cfg = makeTestCfg();
+    cfg.async_demand_loads = true;
+    setenv("SI_W5_EXPERT_ASYNC_DEMAND", "0", 1);
+    {
+        ExpertCache cache(cfg, be);
+        W4_CHECK(!cache.asyncDemandLoads());
+    }
+    unsetenv("SI_W5_EXPERT_ASYNC_DEMAND");
+    {
+        ExpertCacheConfig cfg2 = makeTestCfg();
+        ExpertCache cache(cfg2, be);
+        W4_CHECK(!cache.asyncDemandLoads());  // struct default unchanged
+    }
+}
+
 int main() {
+    test_async_demand_env_opt_out();
     test_unchanged_skip_and_legacy_contract();
     test_unknown_layer_returns_zero();
     std::printf("test_moe_slotmap_opt: ALL PASSED\n");

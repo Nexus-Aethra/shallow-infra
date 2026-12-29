@@ -547,6 +547,11 @@ bool EngineRuntime::initW4Infra(std::string * err) {
         // to once per forward (per-slot LOADING completion is targeted via
         // pollLease() and no longer needs the legacy 40 sweeps/forward).
         ec.poll_dedup_global = ec.layer_ids.size() > 1;
+        // Default to non-host-blocking async demand H2D (events ordered on the
+        // compute stream via waitForCompute); SI_W5_EXPERT_ASYNC_DEMAND=0 opts
+        // out through applyEnvPolicy.  Direct ExpertCache unit constructions
+        // keep ExpertCacheConfig's struct default unchanged.
+        ec.async_demand_loads = true;
         experts_ = std::make_unique<ExpertCache>(ec, copy_backend_, &manager_);
 
         PredictorConfig pc;

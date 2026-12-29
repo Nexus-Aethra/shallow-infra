@@ -768,3 +768,17 @@
   - C ABI 专项测试 `/tmp/unreg_guard_test`：`reg=0 u1=0 u2_dup=-1 u3_nonbase=-1 u4_null=0`（重复/非基址解注册均安全返回 -1，零 abort）。
   - 连续 8 次独立进程完整生命周期跑 `plugin_path_harness_main16`（每次含初始化、页注册、生成与析构解注册）：8/8 退出码 0，严格 ids/text 断言全部通过。
   - 全量 W4 CPU 单测 7/7 PASS。
+
+## D-039 EngineRuntime 默认开启 async demand 与 compute_stream 本流 D2H（消跨流交接与 host eventSync）
+
+- 定位依据：
+  - 同二进制 5 轮交替（48 generated）：默认 sync demand（`SI_W5_EXPERT_ASYNC_DEMAND=0`）中位 77.51ms 且样本大幅双模抖动（61.2–80.3ms，`host_syncs=13206`）；async demand 中位 63.37ms 且样本集中（`[61.0,61.3,63.8,65.1,63.4]`，`host_syncs=2634`）。
+  - `downloadSync` 原路径在每次 D2H 前先 `compute_marker` 再 `eventWaitCopy` 把 `copy_stream` 排入 compute 之后，再在 copy stream 上做 D2H + `eventSync`。由于 `downloadSync` 本来就要 host 阻塞等所有 D2H 完成（返回时 compute stream 同样已全部排空），直接在 `compute_stream` 本流串行 D2H 再本流 marker 同步在语义上完全等价，却省掉每边界一次跨流 `hipStreamWaitEvent` 与 marker/copy 交接。
+- 改动：
+  1. `EngineRuntime` 构建 trunk `ExpertCacheConfig` 时默认 `ec.async_demand_loads = true`（仅组合根生效；`ExpertCacheConfig` 结构默认仍为 false，直接构造 `ExpertCache` 的 mock 单测行为不变）。`applyEnvPolicy()` 支持 `SI_W5_EXPERT_ASYNC_DEMAND=0` 显式覆盖回 false（env 未设置时保持 `cfg_` 原值，`=1/t/o` 仍置 true）。
+  2. `GpuChainRunner::downloadSync` 默认在 `n_reqs > 0` 且 `gpu_compute_stream(h_)` 非空时直接在 `compute_stream` 上执行 `si_hip_gfx906_mem_d2h`，随后 `gpu_compute_marker` + `gpu_event_sync` 一次同步；保留 `counters_`、`SyncReasonScope` 与失败排空清理逻辑。提供 `SI_W5_LEGACY_DL_COPY_STREAM=1` 一键回退原 copy_stream 路径。
+- 验证（wpp flock，同锁交替）：
+  - 默认 vs 默认（双方 env 均不设）3 轮交替：48 tokens main `16c7551` 默认 63.80ms → D-039 默认 **60.27 ms/token**（**1.06×**，样本 `[60.4,60.3,59.5]`，约 16.6 tok/s，`host_syncs` 13206→2634）；16 tokens 94.80 → **90.86 ms/token**（**1.04×**，`host_syncs` 7205→1322）。显式 opt-out 组（`SI_W5_LEGACY_DL_COPY_STREAM=1` + `ASYNC_DEMAND=0`）为 64.13 / 98.23ms。三组 ids/text 逐字一致；全程 18 次独立进程生命周期零 abort。
+  - MTP GPU 套件（干净重编 `build/shallow-infra-engine`，`MTP_GPU_TEST_LOCKED=1` flock）：12 组 strict GPU/CPU D=1..4 全 PASS（ids/COW 完整），shadow worst_cos=1.0、argmax_match=28/28，reset-check PASS，events_live 平坦；前后 VRAM 精确均为 408,883,200B 零泄漏（脚本 rc=1 仅为写死无桌面基线 88,506,368B）。
+  - 全量 W4 CPU 单测 7/7 PASS（新增 `async_demand_env_opt_out` 单测覆盖 `=0` 覆盖 true 与结构默认不变契约）。
+- 报告：`docs/reports/PERF_ASYNC_DEFAULT_CS_DL_20261229.md`。
