@@ -518,6 +518,42 @@
     tentative_begins=100 / rollbacks=30 正确，total_ms=8360.2，
     async_loads=1512 / blocking=0 / finalized=1512。
 
+## D-030（2026-12-29）：gfx906 routed MoE row-parallel 内核 + shared expert 融合
+
+- 问题：旧 `moe_grouped_fused_kernel` 每个 `(token,k)` assignment 一个 block（16 waves），
+  同 slot 多 token 重复读整行权重，wave 利用率低；Q4_K/Q5_K down projection 在 ff=512
+  时每行仅 8 个 block（旧路径仅 16/64 lanes 有效）；shared expert 走 6 个独立 launch。
+  端到端 442ms/token 中 MoE 占 83%。
+- 改动（`perf/moe-row-parallel`，base `cf2cea2`）：
+  - 新增 row-parallel `moe_grouped_gate_up_kernel`（8 rows/block，每 wave64 负责一行，
+    gate/up 成对算并写 SiLU(g)*u 到 scratch）与 `moe_grouped_down_kernel`（输出行并行，
+    按 assignment 权重 atomicAdd 到 token out）；`gpu_hip.cpp` 稳定路径始终分配/复用
+    `moe_scratch` 强制 row-parallel，无 scratch 保留旧 fused fallback。
+  - 新增 `gfx906_moe_grouped_helpers.h`：`quant_row_width_for()` 按 kind/cols 计算每行
+    lane 数（Q8_0 2 lanes/block，Q4/5/6 8 lanes/block），宽度感知 `dot_quant_row_width`
+    与 `warp_allreduce_sum_width`；down projection Q4/Q5 在 ff=512 可 4 行/wave 并行
+    （Q8_0 2 行/wave）；`dot_quant_row_pair_q4k_lanes64()` 让 gate/up 同 row 共享 x load。
+    数值累计顺序与全宽一致。
+  - 新增 `gfx906_moe_shared_expert.cpp` + ABI：shared_gate、gate/up/SwiGLU 融合、
+    down×shared_gate 直接累加 out 共 3 个 launch；`gpu_moe_shared_expert_f32` 在 gate/up
+    类型一致时优先融合路径，不支持/失败回退旧 6-op。
+- 验证（wpp，全 GPU 运行 flock 串行）：
+  - W1 `test_moe_grouped` 全绿，误差与优化前一致（Q4_K qwen nt=16 active=93 skip=35
+    max_abs=1.221e-04 scale_rel=1.991e-07；Q8_0 nt=4 max_abs=1.221e-04 scale_rel=2.152e-07）。
+  - 微基准（nt=16 top8 slots=16 H=2048 F=512）：Q4_K 3549.55→777.02 us（291.5 GB/s，
+    4.57×）；Q8_0 2339.81→1015.39 us（421.3 GB/s，2.30×）。
+  - 端到端 A/B 同锁同 harness（16 tokens）：baseline `cf2cea2` 457.362ms/token；
+    优化版 291.671 / 292.627ms/token（中位 292.6，-36.0%，1.56×）；ids/text 逐字一致
+    PASS，host_syncs 5789 不变，runtime compute_ops 11131→8731（shared 融合 -2400 =
+    800 层-token × 3 launch），demand/prefetch/evict 计数逐项一致。
+  - 关键发现：临时 host trace 显示 800 次 MoE 调用累计 pred=5.6ms、poll=1105.7ms、
+    plan=2647.6ms、mapw=37.9ms、launch=19.8ms；瓶颈已转移到 ExpertCache host 侧
+    全量 broker poll（global_poll_ns≈339ms/800 次）与 completeSlot/issueExpertLoad
+    每 slot 调 broker_.poll（合计约 1.8~2.0s）及 legacy demand eventSync（~409ms）。
+    下一步独立 PR 做 targeted lease completion / poll 去重，并评估 dev_act 下
+    `poll_dedup_global` 与 async-demand 默认化。
+- 报告：`docs/reports/PERF_MOE_KERNEL_20261229.md`。
+
 ## D-031（2026-12-29）：ExpertCache targeted lease completion + trunk poll dedup
 
 - 问题：PR #27 host trace 显示 GPU kernel 已不是端到端主瓶颈；800 次 MoE 调用
