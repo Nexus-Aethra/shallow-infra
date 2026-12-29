@@ -746,3 +746,12 @@
   4. `moe_route_w3` 增加默认参数 `need_weights = true`（MTP 等默认调用方仍下载 `weights`，行为不变）；主 forward 传 `false` 免掉第 3 路 `weights` D2H（主路径专家权重已由 `setAssignmentsDevice` 直接在设备侧使用 `weights_dev`）。router D2H 统一先落常驻 `malloc` 固定页中转块（页对齐外包 `gpu_host_register`，仅 `hrc==0` 时析构 `gpu_host_unregister`；`hrc<0` 回退直接 D2H 进 `std::vector`），完成后 `memcpy` 回 `W3Route`。
 - 测试：新增独立单测 TU `engine/tests/test_moe_slotmap_opt.cpp`（注册进 `run_w4_tests.sh`，避免向已 880 行的 `test_expert_cache.cpp` 继续堆行数）：覆盖不变时跳过 H2D/不翻转 `map_active`、legacy 双缓冲交替契约保持、脏映射正常上传并字节一致、未知层安全返回 0。
 - 报告：`docs/reports/PERF_MOE_IO_SLOTMAP_20261229.md`。
+
+## D-038 修正 map_host 固定页被 setHostSource 解掉的 N1 并加固页区间边界（PR #34 审查跟进）
+
+- 来源：PR #34 独立审查 GO 后非阻塞建议 N1/N2/N3（审查指出 D-037 实测加速主要来自 skip 与 router D2H，而 trunk 稳态 `map_host` 因 `initPool` pin 之后被 `setHostSource` 重入清理解注册而未真正固定页，且 `initPool` pin 不受 `pin_host_sources` 控制）。
+- 修复：
+  1. N1：`map_host` 固定页移至 `setHostSource` 内与 `pin_ranges` 同块管理（重入先解旧 `map_pin_range`，随后仅在 `cfg_.pin_host_sources && num_experts>0` 时重注册，`hrc==0` 记 owned），受 `SI_W5_EXPERT_PIN_HOST=0` 开关一致控制，且不再存在 `initPool` 之后构造函数抛错导致的注册泄漏窗口。`SI_W5_EXPERT_PIN_HOST=0` 对照分支也不会 pin `map_host`，可精确隔离页固定效果。
+  2. N2：`map_uploaded_valid[0] = (map_event[0] != 0)`，初始上传未成功时不标记为已上传。
+  3. N3：router D2H 固定页中转改用 `posix_memalign(4096, pin_bytes)` 精确页对齐分配，注册区间 `[raw, raw+pin_bytes)` 完整等于自身分配页块、不与相邻堆对象共享首尾页，根除与邻居页共享引发的跨界 SVM 敏感；析构 unreg 后指针置 nullptr。
+- 报告：`docs/reports/PERF_MOE_IO_SLOTMAP_20261229.md` 补 D-038 小节。

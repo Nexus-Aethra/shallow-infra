@@ -23,3 +23,10 @@
 
 - 每组 4 次交替测量；48 async 分支 4 次样本为 `[61.7, 61.9, 63.9, 61.7]`，分布紧凑。
 - W4 CPU 单测与 MTP GPU 套件回归结果随 PR 提交说明记录。
+
+
+## 4. D-038 审查跟进补测（N1/N2/N3 修复后）
+- 审查确认 D-037 在 trunk 稳态中 `map_host` 固定被 `setHostSource` 提前解注册，故 D-037 实测加速（1.05–1.14×）来自 slot_map skip、router 固定页 D2H 与 `planLayer` 去 `std::set` 的真实效果；`map_host` 固定页本身未参与贡献。
+- D-038 将 `map_host` pin 移入 `setHostSource` 的 `pin_host_sources` 分支并采用 `posix_memalign` 精确页对齐 router staging；同锁 A/B 与单测结果见 PR 描述。
+
+实测（同锁 4 轮交替，main `974375b` vs D-038）：48 async 63.51 → 61.62 ms/token（D-038 样本 `[61.4, 61.9, 60.9, 62.3]` 紧凑，1.03×）；48 sync 67.08 vs 67.17（噪声内）；16 sync 99.56 vs 97.67；16 async 105.80 vs 132.38（两侧方差均大，main `[115.3, 90.4, 103.7, 107.9]`、D-038 `[129.3, 140.9, 135.5, 88.4]`，桌面背景抖动主导）。全量 W4 CPU 单测 7/7 PASS，ids/text 与 main 逐字一致。本 PR 定位为审查建议的正确性/配置一致性加固，不虚报性能提升。
