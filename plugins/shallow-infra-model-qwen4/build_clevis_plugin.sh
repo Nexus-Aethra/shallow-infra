@@ -31,6 +31,11 @@ else
 fi
 
 ENGINE_CORE_DIR="${ENGINE_CORE_DIR:-$REPO/build/engine}"
+if [[ "$ENGINE_CORE_DIR" != /* ]]; then
+  ENGINE_CORE_DIR="$(pwd)/$ENGINE_CORE_DIR"
+fi
+mkdir -p "$ENGINE_CORE_DIR"
+ENGINE_CORE_DIR="$(cd "$ENGINE_CORE_DIR" && pwd)"
 bash "$REPO/engine/ensure_engine_core.sh" "$ENGINE_CORE_DIR"
 MEM_INC="$REPO/memory/include"
 KERNEL_INC="$REPO/plugins/shallow-infra-backend-mi50/cpp"
