@@ -159,6 +159,29 @@
   留待后续 PR。
 
 
+## D-016 VramManager alloc_slot lease id 冲突修复与 Qwen4 MoE 真机跑通（2026-12-29）
+
+- 根因：`VramManager::alloc_in_pool()` 以 `next_lease_id + 1` 分配并回写
+  `next_lease_id`（“最后已分配 id”语义），而 `alloc_slot()` 使用
+  `next_lease_id++`（“下一个 id”语义）后直接 `emplace`。当此前存在活跃的
+  Arena lease（EngineRuntime 启动期有 200+ 控制/兼容区 lease）时，`alloc_slot()`
+  与最后一个活跃 lease 撞 id，`emplace` 静默失败但函数仍返回该旧 id；
+  `lease_info()` 因此返回另一个 pool（如 `w5_compat_scratch`）的指针，触发
+  ExpertCache 的 `lease pointer offset mismatch`。修复：`alloc_slot()` 统一为
+  `info.id = ++impl_->next_lease_id;`，与 `alloc_in_pool()` 语义一致。
+- 回归测试：`test_vram_manager` 新增“活跃 Arena lease 后调用 alloc_slot”断言，
+  校验 lease id 唯一及 `lease_info()` 的 pool/slot/ptr 属于目标 FixedSlot pool。
+- 辅助防线（保留）：新增 `engine/ensure_engine_core.sh`，插件构建前按 mtime
+  检查 engine/memory/backend 源文件，过期即重建 engine core，防止跨 ABI 混用旧库；
+  `ExpertCache::setHostSource()` 在 VRAM 模式逐层校验 host stride 与 FixedSlot
+  pool `slot_bytes`，不一致立即抛错（`test_expert_host_stride_validation`）。
+- 真机验证（MI50/gfx906，wpp）：按上述修复重建 engine core/engine plugin/model
+  plugin 后，`plugin_path_harness` 跑 Qwen4-35B-A3B Q4_K_XL 的 16-token greedy
+  生成通过，输出 ids/text 与基线一致：
+  `PLUGIN_PATH_HARNESS_PASS ids=16 compute_ops=13900 w4_expert_plans=800
+  predictor_compared=6080 predictor_hits=3469 predictor_prefetch_loads=2016
+  qsa_queries=200 cpu_matvec_calls=0`。
+
 ## D-017 Backend MoE shared-expert 与 weighted-combine 自动化算子（2026-12-29）
 
 - 新增 `gfx906_automation_ops_moe_shared.cpp`，通过 `BackendOpRegistry` 封装

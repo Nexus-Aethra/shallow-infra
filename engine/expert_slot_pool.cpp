@@ -270,6 +270,31 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
     if (src.gate_type == 0) src.gate_type = cfg_.w_type;
     if (src.up_type == 0) src.up_type = cfg_.w_type;
     if (src.down_type == 0) src.down_type = cfg_.down_w_type > 0 ? cfg_.down_w_type : cfg_.w_type;
+
+    if (broker_.vram()) {
+        // FixedSlot pools are addressed by their per-slot geometry; the cache
+        // and GPU kernel must use exactly the same stride.  Catch a mismatch
+        // at model bind time with actionable numbers instead of failing later
+        // on the first expert upload.
+        struct StrideCheck { const char * matrix; int pool_index; size_t stride; };
+        const StrideCheck checks[3] = {
+            {"gate", p->gate_pool, src.gate_stride},
+            {"up", p->up_pool, src.up_stride},
+            {"down", p->down_pool, src.down_stride},
+        };
+        for (const StrideCheck & c : checks) {
+            if (c.pool_index < 0)
+                throw std::runtime_error("ExpertCache: layer " + std::to_string(layer) +
+                                         " " + c.matrix + " pool is not bound");
+            const mem::PoolSpec & spec =
+                broker_.manager()->plan().pools[static_cast<size_t>(c.pool_index)];
+            if (c.stride != spec.slot_bytes)
+                throw std::runtime_error(
+                    "ExpertCache: host stride mismatch for layer " + std::to_string(layer) +
+                    " " + c.matrix + ": host=" + std::to_string(c.stride) +
+                    " pool_slot=" + std::to_string(spec.slot_bytes));
+        }
+    }
     p->host = src;
 }
 

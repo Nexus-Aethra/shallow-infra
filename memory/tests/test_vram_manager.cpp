@@ -127,10 +127,22 @@ int main() {
     vm.poll_reap(nullptr);
 
     // --- 5. FixedSlot: alloc_slot, reuse generation bump, fence reap -------
+    // Regression: a live arena lease immediately before alloc_slot must not
+    // have its id reused.  alloc_in_pool() keeps next_lease_id as the last
+    // allocated id (allocates next+1), while alloc_slot() used to post-increment
+    // it, colliding with the live arena lease and returning its ptr/pool.
+    uint64_t live_arena = vm.alloc(Owner::Engine, Purpose::StaticWeights, 0, 64, 256);
+    Lease la{};
+    check(live_arena && vm.lease_info(live_arena, &la), "live arena lease before slot alloc");
     uint64_t s1 = vm.alloc_slot(static_cast<uint32_t>(p_ex), Owner::ExpertCache, 11, -1);
     uint64_t s2 = vm.alloc_slot(static_cast<uint32_t>(p_ex), Owner::ExpertCache, 11, -1);
     Lease sl1{}, sl2{};
     check(s1 && s2 && vm.lease_info(s1, &sl1) && vm.lease_info(s2, &sl2), "slot lease");
+    check(s1 != live_arena && s2 != live_arena && s1 != s2,
+          "slot lease ids unique vs live arena lease");
+    check(sl1.pool_index == static_cast<uint32_t>(p_ex) && sl1.slot_index == 0 &&
+              sl1.ptr == static_cast<char *>(vm.pool_base(static_cast<uint32_t>(p_ex))) + sl1.offset,
+          "slot lease_info reports FixedSlot pool/slot/ptr");
     check(sl1.slot_index == 0 && sl2.slot_index == 1, "sequential slots");
     check(sl1.bytes == 1024 && sl2.ptr == static_cast<char *>(sl1.ptr) + 1024, "slot stride");
     uint64_t s3 = vm.alloc_slot(static_cast<uint32_t>(p_kv), Owner::PageManager, 22, 5);
@@ -138,6 +150,8 @@ int main() {
     check(s3 && vm.lease_info(s3, &sl3) && sl3.slot_index == 5, "explicit slot index");
     check(vm.alloc_slot(static_cast<uint32_t>(p_kv), Owner::PageManager, 22, 5) == 0,
           "occupied slot rejected");
+    vm.release(live_arena);
+    vm.poll_reap(nullptr);
 
     std::map<uint64_t, bool> fence_ready;
     fence_ready[42] = false;
