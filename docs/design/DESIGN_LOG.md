@@ -614,10 +614,10 @@
   20 forward ≈109.6ms/forward）。trace：MoE host 1905.5ms/20tok，planLayer
   1271.3ms，demand_load 1240.6ms，issueExpertLoad 的 3 次 pageable
   hipMemcpyAsync 合计 1165.7ms（1961 专家 ×3 = 5883 次 ≈198µs/次）。
-  单线程 pageable 640KB 阻塞 host 152µs（4.27GB/s）；多线程各自 stream 实测
+  单线程 pageable 620KB 阻塞 host 152µs（4.27GB/s）；多线程各自 stream 实测
   2 线程 7.42GB/s、4 线程 11.42GB/s（2.67×）。
 - 改动：
-  - `gpu_hpp/gpu_hip` 新增 `gpu_h2d_async_batch`（count<=8）：惰性 3-worker
+  - `engine/gpu.hpp` / `engine/gpu_hip.cpp` 新增 `gpu_h2d_async_batch`（count<=8）：惰性 3-worker
     copy pool（`SI_H2D_COPY_WORKERS` 1..8），每 worker 独立非阻塞 HIP stream；
     worker 执行 `hipMemcpyAsync` + 自有 stream 上 `hipEventRecord`；batch 只等
     提交完成不等 GPU 完成，事件契约不变；每次 batch 前在 copy_stream 上
@@ -633,4 +633,9 @@
   demand_loads=1961/prefetch=0/evictions=0、h2d_bytes_decode=4,098,555,904、
   host_syncs=7205 全部与 main 一致；`SI_W5_EXPERT_ASYNC_DEMAND=1` 109.747ms、
   host_syncs=1322，与默认等价，保持默认关闭。
+- 审查修复（NO-GO B1）：fence 事件创建/record 失败改为 fail-closed（无 worker/
+  顺序回退，worker 缺 fence 直接失败）；`SI_H2D_COPY_WORKERS=0` 可禁用池。
+- 补充验证：`SI_W5_EXPERT_SLOTS=24` 强制淘汰 evictions=1588 /
+  evict_async_markers=1588，122.312ms，ids/text 逐字一致；workers=0 回退
+  134.208ms，ids/text 一致；默认重测 113.039ms。
 - 报告：`docs/reports/PERF_H2D_COPY_BATCH_20261229.md`。

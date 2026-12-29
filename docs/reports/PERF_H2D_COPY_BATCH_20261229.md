@@ -63,6 +63,28 @@ main `6aa539d`（PR #29 后）16-token harness 为 137.055 ms/generated-token
   stream 顺序由 `copy_fence_ev` 在 canonical copy_stream 上建立，并保留旧
   computeMarker/eventWaitCopy 契约。
 
+## 审查修复（NO-GO B1：fence 失败 fail-closed）与补充验证
+
+- 审查指出 `copy_fence_ev` 创建/record 失败时 worker 会跳过 stream wait 执行
+  无序 H2D。已修：
+  - `ensure_copy_workers()` 先创建 fence 事件，失败则保持 `copy_workers`
+    为空并走顺序回退；`SI_H2D_COPY_WORKERS=0` 显式禁用 worker 池。
+  - `gpu_h2d_async_batch()` 在分配任务事件前检查 `copy_fence_ev != nullptr`
+    且 `event_record(copy_fence_ev, copy_stream) == 0`，否则整体回退到
+    sequential copy_stream 路径（保持既有顺序）；worker loop 中缺少 fence 时
+    直接令任务失败（`rc=-1`），不再跳过 wait。
+  - 注释说明 `copy_fence_ev` 跨 batch 重录的例外：`hipStreamWaitEvent` 在
+    入队时捕获事件状态，且每个 batch 返回前已等待所有 worker 的 wait 入队。
+- 补充 GPU smoke（wpp，flock 串行，同 harness）：
+  - 默认（3 worker，修复后）：113.039 ms/generated-token，ids/text 一致。
+  - 强制淘汰 `SI_W5_EXPERT_SLOTS=24`：122.312 ms，`evictions=1588`、
+    `evict_async_markers=1588`，ids/text 与基准逐字一致（实际执行
+    evict/reload + `copy_fence_ev` 流序路径）。
+  - `SI_H2D_COPY_WORKERS=0`（顺序回退）：134.208 ms，ids/text 一致，回到
+    PR #29 基线水平，确认 fallback 可用。
+  - MTP GPU smoke（`engine/tests/run_mtp_gpu_tests.sh`）未在本轮执行，列为
+    后续验证项。
+
 ## 后续
 
 本 PR 是 PR-A 的第一步（把单专家 3 张量拷贝从主线程串行变成并行，主线程

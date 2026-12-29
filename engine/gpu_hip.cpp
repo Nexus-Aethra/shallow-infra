@@ -117,6 +117,11 @@ struct GpuHandle {
     // wait.  It is destroyed on release (runtime defers destruction until the
     // stream is done).  Events that were only recorded and host-synced/queried
     // (the batched D2H download events) are safe to pool once complete.
+    // Exception: the persistent copy_fence_ev below is recorded once per batch
+    // and then re-recorded on the next batch.  This is safe because
+    // hipStreamWaitEvent captures the event state at enqueue time, and every
+    // batch waits until all its worker stream-waits have been enqueued before
+    // returning (gpu_h2d_async_batch waits for submission of every job).
     std::unordered_set<void *> stream_waited;
     uint64_t events_created_total = 0;
     uint64_t events_reused_total = 0;
@@ -168,7 +173,7 @@ void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
             job = h->copy_queue.front();
             h->copy_queue.pop_front();
         }
-        int rc = 0;
+        int rc = -1;
         if (h->copy_fence_ev)
             rc = si_hip_gfx906_stream_wait_event(stream, h->copy_fence_ev);
         if (rc == 0)
@@ -188,10 +193,16 @@ void ensure_copy_workers(GpuHandle * h) {
     int n = 3;
     if (const char * env = std::getenv("SI_H2D_COPY_WORKERS")) {
         const int v = std::atoi(env);
-        if (v >= 1 && v <= 8) n = v;
+        if (v >= 0 && v <= 8) n = v;  // 0 disables the worker pool
     }
-    if (si_hip_gfx906_event_create(&h->copy_fence_ev, 0) != 0)
+    if (n <= 0) return;  // explicit sequential fallback
+    // Fail closed: without a valid fence event worker copies cannot be ordered
+    // after copy_stream dependencies (evict compute-fence waits), so leave the
+    // worker pool empty and let callers fall back to the sequential path.
+    if (si_hip_gfx906_event_create(&h->copy_fence_ev, 0) != 0) {
         h->copy_fence_ev = nullptr;
+        return;
+    }
     for (int i = 0; i < n; ++i) {
         void * s = nullptr;
         if (si_hip_gfx906_stream_create(&s, 1) != 0 || !s) break;
@@ -570,6 +581,13 @@ bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
 
     ensure_copy_workers(h);
     if (h->copy_workers.empty()) return sequential();
+    // Fail closed: order the worker copies after everything already enqueued
+    // on the canonical copy_stream (eviction compute-fence waits etc.).  If the
+    // fence cannot be recorded, fall back to the sequential copy_stream path
+    // instead of running unordered worker copies.
+    if (!h->copy_fence_ev ||
+        si_hip_gfx906_event_record(h->copy_fence_ev, h->copy_stream) != 0)
+        return sequential();
 
     CopyBatch batch;
     batch.pending = count;
@@ -587,10 +605,6 @@ bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
         evs[i] = ev;
         ids[i] = id;
     }
-    // Order the worker copies after everything already enqueued on the
-    // canonical copy_stream (eviction compute-fence waits etc.).
-    if (h->copy_fence_ev)
-        (void)si_hip_gfx906_event_record(h->copy_fence_ev, h->copy_stream);
     {
         std::lock_guard<std::mutex> lk(h->copy_mtx);
         for (int i = 0; i < count; ++i) {
