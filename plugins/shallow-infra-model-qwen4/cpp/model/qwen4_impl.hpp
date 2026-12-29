@@ -614,16 +614,26 @@ std::vector<float> gdn_forward (const LayerW & L, int il,
                                       float ** out_dev = nullptr) ;
 
 
+struct QsaTokenBoundary {
+    std::vector<int64_t> stats;
+    std::vector<int32_t> err;
+    std::vector<unsigned char> requested;
+};
+
 void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
                                   int idx_dim, int idx_heads, QsaDeviceState & qd) ;
+void qsa_token_boundary_request (std::vector<GpuDownload> & reqs, QsaTokenBoundary & b) ;
+void qsa_token_boundary_finish (int position, const QsaTokenBoundary & b) ;
 
 
 std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il,
-                                         const float * x_override = nullptr) ;
+                                         const float * x_override = nullptr,
+                                         float ** out_dev = nullptr) ;
 
 
 std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il,
-                                      const float * x_override = nullptr) ;
+                                      const float * x_override = nullptr,
+                                      float ** out_dev = nullptr) ;
 
     struct W3Route {
         std::vector<int> experts;

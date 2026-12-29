@@ -117,7 +117,8 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             float * block_dev = nullptr;
             std::vector<float> block = L.recr
                 ? gdn_forward(L, il, cur_dev, dev_act ? &block_dev : nullptr)
-                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il, cur_dev);
+                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il, cur_dev,
+                              dev_act ? &block_dev : nullptr);
             if (L.recr) perf_gdn_ms += perf_ms(tp);
             else perf_qsa_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
@@ -178,12 +179,14 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
                                   mixed_dev, logits_dev))
                 throw std::runtime_error("W7 device head lm_head matvec failed");
             float * res_dev = chain->resident(kSlotHcRes, res.size());
-            const GpuDownload reqs[2] = {
-                {logits.data(), logits_dev, logits.size() * sizeof(float)},
-                {res.data(), res_dev, res.size() * sizeof(float)},
-            };
-            if (!chain->downloadSync(reqs, 2, GPU_SYNC_TOKEN_BOUNDARY))
+            std::vector<GpuDownload> reqs;
+            reqs.push_back({logits.data(), logits_dev, logits.size() * sizeof(float)});
+            reqs.push_back({res.data(), res_dev, res.size() * sizeof(float)});
+            QsaTokenBoundary qb;
+            qsa_token_boundary_request(reqs, qb);
+            if (!chain->downloadSync(reqs.data(), (int)reqs.size(), GPU_SYNC_TOKEN_BOUNDARY))
                 throw std::runtime_error("W7 device head boundary failed");
+            qsa_token_boundary_finish(pos, qb);
             chain->pipe().endToken();
             ++chain->counters().w3_vec_ops;  // head HC mix launch parity with legacy
             trunk_res_hist.push_back(res);
