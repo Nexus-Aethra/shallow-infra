@@ -276,3 +276,23 @@
   - `test_gpu_ple` qwen_style fixture 调整为实际 hidden=2048（hc_dim=8192），覆盖真实通道规模；
   - `gdn_step_qwen_style` 241.949 us → 221.8–224.6 us（多轮约 7–8% 改善）；
   - `ple_step_qwen_style`（C=4 D=2048 fixture，改造前后均在 main 1cf8e3e 与本分支同配置重测）58.722 us → 41.2 us 左右（约 30% 改善）。
+
+## D-021 Backend GDN delta 状态更新 warp-per-row 并行化（2026-12-29）
+
+- 问题：`gdn_delta_f32_kernel` 原为每 block 对应一个 v-head（`<<<n_v_heads, kBlockThreads>>>`），
+  线程 `j` 独占一整行 state（`qk_dim` 列）串行做两次点积/更新；32 个 heads 仅占 32 个
+  block，且同一 warp 内相邻 lane 访问不同 row、步长 `state_cols`，访存不合并；Qwen4
+  解码时该 kernel 成为 GDN step 主要耗时（`gdn_step_qwen_style` 约 225 us）。
+- 修复：`gfx906_gdn_kernels.cpp` 改为每个 64-lane wavefront 处理一行 state：
+  - `task = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 6)`，`hv = task / v_dim`，
+    `j = task % v_dim`，`lane = threadIdx.x & 63`；按 `ceil(n_v_heads * v_dim / 4)` blocks ×
+    `kBlockThreads` 启动。
+  - 第一遍 `for (i = lane; i < qk_dim; i += 64)` 对 row 乘 `dcy` 并累加 `dot`，
+    `warp_sum_f32` 后 lane 0 写入 `__shared__ s_dot[warp_id]`；`__syncthreads()` 后读取。
+  - 第二遍 `row[i] += d * kh[i]` 并累加 `out_dot`，warp 归约后 lane 0 写 `delta_out`；
+    每行状态仍由唯一 wavefront 独占更新，无跨 head 竞争；math 语义不变（仅点积归约顺序为
+    warp 内分片求和，测试容差内）。
+- 测试/基准（wpp MI50，`run_w3_tests.sh` 全量通过）：
+  - `test_gpu_gdn` 72 checks，failures=0，`max_abs_seen=4.768372e-07`；
+  - `gdn_step_qwen_style` 约 224.6 us → 37.373 us（约 6 倍加速）；
+  - `gdn_step_tiny` 约 38.6 us → 19.539 us（约 2 倍加速）。

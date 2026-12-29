@@ -46,32 +46,52 @@ __global__ void gdn_delta_f32_kernel(
     const float * __restrict__ decay, float * __restrict__ state,
     float * __restrict__ delta_out, int n_v_heads, int n_k_heads,
     int qk_dim, int v_dim, int state_rows, int state_cols, float attn_scale) {
-    const int hv = blockIdx.x;
-    if (hv >= n_v_heads) return;
-    const int qk_head = hv % n_k_heads;
-    const float * qh = q + static_cast<size_t>(qk_head) * qk_dim;
-    const float * kh = k + static_cast<size_t>(qk_head) * qk_dim;
-    const float * vh = v + static_cast<size_t>(hv) * v_dim;
-    const float b = beta[hv];
-    const float dcy = decay[hv];
-    float * M = state + static_cast<size_t>(hv) * state_rows * state_cols;
-    float * outh = delta_out + static_cast<size_t>(hv) * v_dim;
+    const int warp_id = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int task = blockIdx.x * w3::kWarpsPerBlock + warp_id;
+    const int total = n_v_heads * v_dim;
+    const bool active = task < total;
+    __shared__ float s_dot[w3::kWarpsPerBlock];
 
-    for (int j = threadIdx.x; j < v_dim; j += blockDim.x) {
-        float * row = M + static_cast<size_t>(j) * state_cols;
-        float dot = 0.0f;
-        for (int i = 0; i < qk_dim; ++i) {
-            row[i] *= dcy;
-            dot += row[i] * kh[i];
+    int hv = 0, j = 0, qk_head = 0;
+    const float * qh = nullptr;
+    const float * kh = nullptr;
+    const float * vh = nullptr;
+    float * row = nullptr;
+    float b = 0.0f, dcy = 0.0f;
+    float dot_partial = 0.0f;
+    if (active) {
+        hv = task / v_dim;
+        j = task - hv * v_dim;
+        qk_head = hv % n_k_heads;
+        qh = q + static_cast<size_t>(qk_head) * qk_dim;
+        kh = k + static_cast<size_t>(qk_head) * qk_dim;
+        row = state + (static_cast<size_t>(hv) * state_rows + j) * state_cols;
+        vh = v + static_cast<size_t>(hv) * v_dim;
+        b = beta[hv];
+        dcy = decay[hv];
+        for (int i = lane; i < qk_dim; i += 64) {
+            const float scaled = row[i] * dcy;
+            row[i] = scaled;
+            dot_partial += scaled * kh[i];
         }
-        const float d = (vh[j] - dot) * b;
-        float out_dot = 0.0f;
-        for (int i = 0; i < qk_dim; ++i) {
-            row[i] += d * kh[i];
-            out_dot += row[i] * qh[i];
-        }
-        outh[j] = out_dot * attn_scale;
+        dot_partial = w3::warp_sum_f32(dot_partial);
+        if (lane == 0) s_dot[warp_id] = dot_partial;
     }
+    __syncthreads();
+    if (!active) return;
+
+    const float dot = s_dot[warp_id];
+    const float d = (vh[j] - dot) * b;
+    float out_partial = 0.0f;
+    for (int i = lane; i < qk_dim; i += 64) {
+        const float nr = row[i] + d * kh[i];
+        row[i] = nr;
+        out_partial += nr * qh[i];
+    }
+    out_partial = w3::warp_sum_f32(out_partial);
+    if (lane == 0)
+        delta_out[static_cast<size_t>(hv) * v_dim + j] = out_partial * attn_scale;
 }
 
 __global__ void gdn_gated_rmsnorm_f32_kernel(
@@ -140,7 +160,9 @@ extern "C" int si_hip_gfx906_gdn_delta_f32(
         state_rows != v_dim || state_cols != qk_dim || n_v_heads % n_k_heads != 0 ||
         !std::isfinite(attn_scale)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    gdn_delta_f32_kernel<<<n_v_heads, w3::kBlockThreads, 0, s>>>(
+    const int total = n_v_heads * v_dim;
+    const int blocks = (total - 1) / w3::kWarpsPerBlock + 1;
+    gdn_delta_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         q, k, v, beta, decay, state, delta_out, n_v_heads, n_k_heads,
         qk_dim, v_dim, state_rows, state_cols, attn_scale);
     return launch_error(hipGetLastError());
