@@ -106,6 +106,15 @@ struct PageTable {
 
     // Device block-table double buffer.
     int32_t * bt_dev[2] = {nullptr, nullptr};
+    // Compute-stream pinned ring for block_table uploads (avoids copy_stream H2D backlog).
+    static constexpr int kBtRingN = 32;
+    int32_t * bt_ring_dev = nullptr;
+    uint64_t bt_ring_lease = 0;
+    void * bt_ring_pin = nullptr;
+    size_t bt_ring_stride = 0;
+    uint64_t bt_ring_ev[kBtRingN] = {0};
+    int bt_ring_idx = 0;
+    int32_t * bt_cur_dev = nullptr;
     uint64_t bt_lease[2] = {0, 0};   // VramManager arena leases (0 = mock)
     std::vector<int32_t> bt_host;
     int bt_active = 0;               // buffer currently returned to kernels

@@ -65,6 +65,9 @@ bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nb
 // released with gpu_event_release().  src_host for gpu_h2d_async must remain
 // valid until the returned event has completed (or the copy has been synced).
 uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes);
+// Async H2D on a caller-specified stream (e.g. compute_stream for tiny pinned
+// control metadata so compute never queues behind bulk expert copies).
+uint64_t gpu_h2d_async_on(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes, void * stream);
 // Page-lock a page-aligned existing host range.  Return 0 = newly registered
 // (caller unregisters), 1 = already registered (do NOT unregister), <0 = failure.
 int gpu_host_register(void * host_ptr, size_t bytes);

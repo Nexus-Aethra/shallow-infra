@@ -59,6 +59,16 @@ namespace si {
         // Release private MTP GPU PM/EC/scratch while the GpuHandle is still valid.
         delete mtp_gpu;
         mtp_gpu = nullptr;
+        if (boundary_pin_range && boundary_pin_owned) {
+            gpu_host_unregister(boundary_pin_range);
+            boundary_pin_owned = false;
+            boundary_pin_range = nullptr;
+        }
+        if (boundary_pin_raw) {
+            std::free(boundary_pin_raw);
+            boundary_pin_raw = nullptr;
+            boundary_pin_raw_bytes = 0;
+        }
         if (route_dl_pin_range && route_dl_pin_owned) {
             gpu_host_unregister(route_dl_pin_range);
             route_dl_pin_owned = false;

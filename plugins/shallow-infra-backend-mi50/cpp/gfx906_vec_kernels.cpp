@@ -5,14 +5,70 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
+bool use_wave_norm() {
+    static const bool v = [] {
+        const char * e = std::getenv("SI_FAST_NORM");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
 int row_threads(int n) {
     if (n >= 2048) return 1024;
     if (n >= 1024) return 512;
     if (n >= 256) return 256;
     return (n <= 64) ? 64 : ((n + 63) / 64) * 64;
+}
+
+__device__ __forceinline__ float wave_sum64(float v) {
+    #pragma unroll
+    for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    return v;
+}
+
+__global__ void __launch_bounds__(64) rmsnorm_wave_kernel(
+    const float * __restrict__ x, const float * __restrict__ w,
+    float * __restrict__ y, int n, float eps, int w_row_stride) {
+    const int row = blockIdx.x;
+    const size_t off = static_cast<size_t>(row) * n;
+    const float * xr = x + off;
+    float * yr = y + off;
+    const float * wr = w ? w + (w_row_stride ? static_cast<size_t>(row) * w_row_stride : 0) : nullptr;
+    float sum = 0.0f;
+    for (int i = threadIdx.x * 4; i < n; i += 256) {
+        float4 v = *reinterpret_cast<const float4 *>(xr + i);
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv = rsqrtf(wave_sum64(sum) / static_cast<float>(n) + eps);
+    for (int i = threadIdx.x * 4; i < n; i += 256) {
+        float4 v = *reinterpret_cast<const float4 *>(xr + i);
+        if (wr) {
+            float4 ww = *reinterpret_cast<const float4 *>(wr + i);
+            v.x *= inv * ww.x; v.y *= inv * ww.y; v.z *= inv * ww.z; v.w *= inv * ww.w;
+        } else {
+            v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+        }
+        *reinterpret_cast<float4 *>(yr + i) = v;
+    }
+}
+
+__global__ void __launch_bounds__(64) l2norm_wave_kernel(float * x, int n, float eps) {
+    const int row = blockIdx.x;
+    float * xr = x + static_cast<size_t>(row) * n;
+    float sum = 0.0f;
+    for (int i = threadIdx.x * 4; i < n; i += 256) {
+        float4 v = *reinterpret_cast<const float4 *>(xr + i);
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    const float inv = rsqrtf(wave_sum64(sum) + eps);
+    for (int i = threadIdx.x * 4; i < n; i += 256) {
+        float4 v = *reinterpret_cast<const float4 *>(xr + i);
+        v.x *= inv; v.y *= inv; v.z *= inv; v.w *= inv;
+        *reinterpret_cast<float4 *>(xr + i) = v;
+    }
 }
 
 __global__ void rmsnorm_f32_kernel(
@@ -140,7 +196,13 @@ extern "C" int si_hip_gfx906_vec_rmsnorm_f32(
     if (!x || !y || rows <= 0 || n <= 0 || eps <= 0.0f || w_row_stride < 0 ||
         (w && w_row_stride > 0 && w_row_stride < n)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    rmsnorm_f32_kernel<<<rows, row_threads(n), 0, s>>>(x, w, y, n, eps, w_row_stride);
+    const bool wave_norm = use_wave_norm();
+    if (wave_norm && n <= 16384 && (n & 3) == 0 && w != nullptr && (w_row_stride & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(w)) & 15u) == 0) {
+        rmsnorm_wave_kernel<<<rows, 64, 0, s>>>(x, w, y, n, eps, w_row_stride);
+    } else {
+        rmsnorm_f32_kernel<<<rows, row_threads(n), 0, s>>>(x, w, y, n, eps, w_row_stride);
+    }
     return launch_error(hipGetLastError());
 }
 
@@ -149,7 +211,11 @@ extern "C" int si_hip_gfx906_vec_l2norm_inplace_f32(
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || rows <= 0 || n <= 0 || eps <= 0.0f) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    l2norm_inplace_f32_kernel<<<rows, row_threads(n), 0, s>>>(x, n, eps);
+    if (use_wave_norm() && n <= 16384 && (n & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+        l2norm_wave_kernel<<<rows, 64, 0, s>>>(x, n, eps);
+    } else {
+        l2norm_inplace_f32_kernel<<<rows, row_threads(n), 0, s>>>(x, n, eps);
+    }
     return launch_error(hipGetLastError());
 }
 

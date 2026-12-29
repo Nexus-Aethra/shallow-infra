@@ -52,6 +52,8 @@ W4_SRCS=(
   session_state_alloc.cpp
   session_state_tentative.cpp
   expert_cache.cpp
+  expert_mode_a.cpp
+  gpu_h2d_workers.cpp
   expert_slot_pool.cpp
   expert_slot_pool_load.cpp
   expert_slot_map.cpp

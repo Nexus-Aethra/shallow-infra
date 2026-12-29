@@ -754,7 +754,8 @@ std::string EngineRuntime::statsJson() const {
             << ",\"demand_miss_wait_ns\":" << es.demand_miss_wait_ns
             << ",\"slot_map_uploads\":" << es.slot_map_uploads
             << ",\"assignment_uploads\":" << es.assignment_uploads
-            << ",\"device_bytes\":" << es.device_bytes << "}";
+            << ",\"device_bytes\":" << es.device_bytes;
+        out << experts_->modeAStatsJson() << "}";
     }
     // D shallow-infra-async/v1 milestone block (STAGE3_PERF_GATE_PLAN.md §契约).
     // Scope: whole-process cumulative.  decode_tokens is intentionally null:

@@ -1,6 +1,7 @@
 #include "qwen4_impl.hpp"
 
 #include <cstdlib>
+#include <cstring>
 
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
@@ -164,10 +165,11 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             const float * mixed_dev = hc_mix_launch(res, head, /*res_device=*/true);
             float * logits_dev = chain->resident(kSlotHeadLogits,
                                                  static_cast<size_t>(output_weight->rows()));
-            if (!mixed_dev || !logits_dev ||
-                !chain->matvecDev(device_tensor(*output_weight), output_weight->type,
+            const bool ok_mm = mixed_dev && logits_dev &&
+                chain->matvecDev(device_tensor(*output_weight), output_weight->type,
                                   output_weight->rows(), output_weight->ne0(),
-                                  mixed_dev, logits_dev))
+                                  mixed_dev, logits_dev);
+            if (!ok_mm)
                 throw std::runtime_error("W7 device head lm_head matvec failed");
             float * res_dev = chain->resident(kSlotHcRes, res.size());
             std::vector<GpuDownload> reqs;
@@ -175,7 +177,56 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             reqs.push_back({res.data(), res_dev, res.size() * sizeof(float)});
             QsaTokenBoundary qb;
             qsa_token_boundary_request(reqs, qb);
-            if (!chain->downloadSync(reqs.data(), (int)reqs.size(), GPU_SYNC_TOKEN_BOUNDARY))
+            // Stage all token-boundary D2H into a page-locked pinned slab so
+            // hipMemcpyAsync on compute_stream is genuinely non-blocking;
+            // downloadSync waits once on the last FIFO event, then we unpack
+            // on CPU.  Eliminates pageable-destination staging stalls without
+            // changing a single byte of payload semantics.
+            static const bool use_boundary_pin = [] {
+                const char * e = std::getenv("SI_W5_BOUNDARY_PIN");
+                return !(e && e[0] == '0');
+            }();
+            std::vector<void *> dl_orig_dst;
+            std::vector<size_t> dl_orig_off;
+            if (use_boundary_pin) {
+                size_t total_bytes = 0;
+                for (const auto & r : reqs)
+                    total_bytes += (r.bytes + 63) & ~static_cast<size_t>(63);
+                if (total_bytes > boundary_pin_raw_bytes) {
+                    if (boundary_pin_range && boundary_pin_owned) gpu_host_unregister(boundary_pin_range);
+                    boundary_pin_range = nullptr;
+                    boundary_pin_owned = false;
+                    if (boundary_pin_raw) std::free(boundary_pin_raw);
+                    boundary_pin_raw = nullptr;
+                    boundary_pin_raw_bytes = 0;
+                    size_t cap = (total_bytes + 4095) & ~static_cast<size_t>(4095);
+                    void * raw = nullptr;
+                    if (posix_memalign(&raw, 4096, cap) == 0 && raw) {
+                        const int hrc = gpu_host_register(raw, cap);
+                        boundary_pin_raw = raw;
+                        boundary_pin_raw_bytes = cap;
+                        boundary_pin_range = raw;
+                        boundary_pin_owned = (hrc == 0);
+                    }
+                }
+                if (boundary_pin_raw) {
+                    dl_orig_dst.resize(reqs.size());
+                    dl_orig_off.resize(reqs.size());
+                    size_t off = 0;
+                    for (size_t i = 0; i < reqs.size(); ++i) {
+                        dl_orig_dst[i] = reqs[i].host;
+                        dl_orig_off[i] = off;
+                        reqs[i].host = static_cast<uint8_t *>(boundary_pin_raw) + off;
+                        off = (off + reqs[i].bytes + 63) & ~static_cast<size_t>(63);
+                    }
+                }
+            }
+            bool ok_dl = chain->downloadSync(reqs.data(), (int)reqs.size(), GPU_SYNC_TOKEN_BOUNDARY);
+            if (ok_dl && !dl_orig_dst.empty()) {
+                for (size_t i = 0; i < reqs.size(); ++i)
+                    std::memcpy(dl_orig_dst[i], reqs[i].host, reqs[i].bytes);
+            }
+            if (!ok_dl)
                 throw std::runtime_error("W7 device head boundary failed");
             qsa_token_boundary_finish(pos, qb);
             // The compute stream is now drained through the head: finalize the

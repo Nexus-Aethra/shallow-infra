@@ -139,4 +139,14 @@ bool gpu_moe_shared_expert_f32(GpuHandle * h, const float * x,
                                          tokens, hidden);
 }
 
+bool gpu_moe_pool_topk_f32(GpuHandle * h, const float * probs,
+                           const int32_t * slot_map, int32_t * out_ids,
+                           float * out_weights, int tokens, int n_experts,
+                           int top_k, float renorm_floor, bool renorm) {
+    if (!h) return false;
+    return rc_ok(si_hip_gfx906_moe_pool_topk_f32(
+        gpu_compute_stream(h), probs, slot_map, out_ids, out_weights, tokens,
+        n_experts, top_k, renorm_floor, renorm ? 1 : 0));
+}
+
 }  // namespace si

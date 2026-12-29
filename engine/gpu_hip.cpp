@@ -25,6 +25,7 @@
 
 #include "quant.hpp"
 #include "gpu_vram_inject.hpp"
+#include "gpu_handle_priv.hpp"
 #include "shallow_infra/memory/vram_manager.hpp"
 #include "gfx906_moe_grouped_abi.h"
 #include "gfx906_memory_abi.h"
@@ -64,95 +65,6 @@ int gpu_sync_reason_current() {
     return g_sync_reason_stack.empty() ? GPU_SYNC_OTHER : g_sync_reason_stack.back();
 }
 
-// Pointer -> VramManager lease.  The manager owns physical memory; this map
-// only lets gpu_free / gpu_destroy find the lease id and authoritative size.
-struct LeaseRef {
-    uint64_t id = 0;
-    size_t bytes = 0;
-};
-
-// State for one concurrent H2D batch; stack-owned by gpu_h2d_async_batch and
-// kept alive until every queued job has finished its submission.
-struct CopyBatch {
-    std::mutex m;
-    std::condition_variable cv;
-    int pending = 0;
-    bool ok[8] = {};
-};
-
-struct CopyJob {
-    void * dst = nullptr;
-    const void * src = nullptr;
-    size_t nbytes = 0;
-    void * ev = nullptr;
-    int idx = 0;
-    CopyBatch * batch = nullptr;
-};
-
-struct GpuHandle {
-    // Opaque stream handles from the gfx906_memory C ABI.
-    void * compute_stream = nullptr;
-    void * copy_stream = nullptr;
-
-    uint64_t next_event = 1;
-    std::unordered_map<uint64_t, void *> events;
-    std::unordered_map<void *, LeaseRef> leases;
-    GpuBackendStats stats;
-
-    // Growable device scratch for gpu_moe_grouped when ff*4 exceeds the
-    // per-block shared-memory budget.  A WorkspaceActivations lease is
-    // registered in `leases` for accounting and cleanup.  All use is
-    // stream-ordered on compute_stream.
-    void * moe_scratch = nullptr;
-    size_t moe_scratch_cap = 0;
-
-    // W7-01: recycled completed hipEvent handles (bounded pool).  The events
-    // map keeps live-lease accounting (events_live); pooled handles are parked
-    // here between leases and are NOT counted live.
-    std::vector<void *> event_pool;
-    // Hip handles that were used as a stream-wait dependency in EITHER
-    // direction (compute stream waited on a copy event, or copy stream waited
-    // on a compute marker).  Such an event is never recycled: a pending stream
-    // wait may still reference the handle and re-recording it could race the
-    // wait.  It is destroyed on release (runtime defers destruction until the
-    // stream is done).  Events that were only recorded and host-synced/queried
-    // (the batched D2H download events) are safe to pool once complete.
-    // Exception: the persistent copy_fence_ev below is recorded once per batch
-    // and then re-recorded on the next batch.  This is safe because
-    // hipStreamWaitEvent captures the event state at enqueue time, and every
-    // batch waits until all its worker stream-waits have been enqueued before
-    // returning (gpu_h2d_async_batch waits for submission of every job).
-    std::unordered_set<void *> stream_waited;
-    uint64_t events_created_total = 0;
-    uint64_t events_reused_total = 0;
-    // W7-01: host_syncs split by GpuSyncReason (index matches enum).
-    uint64_t reason_syncs[GPU_SYNC_REASON_COUNT] = {};
-
-    // Dedicated H2D copy-worker pool (lazily created on the first batch H2D).
-    // A pageable hipMemcpyAsync blocks the calling host thread for the whole
-    // driver staging copy; independent tensors dispatched to separate workers
-    // and streams overlap those blocking copies (measured aggregate pageable
-    // H2D bandwidth: 1 thread 4.3 GB/s, 4 threads 11.4 GB/s).  Events stay
-    // recorded on each worker stream, so GPU ordering semantics are identical
-    // to the single copy_stream path.
-    struct CopyWorker {
-        std::thread th;
-        void * stream = nullptr;
-    };
-    std::vector<CopyWorker> copy_workers;
-    std::mutex copy_mtx;
-    std::condition_variable copy_cv;
-    std::deque<CopyJob> copy_queue;
-    bool copy_pool_init = false;
-    bool copy_stop = false;
-    // One persistent fence event recorded on copy_stream before each batch;
-    // workers enqueue a stream-wait on it before their copies, so worker H2D
-    // stays FIFO-after every dependency previously enqueued on copy_stream
-    // (evict compute fence waits, prior D2H/H2D ordering).  Re-recorded only
-    // after the previous batch returned (all workers already enqueued their
-    // waits), matching the existing stream-wait event reuse contract.
-    void * copy_fence_ev = nullptr;
-};
 
 struct GpuWorkspace {
     GpuHandle * h = nullptr;
@@ -163,55 +75,9 @@ struct GpuWorkspace {
 
 namespace {
 
-void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
-    for (;;) {
-        CopyJob job;
-        {
-            std::unique_lock<std::mutex> lk(h->copy_mtx);
-            h->copy_cv.wait(lk, [h] { return h->copy_stop || !h->copy_queue.empty(); });
-            if (h->copy_stop && h->copy_queue.empty()) return;
-            job = h->copy_queue.front();
-            h->copy_queue.pop_front();
-        }
-        int rc = -1;
-        if (h->copy_fence_ev)
-            rc = si_hip_gfx906_stream_wait_event(stream, h->copy_fence_ev);
-        if (rc == 0)
-            rc = si_hip_gfx906_mem_h2d(job.dst, job.src, job.nbytes, stream);
-        if (rc == 0) rc = si_hip_gfx906_event_record(job.ev, stream);
-        if (job.batch) {
-            std::lock_guard<std::mutex> lk(job.batch->m);
-            job.batch->ok[job.idx] = (rc == 0);
-            if (--job.batch->pending == 0) job.batch->cv.notify_all();
-        }
-    }
-}
 
-void ensure_copy_workers(GpuHandle * h) {
-    if (h->copy_pool_init) return;
-    h->copy_pool_init = true;
-    int n = 3;
-    if (const char * env = std::getenv("SI_H2D_COPY_WORKERS")) {
-        const int v = std::atoi(env);
-        if (v >= 0 && v <= 8) n = v;  // 0 disables the worker pool
-    }
-    if (n <= 0) return;  // explicit sequential fallback
-    // Fail closed: without a valid fence event worker copies cannot be ordered
-    // after copy_stream dependencies (evict compute-fence waits), so leave the
-    // worker pool empty and let callers fall back to the sequential path.
-    if (si_hip_gfx906_event_create(&h->copy_fence_ev, 0) != 0) {
-        h->copy_fence_ev = nullptr;
-        return;
-    }
-    for (int i = 0; i < n; ++i) {
-        void * s = nullptr;
-        if (si_hip_gfx906_stream_create(&s, 1) != 0 || !s) break;
-        GpuHandle::CopyWorker w;
-        w.stream = s;
-        w.th = std::thread(gpu_copy_worker_loop, h, s);
-        h->copy_workers.push_back(std::move(w));
-    }
-}
+
+
 
 sm::VramManager * s_injected_vram = nullptr;
 
@@ -360,6 +226,18 @@ void gpu_destroy(GpuHandle * h) {
     // safe to destroy.
     for (void * ev : h->event_pool) (void)si_hip_gfx906_event_destroy(ev);
     h->event_pool.clear();
+    for (void * ev : h->ev_deferred) (void)si_hip_gfx906_event_destroy(ev);
+    h->ev_deferred.clear();
+    {
+        std::lock_guard<std::mutex> lk(h->pr_mtx);
+        for (void * ev : h->pr_recycled) (void)si_hip_gfx906_event_destroy(ev);
+        h->pr_recycled.clear();
+    }
+    for (auto & sl : h->stage_slabs) {
+        if (sl.ev) (void)si_hip_gfx906_event_destroy(sl.ev);
+        if (sl.pin) (void)si_hip_gfx906_mem_host_free(sl.pin, h->stage_bytes);
+    }
+    h->stage_slabs.clear();
 
     if (h->copy_stream) (void)si_hip_gfx906_stream_destroy(h->copy_stream);
     if (h->compute_stream) (void)si_hip_gfx906_stream_destroy(h->compute_stream);
@@ -505,32 +383,73 @@ bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nb
     return true;
 }
 
-static void * acquire_event_handle(GpuHandle * h) {
+std::atomic<int> * pr_state_slot(GpuHandle * h, void * ev, bool create) {
+    if (!h || !ev) return nullptr;
+    const size_t mask = GpuHandle::kPrCap - 1;
+    size_t idx = (reinterpret_cast<uintptr_t>(ev) >> 4) & mask;
+    for (size_t k = 0; k < GpuHandle::kPrCap; ++k) {
+        void * cur = h->pr_keys[idx].load(std::memory_order_acquire);
+        if (cur == ev) return &h->pr_states[idx];
+        if (cur == nullptr) {
+            if (!create) return nullptr;
+            void * expected = nullptr;
+            if (h->pr_keys[idx].compare_exchange_strong(expected, ev, std::memory_order_acq_rel)) {
+                h->pr_states[idx].store(0, std::memory_order_release);
+                return &h->pr_states[idx];
+            }
+            if (expected == ev) return &h->pr_states[idx];
+        }
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
+void * acquire_event_handle(GpuHandle * h) {
     if (!h) return nullptr;
-    if (!h->event_pool.empty()) {
-        void * ev = h->event_pool.back();
-        h->event_pool.pop_back();
-        ++h->events_reused_total;
-        return ev;
+    {
+        std::lock_guard<std::mutex> lk(h->pr_mtx);
+        if (!h->pr_recycled.empty()) {
+            for (void * ev : h->pr_recycled) h->ev_deferred.push_back(ev);
+            h->pr_recycled.clear();
+        }
+    }
+    for (size_t i = 0; i < h->ev_deferred.size();) {
+        void * ev = h->ev_deferred[i];
+        if (si_hip_gfx906_event_query(ev) == 1) {
+            h->event_pool.push_back(ev);
+            h->ev_deferred[i] = h->ev_deferred.back();
+            h->ev_deferred.pop_back();
+        } else ++i;
+    }
+    while (h->ev_deferred.size() > 128) {
+        (void)si_hip_gfx906_event_destroy(h->ev_deferred.front());
+        h->ev_deferred.erase(h->ev_deferred.begin());
     }
     void * ev = nullptr;
-    if (si_hip_gfx906_event_create(&ev, 0) != 0) return nullptr;
-    ++h->events_created_total;
+    if (!h->event_pool.empty()) {
+        ev = h->event_pool.back();
+        h->event_pool.pop_back();
+        ++h->events_reused_total;
+    } else if (!h->ev_deferred.empty()) {
+        // Recycle an already-released handle after a bounded eventSync rather
+        // than creating unbounded hipEvent objects (each hipEvent reserves
+        // 128KB from the w4_control arena in the gfx906 runtime shim).
+        ev = h->ev_deferred.front();
+        h->ev_deferred.erase(h->ev_deferred.begin());
+        (void)si_hip_gfx906_event_sync(ev);
+        ++h->events_reused_total;
+    } else {
+        if (si_hip_gfx906_event_create(&ev, 0) != 0) return nullptr;
+        ++h->events_created_total;
+    }
+    if (auto * st = pr_state_slot(h, ev, true)) st->store(0, std::memory_order_release);
     return ev;
 }
 
 static uint64_t record_event_on(GpuHandle * h, void * stream) {
     if (!h || !stream) return 0;
-    void * ev = nullptr;
-    // W7-01: reuse a parked completed handle when available; otherwise create.
-    if (!h->event_pool.empty()) {
-        ev = h->event_pool.back();
-        h->event_pool.pop_back();
-        ++h->events_reused_total;
-    } else {
-        if (si_hip_gfx906_event_create(&ev, 0) != 0) return 0;
-        ++h->events_created_total;
-    }
+    void * ev = acquire_event_handle(h);
+    if (!ev) return 0;
     if (si_hip_gfx906_event_record(ev, stream) != 0) {
         (void)si_hip_gfx906_event_destroy(ev);
         return 0;
@@ -549,102 +468,19 @@ bool gpu_host_unregister(void * host_ptr) {
     return si_hip_gfx906_mem_host_unregister(host_ptr) == 0;
 }
 
-uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes) {
+uint64_t gpu_h2d_async_on(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes, void * stream) {
     if (!h || !dst_dev || !src_host || nbytes == 0) return 0;
-    if (!h->copy_stream) {
-        if (si_hip_gfx906_mem_h2d(dst_dev, src_host, nbytes, nullptr) != 0) return 0;
-        h->stats.h2d_bytes += nbytes;
-        ++h->stats.copy_ops;
-        return record_event_on(h, h->compute_stream);
-    }
-    if (si_hip_gfx906_mem_h2d(dst_dev, src_host, nbytes, h->copy_stream) != 0) return 0;
-    h->stats.h2d_bytes += nbytes;
-    ++h->stats.copy_ops;
-    return record_event_on(h, h->copy_stream);
+    void * st = stream ? stream : (h->copy_stream ? h->copy_stream : h->compute_stream);
+    if (si_hip_gfx906_mem_h2d(dst_dev, src_host, nbytes, st) != 0) return 0;
+    h->stats.h2d_bytes += nbytes; ++h->stats.copy_ops;
+    return record_event_on(h, st);
 }
 
-bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
-                         const void * const * src_host, const size_t * nbytes,
-                         uint64_t * out_events) {
-    if (!h || count <= 0 || count > 8 || !dst_dev || !src_host || !nbytes ||
-        !out_events)
-        return false;
-    for (int i = 0; i < count; ++i) out_events[i] = 0;
-
-    auto sequential = [&]() {
-        for (int i = 0; i < count; ++i) {
-            out_events[i] = gpu_h2d_async(h, dst_dev[i], src_host[i], nbytes[i]);
-            if (!out_events[i]) {
-                for (int j = 0; j < i; ++j) gpu_event_release(h, out_events[j]);
-                for (int j = 0; j <= i; ++j) out_events[j] = 0;
-                return false;
-            }
-        }
-        return true;
-    };
-    if (!h->copy_stream) return sequential();
-    for (int i = 0; i < count; ++i) {
-        if (!dst_dev[i] || !src_host[i] || nbytes[i] == 0) return false;
-    }
-
-    ensure_copy_workers(h);
-    if (h->copy_workers.empty()) return sequential();
-    // Fail closed: order the worker copies after everything already enqueued
-    // on the canonical copy_stream (eviction compute-fence waits etc.).  If the
-    // fence cannot be recorded, fall back to the sequential copy_stream path
-    // instead of running unordered worker copies.
-    if (!h->copy_fence_ev ||
-        si_hip_gfx906_event_record(h->copy_fence_ev, h->copy_stream) != 0)
-        return sequential();
-
-    CopyBatch batch;
-    batch.pending = count;
-    uint64_t ids[8] = {};
-    void * evs[8] = {};
-    for (int i = 0; i < count; ++i) {
-        void * ev = acquire_event_handle(h);
-        if (!ev) {
-            for (int j = 0; j < i; ++j) gpu_event_release(h, ids[j]);
-            return false;
-        }
-        const uint64_t id = h->next_event++;
-        h->events.emplace(id, ev);
-        h->stats.events_live = h->events.size();
-        evs[i] = ev;
-        ids[i] = id;
-    }
-    {
-        std::lock_guard<std::mutex> lk(h->copy_mtx);
-        for (int i = 0; i < count; ++i) {
-            CopyJob job;
-            job.dst = dst_dev[i];
-            job.src = src_host[i];
-            job.nbytes = nbytes[i];
-            job.ev = evs[i];
-            job.idx = i;
-            job.batch = &batch;
-            h->copy_queue.push_back(job);
-        }
-        h->copy_cv.notify_all();
-    }
-    {
-        std::unique_lock<std::mutex> lk(batch.m);
-        batch.cv.wait(lk, [&batch] { return batch.pending == 0; });
-    }
-    bool all_ok = true;
-    for (int i = 0; i < count; ++i)
-        if (!batch.ok[i]) all_ok = false;
-    if (!all_ok) {
-        for (int i = 0; i < count; ++i) gpu_event_release(h, ids[i]);
-        return false;
-    }
-    for (int i = 0; i < count; ++i) {
-        out_events[i] = ids[i];
-        h->stats.h2d_bytes += nbytes[i];
-        ++h->stats.copy_ops;
-    }
-    return true;
+uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes) {
+    return gpu_h2d_async_on(h, dst_dev, src_host, nbytes, nullptr);
 }
+
+
 
 uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes, void * stream_override) {
     if (!h || !dst_host || !src_dev || nbytes == 0) return 0;
@@ -684,6 +520,7 @@ bool gpu_event_wait_compute(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
+    pr_wait_recorded(h, it->second);
     if (si_hip_gfx906_stream_wait_event(h->compute_stream, it->second) != 0)
         return false;
     h->stream_waited.insert(it->second);
@@ -694,6 +531,7 @@ bool gpu_event_wait_copy(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0 || !h->copy_stream) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
+    pr_wait_recorded(h, it->second);
     if (si_hip_gfx906_stream_wait_event(h->copy_stream, it->second) != 0)
         return false;
     // A copy-stream wait (e.g. downloadSync ordering the D2H after a compute
@@ -707,6 +545,10 @@ bool gpu_event_ready(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
+    if (auto * st = pr_state_slot(h, it->second, false)) {
+        const int v = st->load(std::memory_order_acquire);
+        if (v != 0) return false;
+    }
     return si_hip_gfx906_event_query(it->second) == 1;
 }
 
@@ -714,6 +556,7 @@ bool gpu_event_sync(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
+    pr_wait_recorded(h, it->second);
     note_host_sync(h);
     return si_hip_gfx906_event_sync(it->second) == 0;
 }
@@ -725,19 +568,16 @@ void gpu_event_release(GpuHandle * h, uint64_t ev) {
     void * hip_ev = it->second;
     h->events.erase(it);
     h->stats.events_live = h->events.size();
-    const bool was_stream_waited = h->stream_waited.erase(hip_ev) > 0;
-    // W7-01: recycle only a completed handle that no stream wait references.
-    // An in-flight event is destroyed (hipEventDestroy is deferred by the
-    // runtime); an event used as a compute- or copy-stream wait dependency is
-    // never pooled, to avoid re-recording it while a pending wait may still
-    // reference the handle.  The batched D2H download events are only recorded
-    // and host-observed (stream FIFO completion via the final event), so they
-    // remain pool candidates once query()==1.
-    if (!was_stream_waited && si_hip_gfx906_event_query(hip_ev) == 1) {
-        h->event_pool.push_back(hip_ev);
-    } else {
-        (void)si_hip_gfx906_event_destroy(hip_ev);
+    if (auto * st = pr_state_slot(h, hip_ev, false)) {
+        int cur = st->load(std::memory_order_acquire);
+        while (cur == 1) {
+            if (st->compare_exchange_weak(cur, 2, std::memory_order_acq_rel)) return;
+        }
+        if (cur == 2) return;  // already handled by worker recycle path
+        st->store(0, std::memory_order_release);
     }
+    h->stream_waited.erase(hip_ev);
+    h->ev_deferred.push_back(hip_ev);
 }
 
 // W7-01: reason + pool telemetry (definitions require the complete GpuHandle).
