@@ -6,7 +6,7 @@
 # links the unique shared library build/memory/libshallow_infra_memory.so.0
 # (P0-1 cross-DSO singleton; new consumers use its si_* C ABI).  Legacy engine
 # code still uses the deprecated VramManager C++ compatibility boundary; only
-# memory/src/vram_manager.cpp is compiled as a compat object (never the old
+# memory/src/vram_manager.cpp and memory/src/nexusdb_adapter.cpp are compiled as compat objects (never the old
 # libshallow_infra_memory.a / MemoryInstance registry).  Physical HBM allocation lives in the backend
 # helper (gfx906_memory.cpp) behind gfx906_memory_abi.h; gpu_hip.cpp is only a
 # thin wrapper over that ABI.
@@ -38,8 +38,9 @@ if [[ ! -f "$HELPER" ]]; then
   echo "missing gfx906 helper: $HELPER (build it with plugins/shallow-infra-backend-mi50/build_hip_gfx906.sh)" >&2
   exit 1
 fi
+HELPER_SYMS="$(nm -D --defined-only "$HELPER" 2>/dev/null | awk '{print $NF}')"
 for sym in si_hip_gfx906_gemv_q8_0_f32 si_hip_gfx906_gemv_q4_K_f32 si_hip_gfx906_gemv_q5_K_f32 si_hip_gfx906_gemv_q6_K_f32; do
-  if ! nm -D --defined-only "$HELPER" 2>/dev/null | awk '{print $NF}' | grep -qx "$sym"; then
+  if ! grep -qx "$sym" <<<"$HELPER_SYMS"; then
     echo "stale/incompatible gfx906 helper $HELPER: missing $sym" >&2
     exit 1
   fi
@@ -52,9 +53,11 @@ MEM_INC="$WT_ROOT/memory/include"
 # Build the unique shared shallow-infra-memory library (P0-1; no .a).
 bash "$WT_ROOT/memory/build_memory.sh" "$WT_ROOT/build/memory"
 MEM_LIB_DIR="$WT_ROOT/build/memory"
-# Legacy C++ VramManager compatibility object (deprecated; no MemoryInstance/C ABI).
+# Legacy C++ VramManager / VramBackendAdapter compatibility objects (deprecated; no MemoryInstance/C ABI).
 g++ -O3 -fPIC -std=c++17 -I"$WT_ROOT/memory/include" \
   -c "$WT_ROOT/memory/src/vram_manager.cpp" -o "$OBJ/mem_legacy_vram_manager.o"
+g++ -O3 -fPIC -std=c++17 -I"$WT_ROOT/memory/include" \
+  -c "$WT_ROOT/memory/src/nexusdb_adapter.cpp" -o "$OBJ/mem_vram_adapter.o"
 OBJS=()
 shopt -s nullglob
 for src in *.cpp; do
@@ -77,7 +80,7 @@ for src in "$MODEL_SRC"/qwen4*.cpp; do
     -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   OBJS+=("$obj")
 done
-g++ -O3 -fopenmp "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" \
+g++ -O3 -fopenmp "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" "$OBJ/mem_vram_adapter.o" \
     -Wl,--no-as-needed -L"$MEM_LIB_DIR" -lshallow_infra_memory \
     -L"$HIP_RT" -lshallow_infra_hip_gfx906 \
     -L"${ROCM_PATH:-/home/wpp/shallow-infra-p0/rocm/opt/rocm-6.3.3}/lib" -lamdhip64 \

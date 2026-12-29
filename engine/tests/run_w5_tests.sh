@@ -19,7 +19,6 @@ HELPER_DIR="$PLUGIN_DIR/build/hip-gfx906"
 HELPER="$HELPER_DIR/libshallow_infra_hip_gfx906.so"
 QWEN_PLUGIN_DIR="$ROOT/plugins/shallow-infra-engine"
 QWEN_PLUGIN_SO="$QWEN_PLUGIN_DIR/build/clevis-plugin/libclevis_shallow_infra_engine.so"
-MEM_LIB="$ROOT/build/memory/libshallow_infra_memory.a"
 BUILD_DIR="$ROOT/build/w5"
 BIN_DIR="$BUILD_DIR/bin"
 LOG_DIR="$ROOT/build/w5-logs"
@@ -60,7 +59,9 @@ echo "OK: fence, TestScratch and legacy-header isolation guards"
 
 echo "== [build] memory + helper + engine =="
 bash "$ROOT/memory/build_memory.sh" "$ROOT/build/memory" >/dev/null
-if [[ ! -f "$HELPER" ]]; then
+if [[ ! -f "$HELPER" ]] || \
+   find "$PLUGIN_DIR/cpp" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
+     -newer "$HELPER" -print -quit | grep -q .; then
   bash "$PLUGIN_DIR/build_hip_gfx906.sh" "$HELPER_DIR"
 fi
 bash "$ENGINE_DIR/build_engine.sh" 2>&1 | tee "$LOG_DIR/engine_build.log"
@@ -74,10 +75,12 @@ for src in "$ENGINE_DIR"/*.cpp; do
 done
 g++ -O2 -std=c++17 -Wall -Wextra \
   -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT/memory/include" \
-  "$ENGINE_DIR/tests/test_w5_engine_runtime.cpp" "${ENGINE_SRCS[@]}" "$MEM_LIB" \
+  "$ENGINE_DIR/tests/test_w5_engine_runtime.cpp" "${ENGINE_SRCS[@]}" \
+  "$ROOT/memory/src/vram_manager.cpp" "$ROOT/memory/src/nexusdb_adapter.cpp" \
+  -Wl,--no-as-needed -L"$ROOT/build/memory" -lshallow_infra_memory \
   -L"$HELPER_DIR" -lshallow_infra_hip_gfx906 \
   -L"$ROCM_PATH/lib" -lamdhip64 \
-  -Wl,-rpath,"$HELPER_DIR" -Wl,-rpath,"$ROCM_PATH/lib" \
+  -Wl,-rpath,"$ROOT/build/memory" -Wl,-rpath,"$HELPER_DIR" -Wl,-rpath,"$ROCM_PATH/lib" \
   -o "$BIN_DIR/test_w5_engine_runtime" 2>&1 | tee "$LOG_DIR/runtime_test_build.log"
 
 echo "== [build] Clevis engine plugin and host-free ABI harness =="

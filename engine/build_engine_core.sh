@@ -22,8 +22,30 @@ fi
 export HIPCC="${HIPCC:-hipcc}"
 BACKEND_DIR="$WT_ROOT/plugins/shallow-infra-backend-mi50/build/clevis-plugin"
 BACKEND_SO="$BACKEND_DIR/libclevis_shallow_infra_backend_mi50.so"
+need_backend=0
 if [[ ! -f "$BACKEND_SO" ]]; then
-  echo "building MI50 per-card backend plugin..."
+  need_backend=1
+else
+  for scan_path in "$WT_ROOT/plugins/shallow-infra-backend-mi50/cpp" \
+                   "$WT_ROOT/plugins/shallow-infra-backend-mi50/generated/cpp" \
+                   "$WT_ROOT/plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh" \
+                   "$WT_ROOT/plugins/common/cpp" "$WT_ROOT/memory/include"; do
+    [[ -e "$scan_path" ]] || continue
+    if [[ -d "$scan_path" ]]; then
+      if find "$scan_path" -type f \
+           \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' -o -name '*.cuh' -o -name '*.sh' \) \
+           -newer "$BACKEND_SO" -print -quit | grep -q .; then
+        need_backend=1
+        break
+      fi
+    elif [[ "$scan_path" -nt "$BACKEND_SO" ]]; then
+      need_backend=1
+      break
+    fi
+  done
+fi
+if [[ "$need_backend" -eq 1 ]]; then
+  echo "building stale or missing MI50 per-card backend plugin..."
   bash "$WT_ROOT/plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh" "$BACKEND_DIR" >/dev/null
 fi
 MEM_INC="$WT_ROOT/memory/include"

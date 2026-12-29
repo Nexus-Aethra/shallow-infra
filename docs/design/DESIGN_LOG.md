@@ -296,3 +296,37 @@
   - `test_gpu_gdn` 72 checks，failures=0，`max_abs_seen=4.768372e-07`；
   - `gdn_step_qwen_style` 约 224.6 us → 37.373 us（约 6 倍加速）；
   - `gdn_step_tiny` 约 38.6 us → 19.539 us（约 2 倍加速）。
+
+## D-022 构建新鲜度与 legacy engine 链接修复（2026-12-29）
+
+- 问题：
+  - `engine/build_engine.sh` 在引入 `VramBackendAdapter` 后仍只编译 `vram_manager.cpp`，
+    `model_memory_service.cpp` 引用 `VramBackendAdapter` 导致链接未定义符号；
+  - `engine/build_engine_core.sh`、`plugins/shallow-infra-engine/build_clevis_plugin.sh`
+    只在 backend/model 插件 `.so` 不存在时构建，源码/头文件更新后会复用陈旧 `.so`，
+    造成跨 ABI 混用；
+  - `engine/ensure_engine_core.sh` 用相对 `OUT_DIR` 时会被 `build_engine_core.sh` 的 `cd`
+    影响，且扫描 `engine/tests`、`main.cpp`、`.sh` 触发无谓重建；
+  - `engine/tests/run_w5_tests.sh` 仍链接已移除的 `libshallow_infra_memory.a` 与只含
+    `vram_manager.cpp` 的 runtime 测试编译命令。
+- 修复：
+  - `build_engine.sh` 增加编译 `memory/src/nexusdb_adapter.cpp` 为 `mem_vram_adapter.o` 并
+    链接进 engine binary。
+  - `ensure_engine_core.sh` 将 `OUT_DIR` 绝对化；只扫描实际 core 输入（engine 顶层源码/头、
+    memory、backend cpp），排除 tests/main.cpp 与 `.sh`；补 `build_engine_core.sh` 自身时间戳。
+  - `build_engine_core.sh` 与 engine 插件构建脚本增加 mtime 新鲜度检查：backend/model
+    `.so` 任一依赖源码/头/生成头/构建脚本更新则重建；engine 插件构建把 stale 检查后的
+    model `.so` 复制到 `build/plugins/`。
+  - `run_w5_tests.sh` 改为直接编译 `vram_manager.cpp` + `nexusdb_adapter.cpp` 并链接
+    `build/memory/libshallow_infra_memory.so`；helper 缺失或源码更新时重建。
+  - `build_engine.sh` 的 helper 符号校验改为先捕获 `nm` 输出再用 here-string `grep -qx`，
+    避免 `set -o pipefail` 下 `grep -q` 提前关闭管道触发上游 SIGPIPE 导致误报缺符号。
+- 验证（wpp）：
+  - `bash engine/build_engine.sh` RC=0，成功链接 `build/shallow-infra-engine`；
+  - `touch` backend 源文件后以相对 `ENGINE_CORE_DIR=build/core-rel` 运行 engine 插件构建：
+    backend `.so` mtime 更新、core 生成在 repo 根 `build/core-rel/`（未落到 `engine/build/`）、
+    插件构建 RC=0；立即二次构建 backend/model/core mtime 均未变化（无无谓重建）；
+  - `SI_W5_SKIP_QWEN=1 SI_W5_SKIP_MTP=1 bash engine/tests/run_w5_tests.sh`：runtime 测试
+    编译并运行 `W5_RUNTIME_TEST: ALL PASSED`、engine 插件与 harness 构建通过；脚本最终
+    rc=1 来自环境残留 VRAM 438MB vs 基线 88MB 的既有 hygiene 警告（无 KFD 进程），与本次
+    构建修复无关。
