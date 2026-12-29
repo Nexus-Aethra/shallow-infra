@@ -80,8 +80,9 @@ stride；`gdn.gated_rmsnorm` 要求 `norm_w` 输入并校验 shared/row stride �
 
 `moe.router_softmax_topk` 封装单 launch 的 softmax+top-k+renorm（input `logits`，outputs
 `probs, topk_ids, topk_weights`，attrs `tokens/n_experts/top_k/renorm_floor(默认1e-6)/renorm(默认1)`），
-数值与 `moe.softmax` 后接 `moe.topk` 等价；engine `gpu_moe_router_f32` 已改用该融合入口（每层少
-一次 launch）。`moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` 已在本层封装，prepare
+数值与 `moe.softmax` 后接 `moe.topk` 等价；`moe.topk` 的顶层选择改为 block 并行归约
+（每 token 一个 `w3::kBlockThreads` block，按值降序、同值取较小 expert id，renorm/floor
+顺序不变），engine `gpu_moe_router_f32` 已改用融合入口（每层少一次 launch）。`moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` 已在本层封装，prepare
 校验 tokens/hidden/top_k 维度、乘法溢出、`initialize` 仅 0/1 以及各张量最小字节数；
 `moe.shared_scale_add` / `moe.weighted_combine` 还要求输入 `out` 与输出指向同一 device
 buffer（in-place alias），否则 fail-closed。`gfx906_moe_ops_kernels.cpp` 的 weighted

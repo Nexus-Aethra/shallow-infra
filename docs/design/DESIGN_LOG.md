@@ -232,8 +232,13 @@
 - `gfx906_moe_ops_abi.h` 新增 `si_hip_gfx906_moe_router_softmax_topk_f32`；
   `gfx906_moe_ops_kernels.cpp` 新增 `moe_router_softmax_topk_f32_kernel`：每 token 一个
   block（`w3::kBlockThreads`），复用原 softmax 的 block max/sum 归约与循环顺序，写回归一化
-  `probs` 后 `__syncthreads()`，thread 0 执行与 `moe_topk_renorm_f32_kernel` 相同的确定性
-  O(k*E) top-k/renorm（tie 取较小 expert id，renorm_floor 语义一致）；`logits` 允许 alias `probs`。
+  `probs` 后 `__syncthreads()`，随后调用共享的 `moe_topk_renorm_block_f32`。
+- Top-k 选择由原单线程 `O(k*E)` 改为 block 并行：每个线程跨步扫描 expert，调用
+  `w3::block_argmax_f32` 做 block 归约，tie 仍取较小 expert id；每轮由 thread 0 写回
+  `ids[k]` 后 `__syncthreads()`，下一轮从全局 `ids` 构造已选集合，保持按值降序、同值按
+  id 升序的确定性顺序，`renorm_floor` 与 double 累加顺序不变。原独立
+  `moe_topk_renorm_f32_kernel` 也改为同 helper + `w3::kBlockThreads` 启动，不再单线程扫描。
+  `logits` 允许 alias `probs`。
 - engine `gpu_moe_ops.{hpp,cpp}` 新增 `gpu_moe_router_softmax_topk_f32`，并让
   `gpu_moe_router_f32` 用单次融合 launch 替换 softmax+topk 两次 launch（Qwen4 每层
   router 少一次 kernel launch，ids/probs/weights 语义与旧路径一致）。
@@ -245,6 +250,9 @@
   stream 透传、默认 renorm/floor 路径及 missing top_k、top_k>n_experts、renorm_floor<=0、
   too-small logits/topk_ids/topk_weights 负向断言；`engine/tests/test_gpu_moe.cpp` 新增
   `test_fused_router_case`（T=5/E=12/K=3 与 T=3/E=256/K=8，覆盖正常与 logits==probs
-  alias 路径、非法 top_k 拒绝）并新增融合前后 T256/E256/K8 微基准输出。
-- 验证：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc 全量插件构建与
-  真机 `test_gpu_moe` 通过（结果见 PR）。
+  alias 路径、非法 top_k 拒绝）、`test_fused_ties_wide`（T=2/E=300/K=5 覆盖跨 block 跨步、
+  tie 取小 id 以及独立 top-k 路径），并输出 T=256/T=1 E=256/K=8 融合前后微基准。
+- 验证（wpp MI50 真机）：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc
+  全量插件/helper 构建通过；`test_gpu_moe` 80 checks / 0 failures（max_abs=2.384186e-07）。
+  基准（单次平均）：T=256 E=256 K=8 分离 softmax+topk 43.579 us vs 融合 41.738 us；
+  T=1 分离 31.043 us vs 融合 29.073 us（改造前单线程 top-k 路径分别约 1270 us / 1243 us）。
