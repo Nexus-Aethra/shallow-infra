@@ -46,6 +46,17 @@ int si_hip_gfx906_moe_weighted_combine_f32(
     void * stream, float * out, const float * expert_down, const float * weights,
     int tokens, int top_k, int hidden, int initialize);
 
+// Masked pool top-k (Mode A resident-only routing).  Considers only experts e
+// with slot_map[e] >= 0, selects up to top_k highest probs (ties -> smaller id),
+// and renormalizes weights over their sum (floor renorm_floor).  slot_map is a
+// shared per-layer [n_experts] device map broadcast across all `tokens`.
+// If fewer than top_k experts are mapped, remaining slots reuse an already
+// selected expert with weight 0.0f.
+int si_hip_gfx906_moe_pool_topk_f32(
+    void * stream, const float * probs, const int32_t * slot_map,
+    int32_t * topk_ids, float * topk_weights,
+    int tokens, int n_experts, int top_k, float renorm_floor, int renorm);
+
 #ifdef __cplusplus
 }
 #endif

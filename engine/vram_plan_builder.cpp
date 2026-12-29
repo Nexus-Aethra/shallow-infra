@@ -195,7 +195,7 @@ bool buildVramBudgetPlan(const ModelSpec & spec, const VramPlanParams & params,
                (result.layout.attention_layers.size() +
                 (result.layout.mtp.enabled ? 1 : 0));
     // expert slot_maps (double buffered) + token assignment buffers.
-    const int assign_cap = std::max(1, spec.moe.top_k * 8);
+    const int assign_cap = std::max({1, spec.moe.top_k * 8, params.max_positions});
     for (const VramExpertLayerGeom & g : result.expert_layers) {
         control += 2 * static_cast<size_t>(spec.moe.n_experts) * sizeof(int32_t);
         control += 2 * static_cast<size_t>(assign_cap) *

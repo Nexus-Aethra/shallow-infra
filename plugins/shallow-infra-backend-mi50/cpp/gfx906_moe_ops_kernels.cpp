@@ -4,8 +4,83 @@
 
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace {
+__device__ __forceinline__ unsigned long long router_argmax_key(float v, int e) {
+    if (v == -INFINITY) return 0ULL;
+    return (static_cast<unsigned long long>(__float_as_uint(v)) << 32) |
+           static_cast<uint32_t>(0xFFFFFFFFu - static_cast<uint32_t>(e));
+}
+
+__global__ void __launch_bounds__(64) moe_router_topk_wave_kernel(
+    const float * __restrict__ logits, float * __restrict__ probs,
+    int32_t * __restrict__ topk_ids, float * __restrict__ topk_weights,
+    int n_experts, int top_k, float renorm_floor, int renorm) {
+    const int t = blockIdx.x;
+    const size_t off = static_cast<size_t>(t) * n_experts;
+    const float * lr = logits + off;
+    float * pr = probs + off;
+    int32_t * ids = topk_ids + static_cast<size_t>(t) * top_k;
+    float * wts = topk_weights + static_cast<size_t>(t) * top_k;
+    const int lane = threadIdx.x;
+
+    float mx = -INFINITY;
+    for (int e = lane; e < n_experts; e += 64) mx = fmaxf(mx, lr[e]);
+    #pragma unroll
+    for (int d = 32; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor(mx, d, 64));
+    float sum = 0.0f;
+    for (int e = lane; e < n_experts; e += 64) {
+        const float v = expf(lr[e] - mx);
+        pr[e] = v;
+        sum += v;
+    }
+    #pragma unroll
+    for (int d = 32; d > 0; d >>= 1) sum += __shfl_xor(sum, d, 64);
+    const float inv = 1.0f / sum;
+    const int e0 = lane, e1 = lane + 64, e2 = lane + 128, e3 = lane + 192;
+    float v0 = (e0 < n_experts) ? (pr[e0] * inv) : -INFINITY;
+    float v1 = (e1 < n_experts) ? (pr[e1] * inv) : -INFINITY;
+    float v2 = (e2 < n_experts) ? (pr[e2] * inv) : -INFINITY;
+    float v3 = (e3 < n_experts) ? (pr[e3] * inv) : -INFINITY;
+    if (e0 < n_experts) pr[e0] = v0;
+    if (e1 < n_experts) pr[e1] = v1;
+    if (e2 < n_experts) pr[e2] = v2;
+    if (e3 < n_experts) pr[e3] = v3;
+
+    double wsum = 0.0;
+    for (int k = 0; k < top_k; ++k) {
+        const float bv = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+        int be = INT32_MAX;
+        if (v3 == bv) be = e3;
+        if (v2 == bv && e2 < be) be = e2;
+        if (v1 == bv && e1 < be) be = e1;
+        if (v0 == bv && e0 < be) be = e0;
+        unsigned long long bestk = router_argmax_key(bv, be);
+        #pragma unroll
+        for (int d = 32; d > 0; d >>= 1) {
+            const unsigned long long o = __shfl_xor(bestk, d, 64);
+            if (o > bestk) bestk = o;
+        }
+        const int cid = static_cast<int>(0xFFFFFFFFu - static_cast<uint32_t>(bestk & 0xFFFFFFFFu));
+        const float cw = __uint_as_float(static_cast<uint32_t>(bestk >> 32));
+        if (cid == e0) v0 = -INFINITY;
+        if (cid == e1) v1 = -INFINITY;
+        if (cid == e2) v2 = -INFINITY;
+        if (cid == e3) v3 = -INFINITY;
+        if (lane == 0) {
+            ids[k] = cid;
+            wts[k] = cw;
+        }
+        wsum += static_cast<double>(cw);
+    }
+    if (renorm) {
+        const double d = wsum < static_cast<double>(renorm_floor) ? static_cast<double>(renorm_floor) : wsum;
+        const float denom = static_cast<float>(d);
+        for (int k = lane; k < top_k; k += 64) wts[k] /= denom;
+    }
+}
+
 
 __global__ void moe_softmax_f32_kernel(
     const float * __restrict__ logits, float * __restrict__ probs,
@@ -183,9 +258,19 @@ extern "C" int si_hip_gfx906_moe_router_softmax_topk_f32(
         n_experts <= 0 || top_k <= 0 || top_k > n_experts ||
         renorm_floor <= 0.0f) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    moe_router_softmax_topk_f32_kernel<<<tokens, w3::kBlockThreads, 0, s>>>(
-        logits, probs, topk_ids, topk_weights, n_experts, top_k, renorm_floor,
-        renorm);
+    static const bool wave_topk = [] {
+        const char * e = std::getenv("SI_FAST_TOPK");
+        return !(e && e[0] == '0');
+    }();
+    if (wave_topk && n_experts <= 256) {
+        moe_router_topk_wave_kernel<<<tokens, 64, 0, s>>>(
+            logits, probs, topk_ids, topk_weights, n_experts, top_k, renorm_floor,
+            renorm);
+    } else {
+        moe_router_softmax_topk_f32_kernel<<<tokens, w3::kBlockThreads, 0, s>>>(
+            logits, probs, topk_ids, topk_weights, n_experts, top_k, renorm_floor,
+            renorm);
+    }
     return launch_error(hipGetLastError());
 }
 

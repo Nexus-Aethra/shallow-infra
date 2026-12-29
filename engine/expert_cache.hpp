@@ -354,6 +354,18 @@ public:
     bool pollSlotMap(int layer);
     const std::vector<int32_t> & slotMapHost(int layer) const;
 
+    // ---- Mode A: resident-only masked top-k pool (SI_W5_MODE_A) ----
+    bool modeAEnabled();
+    // Non-blocking pool step: polls finished prefetch H2Ds into Ready, harvests
+    // finished async router-prob D2H ring entries (FIFO, never eventSync),
+    // enqueues a new async D2H ordered after compute stream, issues bounded
+    // EMA-guided H2D admissions into Free or low-score Ready slots (with
+    // computeMarker/eventWaitCopy overwrite protection), and rebuilds map_host
+    // to expose ONLY Ready slots.  Returns mapped Ready count via out param.
+    bool stepModeAPool(int layer, const float * probs_dev,
+                       int * ready_count_out = nullptr);
+    std::string modeAStatsJson();
+
     // ---- token routing assignments (n_tokens x top_k) ----
     // Host arrays are uploaded async; device arrays are D2D-copied from W3
     // router output (same layout).  weights are caller-normalized.
@@ -453,6 +465,31 @@ private:
         // this slot's events (avoids double-counting the idempotent re-arm).
         bool compute_wait_armed = false;
     };
+    struct ModeAState {
+        bool initialized = false;
+        bool ema_seeded = false;
+        float alpha = 0.25f;
+        float beta = 3.0f;
+        int loads_per_layer = 3;
+        int d2h_every = 2;
+        uint64_t prob_tick = 0;
+        std::vector<float> ema;
+        std::vector<uint8_t> res_flag;
+        LayerExpertPlan plan_sink;
+        static constexpr int kRingSlots = 4;
+        void * d2h_pin = nullptr;
+        bool d2h_pin_owned = false;
+        uint64_t ring_ev[kRingSlots] = {0, 0, 0, 0};
+        uint64_t ring_seq[kRingSlots] = {0, 0, 0, 0};
+        uint64_t next_ring_seq = 1;
+        uint64_t steps = 0;
+        uint64_t h2d_loads = 0;
+        uint64_t evictions = 0;
+        uint64_t d2h_skips = 0;
+        double ready_sum = 0.0;
+        double ms_poll=0, ms_harv=0, ms_d2h=0, ms_adm=0, ms_map=0, ms_issue=0;
+    };
+
     struct LayerPool {
         int layer = 0;
         std::vector<ESlot> slots;
@@ -467,7 +504,17 @@ private:
         int32_t * map_dev[2] = {nullptr, nullptr};
         uint64_t map_lease[2] = {0, 0};
         std::vector<int32_t> map_host;
-        void * map_stage_pin[2] = {nullptr, nullptr};  // posix_memalign'd registered H2D staging pages
+        void * map_stage_pin[2] = {nullptr, nullptr};
+        static constexpr int kSmRingN = 32;
+        int32_t * sm_ring_dev = nullptr;
+        uint64_t sm_ring_lease = 0;
+        void * sm_ring_pin = nullptr;
+        size_t sm_ring_stride = 0;
+        uint64_t sm_ring_ev[kSmRingN] = {0};
+        int sm_ring_idx = 0;
+        int sm_cur_idx = -1;
+        std::vector<int32_t> sm_ring_last;
+        bool sm_ring_valid = false;  // posix_memalign'd registered H2D staging pages
         size_t map_stage_pin_bytes = 0;
         std::vector<int32_t> map_uploaded[2];
         bool map_uploaded_valid[2] = {false, false};
@@ -482,6 +529,7 @@ private:
         uint64_t assign_event = 0;
 
         ExpertLayerStats stats;
+        ModeAState ma;
     };
 
     ExpertCacheConfig cfg_;
@@ -495,6 +543,8 @@ private:
 
     // W9-09 phase / forward-boundary state (main inference thread only).
     bool prefill_mode_ = false;
+    bool mode_a_cfg_read_ = false;
+    bool mode_a_enabled_ = false;
     bool phase_explicit_ = false; // set by setPrefillMode/noteForwardBoundary
     uint64_t forward_boundaries_ = 0;
     int first_layer_id_ = 0;
@@ -526,6 +576,7 @@ private:
     void issueExpertLoad(LayerPool & p, int expert, int slot, bool demand,
                          LayerExpertPlan & plan);
     void completeSlot(LayerPool & p, ESlot & s);
+    void cleanupModeA(LayerPool & p);
     // Complete the three matrix leases' pending LOADING tickets targetedly
     // (events must still be live/ready).  O(log N) per lease instead of a
     // whole-ledger broker sweep.

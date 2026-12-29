@@ -6,6 +6,8 @@
 #include "vram_pool_names.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace si {
@@ -140,6 +142,25 @@ void PageManager::destroyTableResources(PageTable & t) {
             t.bt_lease[b] = 0;
         }
     }
+    for (int r = 0; r < PageTable::kBtRingN; ++r) {
+        if (t.bt_ring_ev[r]) {
+            be_->eventSync(t.bt_ring_ev[r]);
+            be_->eventRelease(t.bt_ring_ev[r]);
+            t.bt_ring_ev[r] = 0;
+        }
+    }
+    if (t.bt_ring_dev) {
+        broker_.freeArena(t.bt_ring_dev, t.bt_ring_stride * static_cast<size_t>(PageTable::kBtRingN),
+                          t.bt_ring_lease, 0);
+        t.bt_ring_dev = nullptr;
+        t.bt_ring_lease = 0;
+    }
+    if (t.bt_ring_pin) {
+        be_->hostUnregister(t.bt_ring_pin);
+        std::free(t.bt_ring_pin);
+        t.bt_ring_pin = nullptr;
+    }
+    t.bt_cur_dev = nullptr;
     // Release every physical page still owned by this session.
     for (int p = 0; p < cfg_.active_pool_pages; ++p) {
         PhysPage & pp = phys_[p];
@@ -446,6 +467,59 @@ uint64_t PageManager::flushBlockTableAsync(int session_id) {
     PageTable * t = requireTable(session_id);
     if (!t) return 0;
     syncBlockTableHost(*t);
+    static const bool bt_ring_enabled = [] {
+        const char * e = std::getenv("SI_W5_BT_COMPUTE_RING");
+        return e && e[0] == '1';
+    }();
+    if (bt_ring_enabled) {
+        const size_t raw_bytes = static_cast<size_t>(t->max_logical_pages) * sizeof(int32_t);
+        const size_t stride = (raw_bytes + 4095u) & ~static_cast<size_t>(4095u);
+        if (stride > 0) {
+            if (!t->bt_ring_dev || !t->bt_ring_pin) {
+                const size_t slab = stride * static_cast<size_t>(PageTable::kBtRingN);
+                uint64_t lease = 0;
+                void * dptr = broker_.allocArena(vram_pool::kControl(), mem::Owner::PageManager,
+                                                 t->session_id, slab, &lease);
+                void * hptr = nullptr;
+                bool ok = (dptr != nullptr);
+                if (ok && posix_memalign(&hptr, 4096, slab) == 0 && hptr) {
+                    std::memset(hptr, 0, slab);
+                    if (be_->hostRegister(hptr, slab) != 0) { std::free(hptr); hptr = nullptr; ok = false; }
+                } else ok = false;
+                if (ok) {
+                    t->bt_ring_dev = static_cast<int32_t *>(dptr);
+                    t->bt_ring_lease = lease;
+                    t->bt_ring_pin = hptr;
+                    t->bt_ring_stride = stride;
+                } else {
+                    if (dptr) broker_.freeArena(dptr, slab, lease, 0);
+                    t->bt_ring_dev = nullptr; t->bt_ring_pin = nullptr;
+                }
+            }
+            if (t->bt_ring_dev && t->bt_ring_pin) {
+                const int r = t->bt_ring_idx;
+                t->bt_ring_idx = (r + 1) % PageTable::kBtRingN;
+                if (t->bt_ring_ev[r]) {
+                    if (!be_->eventReady(t->bt_ring_ev[r])) be_->eventSync(t->bt_ring_ev[r]);
+                    be_->eventRelease(t->bt_ring_ev[r]);
+                    t->bt_ring_ev[r] = 0;
+                }
+                const size_t elems = t->bt_ring_stride / sizeof(int32_t);
+                uint8_t * hp = static_cast<uint8_t *>(t->bt_ring_pin) + static_cast<size_t>(r) * t->bt_ring_stride;
+                std::memcpy(hp, t->bt_host.data(), raw_bytes);
+                const uint64_t ev = be_->h2dAsyncOnStream(
+                    t->bt_ring_dev + static_cast<size_t>(r) * elems, hp, raw_bytes,
+                    be_->computeStream());
+                if (ev) {
+                    t->bt_ring_ev[r] = ev;
+                    t->bt_cur_dev = t->bt_ring_dev + static_cast<size_t>(r) * elems;
+                    t->bt_dirty = false;
+                    stats_.block_table_uploads++;
+                    return ev;
+                }
+            }
+        }
+    }
     const int target = 1 - t->bt_active;
     // Never overwrite a buffer whose previous upload is still in flight.
     if (t->bt_event[target] != 0) {
@@ -459,13 +533,15 @@ uint64_t PageManager::flushBlockTableAsync(int session_id) {
     t->bt_event[target] = ev;
     t->bt_active = target;
     t->bt_dirty = false;
+    t->bt_cur_dev = nullptr;
     stats_.block_table_uploads++;
     return ev;
 }
 
 const int32_t * PageManager::blockTableDevice(int session_id) const {
     const PageTable * t = table(session_id);
-    return t ? t->bt_dev[t->bt_active] : nullptr;
+    if (!t) return nullptr;
+    return t->bt_cur_dev ? t->bt_cur_dev : t->bt_dev[t->bt_active];
 }
 
 uint64_t PageManager::blockTableEvent(int session_id) const {

@@ -11,6 +11,7 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <cstdint>
 #include <cstddef>
@@ -56,27 +57,9 @@ static_assert(sizeof(BlockQ5K) == 176, "unexpected Q5_K block size");
 static_assert(sizeof(BlockQ6K) == 210, "unexpected Q6_K block size");
 
 __device__ __forceinline__ float fp16_to_f32(uint16_t h) {
-    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
-    const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
-    union {
-        uint32_t u;
-        float f;
-    } bits{};
-    if (exp == 0) {
-        if (mant == 0) {
-            bits.u = sign;
-            return bits.f;
-        }
-        const float subnormal = static_cast<float>(mant) * 5.9604644775390625e-8f;
-        return sign ? -subnormal : subnormal;
-    }
-    if (exp == 31) {
-        bits.u = sign | 0x7F800000u | (mant << 13);
-        return bits.f;
-    }
-    bits.u = sign | ((exp + 112u) << 23) | (mant << 13);
-    return bits.f;
+    __half hv;
+    __builtin_memcpy(&hv, &h, sizeof(uint16_t));
+    return __half2float(hv);
 }
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {

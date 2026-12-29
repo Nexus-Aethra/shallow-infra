@@ -116,7 +116,7 @@ void ExpertCache::buildMoeArgs(int layer, int n_tokens, const float * x_dev,
     out.gate_slots = p->gate_dev;
     out.up_slots = p->up_dev;
     out.down_slots = p->down_dev;
-    out.slot_map = p->map_dev[p->map_active];
+    out.slot_map = slotMapDevice(layer);
     out.token_experts = p->tok_exp_dev;
     out.token_weights = p->tok_w_dev;
     out.w_type = p->host.valid() ? p->host.gate_type : cfg_.w_type;

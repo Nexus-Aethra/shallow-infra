@@ -72,6 +72,11 @@ public:
     // Async copies; 0 on failure.  src_host must stay valid until the returned
     // event completes (gpu.hpp contract).
     virtual uint64_t h2dAsync(void * dst_dev, const void * src_host, size_t nbytes) = 0;
+    // H2D on an explicit stream (default: existing h2dAsync on canonical copy stream).
+    virtual uint64_t h2dAsyncOnStream(void * dst_dev, const void * src_host,
+                                      size_t nbytes, void * stream) {
+        (void)stream; return h2dAsync(dst_dev, src_host, nbytes);
+    }
     // Concurrent batch H2D when the backend supports it (default: sequential
     // h2dAsync).  On failure every event created by this call is released and
     // out_events is zeroed (caller must not release partially-filled entries).
@@ -99,6 +104,7 @@ public:
         return true;
     }
     virtual uint64_t d2hAsync(void * dst_host, const void * src_dev, size_t nbytes) = 0;
+    virtual uint64_t d2hAsyncOnStream(void * dst_host, const void * src_dev, size_t nbytes, void * stream) { (void)stream; return d2hAsync(dst_host, src_dev, nbytes); }
     virtual uint64_t d2dAsync(void * dst_dev, const void * src_dev, size_t nbytes) = 0;
 
     // Events.

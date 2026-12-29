@@ -325,6 +325,7 @@ bool qsa_dump_on () const ;
     void * moe_x_dev = nullptr;
 
     void * moe_out_dev = nullptr;
+    uint64_t moe_mode_a_seq = 0;
 
     bool w4_sources_configured = false;
 
@@ -344,6 +345,10 @@ bool qsa_dump_on () const ;
     size_t route_dl_pin_raw_bytes = 0;
     void * route_dl_pin_range = nullptr;
     bool route_dl_pin_owned = false;
+    void * boundary_pin_raw = nullptr;
+    size_t boundary_pin_raw_bytes = 0;
+    void * boundary_pin_range = nullptr;
+    bool boundary_pin_owned = false;
 
     double perf_ple_ms = 0, perf_head_ms = 0;
 
@@ -668,6 +673,9 @@ std::vector<float> moe_forward (const LayerW & L, int il,
                                       const float * x_override = nullptr,
                                       float ** out_dev = nullptr,
                                       bool defer_end_step = false) ;
+std::vector<float> moe_forward_mode_a (const LayerW & L, int il,
+                                      const float * x_dev, float ** out_dev,
+                                      bool defer_end_step) ;
 
 
 const std::vector<float> & forward (int token_id) ;

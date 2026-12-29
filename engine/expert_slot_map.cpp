@@ -20,6 +20,63 @@ namespace si {
 uint64_t ExpertCache::flushSlotMapAsync(int layer) {
     LayerPool * p = pool(layer);
     if (!p) return 0;
+    static const bool sm_ring_enabled = [] {
+        const char * e = std::getenv("SI_W5_SM_COMPUTE_RING");
+        return (e && e[0] == '1');
+    }();
+    if (sm_ring_enabled && modeAEnabled()) {
+        const size_t raw_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
+        const size_t stride = (raw_bytes + 4095u) & ~static_cast<size_t>(4095u);
+        if (stride > 0) {
+            if (!p->sm_ring_dev || !p->sm_ring_pin) {
+                const size_t slab = stride * static_cast<size_t>(LayerPool::kSmRingN);
+                uint64_t lease = 0;
+                void * dptr = broker_.allocArena(vram_pool::kControl(), mem::Owner::ExpertCache,
+                                                 static_cast<uint32_t>(p->layer), slab, &lease);
+                void * hptr = nullptr;
+                bool ok = (dptr != nullptr);
+                if (ok && posix_memalign(&hptr, 4096, slab) == 0 && hptr) {
+                    std::memset(hptr, 0, slab);
+                    if (be_->hostRegister(hptr, slab) != 0) { std::free(hptr); hptr = nullptr; ok = false; }
+                } else ok = false;
+                if (ok) {
+                    p->sm_ring_dev = static_cast<int32_t *>(dptr);
+                    p->sm_ring_lease = lease;
+                    p->sm_ring_pin = hptr;
+                    p->sm_ring_stride = stride;
+                } else {
+                    if (dptr) broker_.freeArena(dptr, slab, lease, 0);
+                    p->sm_ring_dev = nullptr; p->sm_ring_pin = nullptr;
+                }
+            }
+            if (p->sm_ring_dev && p->sm_ring_pin) {
+                const int r = p->sm_ring_idx;
+                p->sm_ring_idx = (r + 1) % LayerPool::kSmRingN;
+                if (p->sm_ring_ev[r]) {
+                    if (!be_->eventReady(p->sm_ring_ev[r])) be_->eventSync(p->sm_ring_ev[r]);
+                    be_->eventRelease(p->sm_ring_ev[r]);
+                    p->sm_ring_ev[r] = 0;
+                }
+                const size_t elems = p->sm_ring_stride / sizeof(int32_t);
+                uint8_t * hp = static_cast<uint8_t *>(p->sm_ring_pin) + static_cast<size_t>(r) * p->sm_ring_stride;
+                std::memcpy(hp, p->map_host.data(), raw_bytes);
+                const uint64_t ev = be_->h2dAsyncOnStream(
+                    p->sm_ring_dev + static_cast<size_t>(r) * elems, hp, raw_bytes,
+                    be_->computeStream());
+                if (ev) {
+                    p->sm_ring_ev[r] = ev;
+                    p->sm_cur_idx = r;
+                    const int cur = p->map_active;
+                    p->sm_ring_last = p->map_host;
+                    p->sm_ring_valid = true;
+                    p->map_uploaded_valid[cur] = false;
+                    ++p->stats.slot_map_uploads;
+                    return ev;
+                }
+            }
+        }
+    }
+    p->sm_cur_idx = -1;  // legacy double-buffer upload becomes authoritative
     const int target = 1 - p->map_active;
     if (p->map_event[target] != 0) {
         if (!be_->eventReady(p->map_event[target])) {
@@ -105,7 +162,10 @@ uint64_t ExpertCache::slotMapBufferEvent(int layer, int buffer) const {
 
 const int32_t * ExpertCache::slotMapDevice(int layer) const {
     const LayerPool * p = pool(layer);
-    return p ? p->map_dev[p->map_active] : nullptr;
+    if (!p) return nullptr;
+    if (p->sm_ring_dev && p->sm_cur_idx >= 0)
+        return p->sm_ring_dev + static_cast<size_t>(p->sm_cur_idx) * (p->sm_ring_stride / sizeof(int32_t));
+    return p->map_dev[p->map_active];
 }
 uint64_t ExpertCache::slotMapEvent(int layer) const {
     const LayerPool * p = pool(layer);
@@ -114,6 +174,9 @@ uint64_t ExpertCache::slotMapEvent(int layer) const {
 uint64_t ExpertCache::flushSlotMapIfUnchanged(int layer) {
     LayerPool * p = pool(layer);
     if (!p) return 0;
+    if (p->sm_ring_dev && p->sm_cur_idx >= 0 && p->sm_ring_valid && p->map_host == p->sm_ring_last) {
+        return 0;  // already uploaded to compute stream; same-stream FIFO ordered
+    }
     const int cur = p->map_active;
     if (p->map_uploaded_valid[cur] && p->map_host == p->map_uploaded[cur]) {
         // Active device buffer already holds identical content; compute stream

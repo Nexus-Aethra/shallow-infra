@@ -19,6 +19,8 @@
 #include "gfx906_memory_abi.h"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cstdlib>
 
 #include <cstdint>
 #include <cstdio>
@@ -46,6 +48,74 @@ __global__ void __launch_bounds__(kThreads) qgemv_kernel(
     float sum = dot_quant_row<Kind>(wrow, x, cols, lane);
     sum = warp_allreduce_sum(sum);
     if (lane == 0) y[row] = sum;
+}
+
+// Coalesced Q8_0 decode GEMV: LPR lanes per row, SUBS lanes cooperating on each
+// 32-value Q8_0 block so adjacent lanes read contiguous float4 of x.  Operates
+// directly on the original packed 34-byte BlockQ8_0 rows (no weight repack).
+__device__ __forceinline__ float q8_hw_scale(uint16_t h) {
+    __half hv;
+    __builtin_memcpy(&hv, &h, 2);
+    return __half2float(hv);
+}
+
+template <int LPR, int SUBS>
+__global__ void __launch_bounds__(kThreads) qgemv_q8_fast_kernel(
+    const uint8_t * __restrict__ weights,
+    const float * __restrict__ x,
+    float * __restrict__ y,
+    int rows,
+    int cols,
+    size_t row_bytes) {
+    const int groups_per_block = kThreads / LPR;
+    const int row = static_cast<int>(blockIdx.x) * groups_per_block +
+                    static_cast<int>(threadIdx.x) / LPR;
+    const int gl = static_cast<int>(threadIdx.x) % LPR;
+    const int bi = gl / SUBS;
+    const int si = gl % SUBS;
+    constexpr int kSlice = 32 / SUBS;
+    if (row >= rows) return;
+    const uint8_t * wrow = weights + static_cast<size_t>(row) * row_bytes;
+    const int nblocks = cols >> 5;
+    const int bstep = LPR / SUBS;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    int it = 0;
+    for (int b0 = 0; b0 < nblocks; b0 += bstep, ++it) {
+        const int b = b0 + bi;
+        if (b < nblocks) {
+            const uint8_t * blk = wrow + static_cast<size_t>(b) * 34;
+            const float d = q8_hw_scale(*reinterpret_cast<const uint16_t *>(blk));
+            const uint8_t * qp = blk + 2 + si * kSlice;
+            const int col0 = b * 32 + si * kSlice;
+            float part = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < kSlice / 4; ++k) {
+                const uint32_t pk =
+                    static_cast<uint32_t>(*reinterpret_cast<const uint16_t *>(qp + k * 4)) |
+                    (static_cast<uint32_t>(*reinterpret_cast<const uint16_t *>(qp + k * 4 + 2)) << 16);
+                const float4 xv = *reinterpret_cast<const float4 *>(x + col0 + k * 4);
+                part += static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * xv.x +
+                        static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * xv.y +
+                        static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * xv.z +
+                        static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * xv.w;
+            }
+            if (it & 1) acc1 += d * part; else acc0 += d * part;
+        }
+    }
+    float acc = acc0 + acc1;
+    #pragma unroll
+    for (int off = LPR / 2; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 64);
+    if (gl == 0) y[row] = acc;
+}
+
+template <int LPR, int SUBS>
+inline void launch_q8_variant(hipStream_t stream, int blocks_rows,
+                              const uint8_t * wb, const float * x, float * y,
+                              int rows, int cols, size_t row_bytes) {
+    const int gpb = kThreads / LPR;
+    const int blocks = (rows + gpb - 1) / gpb;
+    (void)blocks_rows;
+    qgemv_q8_fast_kernel<LPR, SUBS><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -91,9 +161,27 @@ inline int launch_gemv_on(
     const int blocks = (rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
     const uint8_t * wb = static_cast<const uint8_t *>(w);
     switch (kind) {
-        case 0:
-            qgemv_kernel<0><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
+        case 0: {
+            static const bool q8_fast = [] {
+                const char * e = std::getenv("SI_Q8_FAST_GEMV");
+                return !(e && e[0] == '0');
+            }();
+            if (q8_fast && (cols & 31) == 0) {
+                // Pure shape-driven tile selection (no model constants):
+                if (cols <= 512) {
+                    launch_q8_variant<8, 8>(stream, blocks, wb, x, y, rows, cols, row_bytes);
+                } else if (cols >= 6144) {
+                    launch_q8_variant<64, 4>(stream, blocks, wb, x, y, rows, cols, row_bytes);
+                } else if (cols <= 2560) {
+                    launch_q8_variant<64, 8>(stream, blocks, wb, x, y, rows, cols, row_bytes);
+                } else {
+                    launch_q8_variant<32, 8>(stream, blocks, wb, x, y, rows, cols, row_bytes);
+                }
+            } else {
+                qgemv_kernel<0><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
+            }
             break;
+        }
         case 1:
             qgemv_kernel<1><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
             break;

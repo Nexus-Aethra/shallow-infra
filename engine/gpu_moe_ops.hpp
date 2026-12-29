@@ -81,4 +81,10 @@ bool gpu_moe_shared_expert_f32(GpuHandle * h, const float * x,
                                float * shared_down, float * shared_gate,
                                float * out);
 
+// Mode A pool-masked top-k over device router probs and device slot_map.
+bool gpu_moe_pool_topk_f32(GpuHandle * h, const float * probs,
+                           const int32_t * slot_map, int32_t * out_ids,
+                           float * out_weights, int tokens, int n_experts,
+                           int top_k, float renorm_floor, bool renorm);
+
 }  // namespace si

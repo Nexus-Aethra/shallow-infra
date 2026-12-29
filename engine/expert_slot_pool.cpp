@@ -117,6 +117,16 @@ void ExpertCache::applyEnvPolicy() {
 }
 
 ExpertCache::~ExpertCache() {
+    if (std::getenv("SI_PERF_BREAKDOWN")) {
+        double p0=0,p1=0,p2=0,p3=0,p4=0,iss=0, st=0;
+        for (const auto & kv : pools_) {
+            const ModeAState & m = kv.second->ma;
+            p0+=m.ms_poll; p1+=m.ms_harv; p2+=m.ms_d2h; p3+=m.ms_adm; p4+=m.ms_map; iss+=m.ms_issue; st+=m.steps;
+        }
+        const double tok = pools_.empty() ? 1.0 : st / double(pools_.size());
+        std::fprintf(stderr, "[ma_perf] tok_layers=%.0f poll=%.2f harv=%.2f d2h=%.2f adm=%.2f (issue=%.2f) map=%.2f per_tok_ms\n",
+                     st, p0/tok, p1/tok, p2/tok, p3/tok, iss/tok, p4/tok);
+    }
     // W9-03/P3 teardown guard: fence 0 lease releases below require BOTH streams
     // to be idle.  This is teardown-only (never on the token hot path), so the
     // blocking sync is acceptable; a failure is logged because a destructor
@@ -176,6 +186,20 @@ ExpertCache::~ExpertCache() {
 
     // Release pinned host page ranges after all GPU copies are drained.
     for (auto & kv : pools_) {
+        cleanupModeA(*kv.second);
+        LayerPool & sm_p = *kv.second;
+        for (int r = 0; r < LayerPool::kSmRingN; ++r) {
+            if (sm_p.sm_ring_ev[r]) { be_->eventSync(sm_p.sm_ring_ev[r]); be_->eventRelease(sm_p.sm_ring_ev[r]); sm_p.sm_ring_ev[r] = 0; }
+        }
+        if (sm_p.sm_ring_dev) {
+            broker_.freeArena(sm_p.sm_ring_dev, sm_p.sm_ring_stride * static_cast<size_t>(LayerPool::kSmRingN), sm_p.sm_ring_lease, 0);
+            sm_p.sm_ring_dev = nullptr; sm_p.sm_ring_lease = 0;
+        }
+        if (sm_p.sm_ring_pin) {
+            be_->hostUnregister(sm_p.sm_ring_pin);
+            std::free(sm_p.sm_ring_pin);
+            sm_p.sm_ring_pin = nullptr;
+        }
         for (void * pr : kv.second->pin_ranges) be_->hostUnregister(pr);
         kv.second->pin_ranges.clear();
         for (int b = 0; b < 2; ++b) {

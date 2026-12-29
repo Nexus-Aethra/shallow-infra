@@ -103,6 +103,9 @@ public:
     uint64_t h2dAsync(void * dst, const void * src, size_t n) override {
         return gpu_h2d_async(h_, dst, src, n);
     }
+    uint64_t h2dAsyncOnStream(void * dst, const void * src, size_t n, void * stream) override {
+        return gpu_h2d_async_on(h_, dst, src, n, stream);
+    }
     int hostRegister(void * host_ptr, size_t bytes) override {
         return gpu_host_register(host_ptr, bytes);
     }
@@ -115,6 +118,9 @@ public:
     }
     uint64_t d2hAsync(void * dst, const void * src, size_t n) override {
         return gpu_d2h_async(h_, dst, src, n);
+    }
+    uint64_t d2hAsyncOnStream(void * dst, const void * src, size_t n, void * stream) override {
+        return gpu_d2h_async(h_, dst, src, n, stream);
     }
     uint64_t d2dAsync(void * dst, const void * src, size_t n) override {
         return gpu_d2d_async(h_, dst, src, n);

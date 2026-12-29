@@ -1,4 +1,6 @@
 #include "qwen4_impl.hpp"
+#include "gpu.hpp"
+#include "gpu_moe_ops.hpp"
 #include <cstring>
 #include <cstdlib>
 
@@ -233,6 +235,91 @@ namespace si {
         return out_dev;
     }
 
+    // Mode A: device-resident masked pool routing.  Router probs stay on GPU,
+    // slot_map only exposes Ready experts, background EMA pool step never
+    // blocks host, and pool top-8 writes directly into cache assignment buffers.
+    std::vector<float> Qwen4Engine::Impl::moe_forward_mode_a(
+            const LayerW & L, int il, const float * x_dev, float ** out_dev,
+            bool defer_end_step) {
+        const int hidden = cfg.hidden;
+        const int n_exp = cfg.n_experts;
+        const int topk = cfg.n_experts_used;
+        if (!x_dev || !runtime_ || !chain || !runtime_->experts())
+            throw std::runtime_error("Mode A MoE requires device input and runtime");
+        ensure_moe_scratch();
+        auto * cache = runtime_->experts();
+
+        float * logits = chain->resident(kSlotMoeLogits, (size_t)n_exp);
+        float * probs = chain->resident(kSlotMoeProbs, (size_t)n_exp);
+        int32_t * ids = reinterpret_cast<int32_t *>(
+            chain->resident(kSlotMoeIds, (size_t)topk));
+        float * weights = chain->resident(kSlotMoeWeights, (size_t)topk);
+        if (!logits || !probs || !ids || !weights)
+            throw std::runtime_error("Mode A router scratch allocation failed");
+        const Tensor & rw = *L.moe.router;
+        auto tp = std::chrono::steady_clock::now();
+        if (!gpu_moe_router_f32(gpu, x_dev, device_tensor(rw),
+                                static_cast<int>(rw.type), 1, cfg.hidden, n_exp,
+                                logits, probs, ids, weights, topk,
+                                6.103515625e-5f, true))
+            throw std::runtime_error("Mode A router failed");
+        perf_moe_route_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tp).count();
+        ++chain->counters().w3_vec_ops;
+
+        auto tp_sh0 = std::chrono::steady_clock::now();
+        float * sh_tmp = chain->resident(kSlotMoeSharedOvOut, (size_t)hidden);
+        if (!sh_tmp || !gpu_fill_zero_f32(gpu, sh_tmp, hidden))
+            throw std::runtime_error("Mode A shared overlap buffer init failed");
+        float * sh_keep = nullptr;
+        (void)run_w3_shared_expert(L, sh_tmp, x_dev, true, &sh_keep);
+        int ready_n = 0;
+        if (!cache->stepModeAPool(il, probs, &ready_n))
+            throw std::runtime_error("Mode A pool step failed");
+        const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
+        // Pure compute-stream dependency (hipStreamWaitEvent): no host block.
+        if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
+            throw std::runtime_error("Mode A slot_map stream wait failed");
+
+        const int32_t * map_dev = cache->slotMapDevice(il);
+        int32_t * tok_exp = const_cast<int32_t *>(cache->tokenExpertsDevice(il));
+        float * tok_w = const_cast<float *>(cache->tokenWeightsDevice(il));
+        if (!map_dev || !tok_exp || !tok_w)
+            throw std::runtime_error("Mode A assignment/map device ptr unavailable");
+        if (!gpu_moe_pool_topk_f32(gpu, probs, map_dev, tok_exp, tok_w,
+                                   1, n_exp, topk, 6.103515625e-5f, true))
+            throw std::runtime_error("Mode A pool top-k launch failed");
+
+        float * routed_dev = static_cast<float *>(moe_out_dev);
+        GpuMoeGroupedArgs args;
+        cache->buildMoeArgs(il, 1, x_dev, routed_dev, args);
+        if (!gpu_moe_grouped(gpu, args))
+            throw std::runtime_error("Mode A gpu_moe_grouped launch failed");
+        ++chain->counters().w4_expert_launches;
+        perf_moe_routed_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tp).count();
+
+        if (!gpu_residual_add_f32(gpu, routed_dev, routed_dev, sh_tmp,
+                                  static_cast<int>(hidden)))
+            throw std::runtime_error("Mode A shared combine failed");
+        perf_moe_shared_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tp_sh0).count();
+        if (!defer_end_step) cache->endStep();
+        if (out_dev) {
+            *out_dev = routed_dev;
+            return {};
+        }
+        std::vector<float> out((size_t)hidden);
+        const GpuDownload req = {out.data(), routed_dev,
+                                 static_cast<size_t>(hidden) * sizeof(float)};
+        if (!chain->downloadSync(&req, 1))
+            throw std::runtime_error("Mode A routed output download failed");
+        return out;
+    }
+
     std::vector<float> Qwen4Engine::Impl::moe_forward(const LayerW & L, int il,
                                                        const float * x_override,
                                                        float ** out_dev,
@@ -264,6 +351,15 @@ namespace si {
                                         (size_t)cfg.hidden);
             }
             if (!x_dev) throw std::runtime_error("W3 MoE activation slot unavailable");
+            if (il == 0) ++moe_mode_a_seq;
+            static const int mode_a_warmup = [] {
+                const char * e = std::getenv("SI_W5_MODE_A_WARMUP");
+                return e ? std::max(1, std::atoi(e)) : 16;
+            }();
+            if (runtime_->experts()->modeAEnabled() &&
+                moe_mode_a_seq > static_cast<uint64_t>(mode_a_warmup)) {
+                return moe_forward_mode_a(L, il, x_dev, out_dev, defer_end_step);
+            }
             static const bool overlap_shared = [] {
                 const char * e = std::getenv("SI_W5_MOE_OVERLAP_SHARED");
                 return !(e && e[0] == '0');
