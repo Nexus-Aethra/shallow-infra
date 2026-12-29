@@ -553,3 +553,35 @@
     下一步独立 PR 做 targeted lease completion / poll 去重，并评估 dev_act 下
     `poll_dedup_global` 与 async-demand 默认化。
 - 报告：`docs/reports/PERF_MOE_KERNEL_20261229.md`。
+
+## D-031（2026-12-29）：ExpertCache targeted lease completion + trunk poll dedup
+
+- 问题：PR #27 host trace 显示 GPU kernel 已不是端到端主瓶颈；800 次 MoE 调用
+  poll=1105.7ms / plan=2647.6ms。`VramLeaseBroker::poll()` 每次全量扫约 1.2 万
+  lease（poll_transitions+poll_reap 两遍，单次 0.4~0.5ms），而 `completeSlot`
+  （每 prefetch slot 一次）、legacy demand `issueExpertLoad`（每 demand load 一次）
+  和 `ExpertCache::poll(layer)`（40 层/forward）都在反复调用。此外 `completeSlot`
+  原先先 eventRelease 再 poll，事件已删导致 eventReady=false，slot 的 3 个 LOADING
+  ticket 可能滞留 pending。
+- 改动：
+  - `VramManager::poll_transition(lease_id, event_ready)`：仅完成该 lease 的 pending
+    migration ticket，O(log N)；原 `poll_transitions` 不变。`VramLeaseBroker::pollLease`
+    转发并复用 backend eventReady。
+  - `ExpertCache::completeSlotLeases`：对 gate/up/down 三个 lease 逐一 targeted 完成。
+    `completeSlot` 改为先 targeted 完成再释放事件；legacy demand `issueExpertLoad`
+    与 `planLayer` pin-drain 分支改为 sync → targeted 完成 → release，去掉全量 poll。
+    `drainDemandLoads` 保留每 token 一次全局 sweep（batch_poll_calls 语义不变）。
+  - `EngineRuntime` 创建 trunk ExpertCache 时对多 MoE 层开启 `poll_dedup_global=true`
+    （40→1 次全量 sweep/forward）；单层 MTP 私有 cache 不开启。
+  - `memory/tests/test_vram_residency.cpp` 增加 targeted 路径用例。
+- 验证（wpp，flock 串行）：
+  - `test_vram_residency` OK (60 checks)；`run_w4_tests.sh` 全过，
+    `test_w7_expert_sync` OK (802 checks)；memory shared/static + 插件栈重建 RC=0。
+  - harness 16 tokens 同锁 A/B：baseline cf2cea2 457.362ms/token；本改动默认
+    372.074 / 372.811ms/token（中位 372.4，-18.6%，1.23×）；ids/text 逐字一致，
+    host_syncs 5789 不变，layer_poll_calls 800 不变，global_poll_calls 800→20，
+    global_poll_ns 432.27ms→14.82ms（-417ms/20tok），demand/prefetch/prediction/evict
+    计数逐项不变。
+  - 可选：SI_W5_EXPERT_POLL_DEDUP=1 374.9ms；SI_W5_EXPERT_ASYNC_DEMAND=1 406.2ms
+    （+dedup 372.4ms），未优于默认 legacy，维持关闭。
+- 报告：`docs/reports/PERF_EXPERT_POLL_TARGETED_20261229.md`。

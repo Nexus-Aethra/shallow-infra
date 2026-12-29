@@ -638,6 +638,23 @@ size_t VramManager::poll_transitions(const std::function<bool(uint64_t)> & event
     return completed;
 }
 
+bool VramManager::poll_transition(uint64_t lease_id,
+                                  const std::function<bool(uint64_t)> & event_ready) {
+    if (!impl_->initialized) return false;
+    auto it = impl_->leases.find(lease_id);
+    if (it == impl_->leases.end()) return false;
+    LeaseRec & rec = it->second;
+    if (!rec.live || !rec.has_pending) return false;
+    const bool ready = (!event_ready) || (rec.pending_event == 0) || event_ready(rec.pending_event);
+    if (!ready) return false;
+    const bool was_spilling = (rec.info.state == ResidencyState::Spilling);
+    rec.info.state = rec.pending_target;
+    rec.has_pending = false;
+    rec.pending_event = 0;
+    if (was_spilling) rec.info.dirty = false; // writeback completed
+    return true;
+}
+
 uint64_t VramManager::commit_speculative(uint64_t lease_id) {
     auto it = impl_->leases.find(lease_id);
     if (it == impl_->leases.end() || !it->second.live) return 0;

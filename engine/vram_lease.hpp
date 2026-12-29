@@ -86,6 +86,11 @@ public:
     // items completed/reaped.
     size_t poll();
 
+    // Targeted boundary completion for one lease: completes its pending
+    // LOADING/SPILLING ticket if the bound copy-stream event is ready.  Avoids
+    // the full ledger scan of poll() on per-slot completion paths.
+    bool pollLease(uint64_t lease_id);
+
     // True when the lease has been fully reaped (lease_info gone).
     bool leaseReaped(uint64_t lease_id) const;
 

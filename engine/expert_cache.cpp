@@ -231,10 +231,10 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
                 for (uint64_t ev : s.events) {
                     be_->eventSync(ev);
                     ++p->stats.demand_pin_drain_syncs;
-                    be_->eventRelease(ev);
                 }
+                completeSlotLeases(s);
+                for (uint64_t ev : s.events) be_->eventRelease(ev);
                 s.events.clear();
-                broker_.poll();
                 const uint64_t drain_ns = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - drain_t0).count());

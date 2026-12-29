@@ -110,16 +110,17 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
     s.compute_wait_armed = false;
     if (demand) {
         // Legacy synchronous demand path (default; A2 async path returns above).
-        // D async/v1 milestone timing: host-blocked eventSync + broker poll.
+        // D async/v1 milestone timing: host-blocked eventSync + targeted lease
+        // completion (events stay live until the per-slot transitions finish).
         const bool steady = inSteadyState();
         const auto wait_t0 = std::chrono::steady_clock::now();
         for (uint64_t ev : s.events) {
             be_->eventSync(ev);
             ++p.stats.demand_blocking_syncs;
-            be_->eventRelease(ev);
         }
+        completeSlotLeases(s); // finish LOADING -> Ready transitions
+        for (uint64_t ev : s.events) be_->eventRelease(ev);
         s.events.clear();
-        broker_.poll(); // finish LOADING -> Ready transitions
         const uint64_t wait_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - wait_t0).count());
@@ -138,11 +139,21 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
     }
 }
 
+void ExpertCache::completeSlotLeases(ESlot & s) {
+    if (!broker_.vram()) return;
+    broker_.pollLease(s.lease_gate);
+    broker_.pollLease(s.lease_up);
+    broker_.pollLease(s.lease_down);
+}
+
 void ExpertCache::completeSlot(LayerPool & p, ESlot & s) {
     if (s.state != ExpertSlotState::Loading) return;
+    // Targeted per-slot lease completion while the copy events are still live;
+    // releasing them first would make eventReady() return false and leave the
+    // LOADING tickets pending.
+    completeSlotLeases(s);
     for (uint64_t ev : s.events) be_->eventRelease(ev);
     s.events.clear();
-    if (broker_.vram()) broker_.poll(); // LOADING -> Ready
     s.state = ExpertSlotState::Ready;
     (void)p;
 }
@@ -173,9 +184,10 @@ bool ExpertCache::poll(int layer) {
     // W9-02: the global broker sweep is idempotent housekeeping (lease
     // transitions/reap).  Legacy behavior sweeps on every per-layer poll;
     // SI_W5_EXPERT_POLL_DEDUP=1 / cfg.poll_dedup_global collapses the 40
-    // sweeps/forward to the first poll of each forward.  Completion-driven
-    // broker_.poll() calls in completeSlot()/issueExpertLoad() are unchanged,
-    // so event/lease reaping for finished copies is unaffected.
+    // sweeps/forward to the first poll of each forward.  Per-slot LOADING
+    // completion is handled targetedly by completeSlotLeases() followed by
+    // completeSlot()'s own broker_.pollLease() calls, so event/lease handling
+    // for finished copies no longer depends on this sweep.
     bool do_global = true;
     if (cfg_.poll_dedup_global) {
         do_global = !global_poll_done_this_forward_;
