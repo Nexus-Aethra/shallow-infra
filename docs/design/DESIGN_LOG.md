@@ -607,3 +607,30 @@
   - 门限扫描：0.005 与旧默认相同（201.7ms）；0.01 142.3ms（85 loads）；
     0.02 136.0ms（0 loads）；5/256≈0.01953 与 0.02 一致。
 - 报告：`docs/reports/PERF_PREFETCH_CONFIDENCE_GATE_20261229.md`。
+
+## D-033（2026-12-29）：并行 H2D 拷贝工作池（expert gate/up/down batch）
+
+- 问题：main `6aa539d` 137.055 ms/generated-token（elapsed 2192.88ms/16tok，
+  20 forward ≈109.6ms/forward）。trace：MoE host 1905.5ms/20tok，planLayer
+  1271.3ms，demand_load 1240.6ms，issueExpertLoad 的 3 次 pageable
+  hipMemcpyAsync 合计 1165.7ms（1961 专家 ×3 = 5883 次 ≈198µs/次）。
+  单线程 pageable 640KB 阻塞 host 152µs（4.27GB/s）；多线程各自 stream 实测
+  2 线程 7.42GB/s、4 线程 11.42GB/s（2.67×）。
+- 改动：
+  - `gpu_hpp/gpu_hip` 新增 `gpu_h2d_async_batch`（count<=8）：惰性 3-worker
+    copy pool（`SI_H2D_COPY_WORKERS` 1..8），每 worker 独立非阻塞 HIP stream；
+    worker 执行 `hipMemcpyAsync` + 自有 stream 上 `hipEventRecord`；batch 只等
+    提交完成不等 GPU 完成，事件契约不变；每次 batch 前在 copy_stream 上
+    record 持久 `copy_fence_ev`，worker 先 `stream_wait_event` 保证 FIFO-after
+    evictSlot compute-fence 等依赖；`gpu_destroy` 先停/join worker、sync 并
+    销毁 worker streams；池不可用回退顺序路径；失败清理已建事件。
+  - `ICopyBackend::h2dAsyncBatch` 默认顺序回退，`GpuCopyBackend` 覆盖。
+  - `issueExpertLoad` gate/up/down 一次批提交（事件/beginLoad/task/统计不变）。
+- 验证（wpp，flock）：插件栈重建 RC=0；`run_w4_tests.sh` ALL PASSED
+  （test_w7_expert_sync OK 802 checks）；W5_STATS_OK/W7_SYNC_OK；harness
+  A/B 16 generated tokens：main `6aa539d` 137.055ms → 本改动
+  109.723/110.357ms（-19.7%，1.25×），ids/text 逐字一致，
+  demand_loads=1961/prefetch=0/evictions=0、h2d_bytes_decode=4,098,555,904、
+  host_syncs=7205 全部与 main 一致；`SI_W5_EXPERT_ASYNC_DEMAND=1` 109.747ms、
+  host_syncs=1322，与默认等价，保持默认关闭。
+- 报告：`docs/reports/PERF_H2D_COPY_BATCH_20261229.md`。

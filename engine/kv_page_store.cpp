@@ -103,6 +103,10 @@ public:
     uint64_t h2dAsync(void * dst, const void * src, size_t n) override {
         return gpu_h2d_async(h_, dst, src, n);
     }
+    bool h2dAsyncBatch(int count, void * const * dst, const void * const * src,
+                       const size_t * nbytes, uint64_t * out) override {
+        return gpu_h2d_async_batch(h_, count, dst, src, nbytes, out);
+    }
     uint64_t d2hAsync(void * dst, const void * src, size_t n) override {
         return gpu_d2h_async(h_, dst, src, n);
     }

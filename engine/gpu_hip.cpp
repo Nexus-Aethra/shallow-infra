@@ -29,10 +29,14 @@
 #include "gfx906_moe_grouped_abi.h"
 #include "gfx906_memory_abi.h"
 
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -65,6 +69,24 @@ int gpu_sync_reason_current() {
 struct LeaseRef {
     uint64_t id = 0;
     size_t bytes = 0;
+};
+
+// State for one concurrent H2D batch; stack-owned by gpu_h2d_async_batch and
+// kept alive until every queued job has finished its submission.
+struct CopyBatch {
+    std::mutex m;
+    std::condition_variable cv;
+    int pending = 0;
+    bool ok[8] = {};
+};
+
+struct CopyJob {
+    void * dst = nullptr;
+    const void * src = nullptr;
+    size_t nbytes = 0;
+    void * ev = nullptr;
+    int idx = 0;
+    CopyBatch * batch = nullptr;
 };
 
 struct GpuHandle {
@@ -100,6 +122,31 @@ struct GpuHandle {
     uint64_t events_reused_total = 0;
     // W7-01: host_syncs split by GpuSyncReason (index matches enum).
     uint64_t reason_syncs[GPU_SYNC_REASON_COUNT] = {};
+
+    // Dedicated H2D copy-worker pool (lazily created on the first batch H2D).
+    // A pageable hipMemcpyAsync blocks the calling host thread for the whole
+    // driver staging copy; independent tensors dispatched to separate workers
+    // and streams overlap those blocking copies (measured aggregate pageable
+    // H2D bandwidth: 1 thread 4.3 GB/s, 4 threads 11.4 GB/s).  Events stay
+    // recorded on each worker stream, so GPU ordering semantics are identical
+    // to the single copy_stream path.
+    struct CopyWorker {
+        std::thread th;
+        void * stream = nullptr;
+    };
+    std::vector<CopyWorker> copy_workers;
+    std::mutex copy_mtx;
+    std::condition_variable copy_cv;
+    std::deque<CopyJob> copy_queue;
+    bool copy_pool_init = false;
+    bool copy_stop = false;
+    // One persistent fence event recorded on copy_stream before each batch;
+    // workers enqueue a stream-wait on it before their copies, so worker H2D
+    // stays FIFO-after every dependency previously enqueued on copy_stream
+    // (evict compute fence waits, prior D2H/H2D ordering).  Re-recorded only
+    // after the previous batch returned (all workers already enqueued their
+    // waits), matching the existing stream-wait event reuse contract.
+    void * copy_fence_ev = nullptr;
 };
 
 struct GpuWorkspace {
@@ -110,6 +157,50 @@ struct GpuWorkspace {
 };
 
 namespace {
+
+void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
+    for (;;) {
+        CopyJob job;
+        {
+            std::unique_lock<std::mutex> lk(h->copy_mtx);
+            h->copy_cv.wait(lk, [h] { return h->copy_stop || !h->copy_queue.empty(); });
+            if (h->copy_stop && h->copy_queue.empty()) return;
+            job = h->copy_queue.front();
+            h->copy_queue.pop_front();
+        }
+        int rc = 0;
+        if (h->copy_fence_ev)
+            rc = si_hip_gfx906_stream_wait_event(stream, h->copy_fence_ev);
+        if (rc == 0)
+            rc = si_hip_gfx906_mem_h2d(job.dst, job.src, job.nbytes, stream);
+        if (rc == 0) rc = si_hip_gfx906_event_record(job.ev, stream);
+        if (job.batch) {
+            std::lock_guard<std::mutex> lk(job.batch->m);
+            job.batch->ok[job.idx] = (rc == 0);
+            if (--job.batch->pending == 0) job.batch->cv.notify_all();
+        }
+    }
+}
+
+void ensure_copy_workers(GpuHandle * h) {
+    if (h->copy_pool_init) return;
+    h->copy_pool_init = true;
+    int n = 3;
+    if (const char * env = std::getenv("SI_H2D_COPY_WORKERS")) {
+        const int v = std::atoi(env);
+        if (v >= 1 && v <= 8) n = v;
+    }
+    if (si_hip_gfx906_event_create(&h->copy_fence_ev, 0) != 0)
+        h->copy_fence_ev = nullptr;
+    for (int i = 0; i < n; ++i) {
+        void * s = nullptr;
+        if (si_hip_gfx906_stream_create(&s, 1) != 0 || !s) break;
+        GpuHandle::CopyWorker w;
+        w.stream = s;
+        w.th = std::thread(gpu_copy_worker_loop, h, s);
+        h->copy_workers.push_back(std::move(w));
+    }
+}
 
 sm::VramManager * s_injected_vram = nullptr;
 
@@ -213,6 +304,25 @@ size_t gpu_poll_reap_ready(GpuHandle * h) {
 
 void gpu_destroy(GpuHandle * h) {
     if (!h) return;
+    // Stop the H2D copy-worker pool before tearing down streams/events.
+    if (h->copy_pool_init) {
+        {
+            std::lock_guard<std::mutex> lk(h->copy_mtx);
+            h->copy_stop = true;
+        }
+        h->copy_cv.notify_all();
+        for (auto & w : h->copy_workers)
+            if (w.th.joinable()) w.th.join();
+        for (auto & w : h->copy_workers)
+            if (w.stream) (void)si_hip_gfx906_stream_sync(w.stream);
+        for (auto & w : h->copy_workers)
+            if (w.stream) (void)si_hip_gfx906_stream_destroy(w.stream);
+        h->copy_workers.clear();
+        if (h->copy_fence_ev) {
+            (void)si_hip_gfx906_event_destroy(h->copy_fence_ev);
+            h->copy_fence_ev = nullptr;
+        }
+    }
     // Drain both streams before releasing leases.  The fence-aware poll below
     // still queries event completion; this makes shutdown deterministic without
     // bypassing the VramManager fence contract.
@@ -384,6 +494,20 @@ bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nb
     return true;
 }
 
+static void * acquire_event_handle(GpuHandle * h) {
+    if (!h) return nullptr;
+    if (!h->event_pool.empty()) {
+        void * ev = h->event_pool.back();
+        h->event_pool.pop_back();
+        ++h->events_reused_total;
+        return ev;
+    }
+    void * ev = nullptr;
+    if (si_hip_gfx906_event_create(&ev, 0) != 0) return nullptr;
+    ++h->events_created_total;
+    return ev;
+}
+
 static uint64_t record_event_on(GpuHandle * h, void * stream) {
     if (!h || !stream) return 0;
     void * ev = nullptr;
@@ -418,6 +542,86 @@ uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, siz
     h->stats.h2d_bytes += nbytes;
     ++h->stats.copy_ops;
     return record_event_on(h, h->copy_stream);
+}
+
+bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
+                         const void * const * src_host, const size_t * nbytes,
+                         uint64_t * out_events) {
+    if (!h || count <= 0 || count > 8 || !dst_dev || !src_host || !nbytes ||
+        !out_events)
+        return false;
+    for (int i = 0; i < count; ++i) out_events[i] = 0;
+
+    auto sequential = [&]() {
+        for (int i = 0; i < count; ++i) {
+            out_events[i] = gpu_h2d_async(h, dst_dev[i], src_host[i], nbytes[i]);
+            if (!out_events[i]) {
+                for (int j = 0; j < i; ++j) gpu_event_release(h, out_events[j]);
+                for (int j = 0; j <= i; ++j) out_events[j] = 0;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!h->copy_stream) return sequential();
+    for (int i = 0; i < count; ++i) {
+        if (!dst_dev[i] || !src_host[i] || nbytes[i] == 0) return false;
+    }
+
+    ensure_copy_workers(h);
+    if (h->copy_workers.empty()) return sequential();
+
+    CopyBatch batch;
+    batch.pending = count;
+    uint64_t ids[8] = {};
+    void * evs[8] = {};
+    for (int i = 0; i < count; ++i) {
+        void * ev = acquire_event_handle(h);
+        if (!ev) {
+            for (int j = 0; j < i; ++j) gpu_event_release(h, ids[j]);
+            return false;
+        }
+        const uint64_t id = h->next_event++;
+        h->events.emplace(id, ev);
+        h->stats.events_live = h->events.size();
+        evs[i] = ev;
+        ids[i] = id;
+    }
+    // Order the worker copies after everything already enqueued on the
+    // canonical copy_stream (eviction compute-fence waits etc.).
+    if (h->copy_fence_ev)
+        (void)si_hip_gfx906_event_record(h->copy_fence_ev, h->copy_stream);
+    {
+        std::lock_guard<std::mutex> lk(h->copy_mtx);
+        for (int i = 0; i < count; ++i) {
+            CopyJob job;
+            job.dst = dst_dev[i];
+            job.src = src_host[i];
+            job.nbytes = nbytes[i];
+            job.ev = evs[i];
+            job.idx = i;
+            job.batch = &batch;
+            h->copy_queue.push_back(job);
+        }
+        h->copy_cv.notify_all();
+    }
+    {
+        std::unique_lock<std::mutex> lk(batch.m);
+        batch.cv.wait(lk, [&batch] { return batch.pending == 0; });
+    }
+    bool all_ok = true;
+    for (int i = 0; i < count; ++i)
+        if (!batch.ok[i]) all_ok = false;
+    if (!all_ok) {
+        for (int i = 0; i < count; ++i) gpu_event_release(h, ids[i]);
+        return false;
+    }
+    for (int i = 0; i < count; ++i) {
+        out_events[i] = ids[i];
+        h->stats.h2d_bytes += nbytes[i];
+        ++h->stats.copy_ops;
+    }
+    return true;
 }
 
 uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes) {

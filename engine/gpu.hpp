@@ -65,6 +65,17 @@ bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nb
 // released with gpu_event_release().  src_host for gpu_h2d_async must remain
 // valid until the returned event has completed (or the copy has been synced).
 uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes);
+// Batch H2D: issue count (1..8) independent host->device copies concurrently on
+// the backend's dedicated copy-worker streams.  Each host source copy is a
+// driver-blocking pageable staging copy; running the tensors of one expert
+// (gate/up/down) on separate workers overlaps those host copies while
+// preserving the exact per-copy event contract (each out_events[i] is recorded
+// on that copy's stream before this call returns; GPU completion is not
+// waited).  Returns true iff all copies were submitted; on failure all events
+// created by this call are released and out_events are zeroed.
+bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
+                         const void * const * src_host, const size_t * nbytes,
+                         uint64_t * out_events);
 uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes);
 uint64_t gpu_d2d_async(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nbytes);
 
