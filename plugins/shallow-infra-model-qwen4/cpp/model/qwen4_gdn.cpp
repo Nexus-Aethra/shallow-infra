@@ -25,7 +25,8 @@ namespace si {
     }
 
     std::vector<float> Qwen4Engine::Impl::gdn_forward_w3(const LayerW & L, int il,
-                                                       const float * x_override) {
+                                                       const float * x_override,
+                                                       float ** out_dev) {
         if (!runtime_ || !chain || !runtime_->sessions())
             throw std::runtime_error("W4 SessionManager is unavailable");
         const GdnDims d = make_gdn_dims(runtime_->spec().recurrent);
@@ -97,18 +98,29 @@ namespace si {
         // Output projection consumes the device-resident gated output; the
         // layer closes with ONE boundary sync (state mirror + layer output).
         const Tensor & ow = *L.gdn.ssm_out;
-        float * out_dev = chain->resident(GpuChainRunner::kSlotOutputStaging,
-                                          (size_t)cfg.hidden);
-        if (!out_dev || (size_t)ow.rows() > (size_t)cfg.hidden ||
+        float * out_dev_ptr = chain->resident(GpuChainRunner::kSlotOutputStaging,
+                                              (size_t)cfg.hidden);
+        if (!out_dev_ptr || (size_t)ow.rows() > (size_t)cfg.hidden ||
             ow.ne0() != (uint64_t)gdn_gated_width(d))
             throw std::runtime_error("W3 GDN output projection shape mismatch");
         if (!chain->matvecDev(device_tensor(ow), ow.type, ow.rows(), ow.ne0(),
-                              static_cast<const float *>(gd.gated), out_dev))
+                              static_cast<const float *>(gd.gated), out_dev_ptr))
             throw std::runtime_error("W3 GDN output projection failed");
 
-        // Keep the retained host snapshot/rollback mirror coherent.  The W4
-        // device state remains canonical for the new chain; MTP rollback uploads
-        // this mirror back through sync_gdn_device_from_host().
+        // dev_act: hand the device-resident projected output straight to the
+        // HC combine kernel.  The W4 device state is canonical and rollback is
+        // handled by SessionManager tentative device shadows, so the host GDN
+        // mirror is not needed; skip the 2MB+ per-layer D2H boundary entirely.
+        if (out_dev) {
+            if (dump_enabled)
+                throw std::runtime_error("W3 GDN out_dev not supported with dumps");
+            *out_dev = out_dev_ptr;
+            ++chain->counters().w3_vec_ops;
+            return {};
+        }
+
+        // Legacy host-boundary path: keep the retained host snapshot/rollback
+        // mirror coherent for CPU fallback/MTP legacy consumers.
         GdnState & st = gdn_states[(size_t)L.gdn_idx];
         st.ssm.resize(gdn_state_elements(d));
         st.conv_hist.resize(static_cast<size_t>(::si::gdn_conv_channels(d)) * (d.conv_k - 1));
@@ -117,7 +129,7 @@ namespace si {
         std::vector<GpuDownload> reqs;
         reqs.push_back(GpuDownload{st.ssm.data(), state_dev, state_bytes});
         reqs.push_back(GpuDownload{st.conv_hist.data(), conv_dev, conv_bytes});
-        reqs.push_back(GpuDownload{out.data(), out_dev, (size_t)cfg.hidden * sizeof(float)});
+        reqs.push_back(GpuDownload{out.data(), out_dev_ptr, (size_t)cfg.hidden * sizeof(float)});
         if (dump_enabled) {
             qkvz_host.resize((size_t)gdn_qkvz_width(d));
             ba_host.resize((size_t)(2 * d.n_v_heads));
@@ -150,7 +162,8 @@ namespace si {
     }
 
     std::vector<float> Qwen4Engine::Impl::gdn_forward(const LayerW & L, int il,
-                                                    const float * x_override) {
+                                                    const float * x_override,
+                                                    float ** out_dev) {
         GdnState & st = gdn_states[(size_t)L.gdn_idx];
         const int hidden = cfg.hidden;
         const int conv_channels = gdn_conv_channels();
@@ -159,9 +172,9 @@ namespace si {
         const int hd = cfg.ssm_head_dim;
         const int nv = cfg.n_ssm_v_heads;
 
-        if (runtime_ && chain) return gdn_forward_w3(L, il, x_override);
-        if (x_override)
-            throw std::runtime_error("GDN x_override requires W3 GPU runtime");
+        if (runtime_ && chain) return gdn_forward_w3(L, il, x_override, out_dev);
+        if (x_override || out_dev)
+            throw std::runtime_error("GDN x_override/out_dev requires W3 GPU runtime");
 
         std::vector<float> qkvz((size_t)(conv_channels + n_v));
         std::vector<float> ba((size_t)(nv * 2));

@@ -401,3 +401,25 @@
     SHALLOW_HIP_RUNTIME 指向本 worktree helper）与 engine binary RC=0；
     `--gpu --mtp --mtp-gpu --max-tokens 16` MTP GPU smoke PASS，MTP ids/text 与基线
     逐字一致，drafts_accepted=7/10，device_activation=true，无回滚失败。
+
+## D-026（2026-12-29）：GDN dev_act 设备输出直连 HC combine，移除每层 2MB host mirror 边界
+
+- 问题：dev_act 下 `gdn_forward_w3` 仍每层 `downloadSync` 2MB ssm/128KB conv state
+  mirror 和 hidden out（30 层/fwd × 20 fwd =600 边界，1.322GB D2H），但 W3 设备
+  state 才是 canonical，W3 前向不会读 host `gdn_states`；MTP tentative rollback 由
+  SessionManager device shadow 恢复，`hc_combine_device` 原本又把 host out 传回设备。
+- 修复：`gdn_forward_w3`/`gdn_forward` 增加可选 `float ** out_dev`；dev_act 传入
+  时跳过整个 host mirror/out downloadSync，直接返回 `kSlotOutputStaging` 上的
+  projected output，由 `qwen4_forward` 直接 `hc_combine_device(nullptr, block_dev)`
+  （同 compute stream 顺序，下次 GDN 才覆写该 slot）；dump 路径仍 legacy；legacy/
+  opt-out 传 nullptr，行为逐字不变。fail-closed：非 W3 传 x_override/out_dev throw。
+- 验证（wpp）：
+  - 插件栈重建 RC=0；默认 harness PASS ids/text 逐字一致，device_activation=true，
+    host_boundaries 1660→1060，reasons [502,1040,20,0,4467,0,0,0]（host_syncs 6029），
+    d2h_bytes 1353252320→31063520（约 -97.7%），442.833 ms/token（同次 opt-out
+    483.494 ms），cpu_matvec_calls=0。
+  - SI_W7_DEVICE_ACT=0：PASS ids 一致，bounds=5660，host_syncs=10629，d2h 不变。
+  - helper + engine binary 重建 RC=0；MTP GPU smoke（--gpu --mtp --mtp-gpu）
+    PASS，ids/text 逐字一致，drafts_accepted=7/10，device_activation=true，
+    host_boundaries 2507→1757（-30×25 target forwards），d2h 69MB vs 1.72GB，
+    tentative rollbacks 30 均正确，无回滚失败。
