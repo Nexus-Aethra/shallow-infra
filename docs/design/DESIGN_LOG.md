@@ -763,7 +763,7 @@
 - 修复（源头消除重叠 + 驱动 ABI 包装层兜底防崩）：
   1. `si_hip_gfx906_mem_host_unregister`（`gfx906_memory.cpp`）：在 `g_reg_mtx` 下仅当精确基址 `ptr` 在 `g_reg_ranges` 表中存在时才调用 `hipHostUnregister`（并先从表中移除以防异常路径重复调用）；未找到（重复解注册/非基址/非本进程注册）时清 `hipGetLastError()` 并返回 `-1` fail-closed，绝不进入 ROCm `hipHostUnregister`。
   2. `map_host` 不再直接固定自身堆 vector 页：改为在 `setHostSource` 的 `pin_host_sources` 分支内分配两块独立的 `posix_memalign(4096, align4k(num_experts*4))` 独占页缓冲 `map_stage_pin[2]`（注册精确区间 `[sp, sp+stage_bytes)`，零邻居页共享），仅 `hostRegister==0` 记为 owned；未启用 pin 或注册失败时 `map_stage_pin[b]==nullptr` 回退直接从 `map_host` 上传。清理/重入路径先 `hostUnregister` 后 `std::free` 并置 nullptr。
-  3. `flushSlotMapAsync` 与 `flushSlotMapAsyncFenced` 上传源改为 `map_stage_pin[target]`（先 `memcpy` 1KB 内容），无 pin staging 时回退 `map_host.data()`。H2D host 缓冲复用无数据竞争：覆写 `map_stage_pin[target]` 前已有原代码的 `map_event[target]` `eventReady`/`eventSync` 排空，且该 event 记录在同一 copy stream 的前一笔 H2D 之后，保证前一笔 DMA 已读完该 staging 页。`flushSlotMapIfUnchanged` 跳过路径完全不经 staging，亦不受影响。
+  3. `flushSlotMapAsync`（非 Fenced）上传源改为 `map_stage_pin[target]`（先 `memcpy` 1KB 内容）；`flushSlotMapAsyncFenced` 保持原 `map_host.data()` 直传不动（其 `consumer_compute_event` 分支仅做流等待不做 host 排空，避免 host staging 覆写竞态），无 pin staging 时回退 `map_host.data()`。H2D host 缓冲复用无数据竞争：覆写 `map_stage_pin[target]` 前已有原代码的 `map_event[target]` `eventReady`/`eventSync` 排空，且该 event 记录在同一 copy stream 的前一笔 H2D 之后，保证前一笔 DMA 已读完该 staging 页。`flushSlotMapIfUnchanged` 跳过路径完全不经 staging，亦不受影响。
 - 验证（wpp flock）：
   - C ABI 专项测试 `/tmp/unreg_guard_test`：`reg=0 u1=0 u2_dup=-1 u3_nonbase=-1 u4_null=0`（重复/非基址解注册均安全返回 -1，零 abort）。
   - 连续 8 次独立进程完整生命周期跑 `plugin_path_harness_main16`（每次含初始化、页注册、生成与析构解注册）：8/8 退出码 0，严格 ids/text 断言全部通过。
