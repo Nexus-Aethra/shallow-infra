@@ -434,7 +434,7 @@ uint64_t VramManager::alloc_slot(uint32_t pool_index, Owner owner, uint32_t sess
     ++p.live_slots;
 
     Lease info;
-    info.id = impl_->next_lease_id++;
+    info.id = ++impl_->next_lease_id;
     info.pool_index = pool_index;
     info.slot_index = chosen;
     info.offset = static_cast<size_t>(chosen) * p.spec.slot_bytes;

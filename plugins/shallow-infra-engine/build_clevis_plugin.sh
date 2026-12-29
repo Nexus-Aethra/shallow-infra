@@ -30,9 +30,7 @@ else
 fi
 
 ENGINE_CORE_DIR="${ENGINE_CORE_DIR:-$REPO/build/engine}"
-if [[ ! -f "$ENGINE_CORE_DIR/libshallow_infra_engine_core.so" ]]; then
-  bash "$REPO/engine/build_engine_core.sh" "$ENGINE_CORE_DIR" >/dev/null
-fi
+bash "$REPO/engine/ensure_engine_core.sh" "$ENGINE_CORE_DIR"
 BACKEND_DIR="$REPO/plugins/shallow-infra-backend-mi50/build/clevis-plugin"
 if [[ ! -f "$BACKEND_DIR/libclevis_shallow_infra_backend_mi50.so" ]]; then
   bash "$REPO/plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh" "$BACKEND_DIR" >/dev/null
