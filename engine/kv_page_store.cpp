@@ -103,7 +103,7 @@ public:
     uint64_t h2dAsync(void * dst, const void * src, size_t n) override {
         return gpu_h2d_async(h_, dst, src, n);
     }
-    bool hostRegister(void * host_ptr, size_t bytes) override {
+    int hostRegister(void * host_ptr, size_t bytes) override {
         return gpu_host_register(host_ptr, bytes);
     }
     bool hostUnregister(void * host_ptr) override {

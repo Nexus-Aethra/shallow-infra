@@ -48,7 +48,8 @@ int si_hip_gfx906_mem_host_free(void * ptr, size_t bytes);                   // 
 // Page-lock an existing host allocation (e.g. mmap'd weight pages) in place so
 // hipMemcpyAsync from it is truly non-blocking (~10 GB/s vs ~4 GB/s pageable).
 // ptr and bytes must be page-aligned (4096).  0 = ok (or already registered),
-// negative = failure (caller keeps using pageable copies).
+// 0 = newly registered (caller owns and must unregister), 1 = already registered
+// (caller may copy from it but must NOT unregister), <0 = failure (use pageable).
 int si_hip_gfx906_mem_host_register(void * ptr, size_t bytes);
 int si_hip_gfx906_mem_host_unregister(void * ptr);
 

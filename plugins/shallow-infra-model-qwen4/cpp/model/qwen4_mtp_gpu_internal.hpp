@@ -51,6 +51,17 @@ public:
     uint64_t d2dAsync(void * d, const void * s, size_t n) override {
         return inner_->d2dAsync(d, s, n);
     }
+    bool h2dAsyncBatch(int count, void * const * dst, const void * const * src,
+                       const size_t * bytes, uint64_t * evs) override {
+        if (inner_) return inner_->h2dAsyncBatch(count, dst, src, bytes, evs);
+        return ICopyBackend::h2dAsyncBatch(count, dst, src, bytes, evs);
+    }
+    int hostRegister(void * host_ptr, size_t bytes) override {
+        return inner_ ? inner_->hostRegister(host_ptr, bytes) : -1;
+    }
+    bool hostUnregister(void * host_ptr) override {
+        return inner_ ? inner_->hostUnregister(host_ptr) : true;
+    }
 
     bool eventReady(uint64_t e) override { return inner_->eventReady(e); }
     bool eventSync(uint64_t e) override { return inner_->eventSync(e); }

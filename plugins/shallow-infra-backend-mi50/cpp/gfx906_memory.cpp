@@ -119,8 +119,16 @@ int si_hip_gfx906_mem_host_register(void * ptr, size_t bytes) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (ptr == nullptr || bytes == 0) return -1;
     const hipError_t err = hipHostRegister(ptr, bytes, hipHostRegisterDefault);
-    if (err == hipSuccess || err == hipErrorHostMemoryAlreadyRegistered)
-        return 0;
+    // Return 0 only when THIS call created the exact MemObjMap key, so the
+    // caller's later hipHostUnregister(ptr) is guaranteed to find the exact
+    // registration entry (avoids RemoveMemObj abort on ROCm builds with overlap
+    // precheck).  1 = already registered elsewhere: DMA may use the pages, but
+    // this handle must NOT unregister them.  <0 = failure.
+    if (err == hipSuccess) return 0;
+    if (err == hipErrorHostMemoryAlreadyRegistered) {
+        (void)hipGetLastError();
+        return 1;
+    }
     (void)hipGetLastError();
     return hip_rc(err);
 }

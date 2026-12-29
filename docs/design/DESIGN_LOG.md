@@ -693,3 +693,24 @@
   下一步推进设备侧 router→slot_map（去每层 `downloadSync`）与 canonical copy_stream
   直接批量入队（页锁定后无需 worker 中转）。
 - 报告：`docs/reports/PERF_EXPERT_HOST_REGISTER_20261229.md`。
+
+## D-035 页固定加固（S1 跨版本解注册安全 + S2 MTP 后端接口转发）
+
+- 来源：PR #31（D-034）独立审查非阻塞建议 S1/S2（S3 失败注入单测后续补）。
+- S1（`AlreadyRegistered` 不再误登记/误解注册）：
+  - `si_hip_gfx906_mem_host_register` 改为仅在 `hipSuccess` 返回 **0**（本次新建 MemObjMap
+    精确 key，调用方负责解注册）；`hipErrorHostMemoryAlreadyRegistered` 返回 **1**
+    （页面已固定、可用于 DMA，但调用方不持有所有权、禁止解注册）；其他失败 `<0`。
+  - `ICopyBackend::hostRegister` 返回类型 `bool` → `int`（`0` = owned、`1` = not owned、
+    `<0` = fail；默认实现返回 `0` 使 mock 行为不变）；`gpu_host_register` 同步改为 `int`。
+  - `ExpertCache::setHostSource` 仅在 `hrc == 0` 时 push 进 `pin_ranges`：彻底消除 ROCm
+    带重叠预检版本下对非精确 key 地址 `hipHostUnregister` 触发 `RemoveMemObj` `guarantee` abort 的隐患。
+- S2（`MtpGpuCopyBackend` 接口转发）：
+  - `MtpGpuCopyBackend` 补齐 `hostRegister` / `hostUnregister`（转发 `inner_`，空 inner 时
+    分别返回 `-1` / `true` 安全处理）与 `h2dAsyncBatch`（PR #30 遗漏的转发一并补齐）。
+  - 修复 MTP 私有 `ExpertCache` 之前 `pin_ranges` 记入 3 段但实际未固定（基类 no-op）的虚报，
+    并使 MTP 专家源真正经过 `inner_`（GpuCopyBackend）页固定与批量 H2D 提交。
+- 验证（wpp）：
+  - 全栈重建 RC=0（helper/backend/core/model/engine 全部重链）；`run_w4_tests.sh` ALL PASSED
+    （`test_expert_cache` OK 166 checks）。
+  - 插件路径 harness：默认 pin（trunk 120/120 段 hrc==0 成功）、pin+async、强制淘汰 slots=24 全部 RC=0，ids/text 与 main 逐字一致。

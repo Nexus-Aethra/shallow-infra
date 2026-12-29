@@ -324,8 +324,10 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
                                   (kPage - 1)) & ~(kPage - 1);
             if (hi <= lo) continue;
             void * pbase = reinterpret_cast<void *>(lo);
-            if (be_->hostRegister(pbase, static_cast<size_t>(hi - lo)))
-                p->pin_ranges.push_back(pbase);
+            const int hrc = be_->hostRegister(pbase, static_cast<size_t>(hi - lo));
+            // Only hrc == 0 ranges are owned by us and safe to unregister later;
+            // hrc == 1 (already registered) and hrc < 0 (failed) are not pushed.
+            if (hrc == 0) p->pin_ranges.push_back(pbase);
         }
     }
 }

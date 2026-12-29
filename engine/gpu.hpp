@@ -65,9 +65,9 @@ bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nb
 // released with gpu_event_release().  src_host for gpu_h2d_async must remain
 // valid until the returned event has completed (or the copy has been synced).
 uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes);
-// Page-lock/unlock a page-aligned existing host range so subsequent
-// gpu_h2d_async* on it is truly non-blocking.  Safe no-op false on failure.
-bool gpu_host_register(void * host_ptr, size_t bytes);
+// Page-lock a page-aligned existing host range.  Return 0 = newly registered
+// (caller unregisters), 1 = already registered (do NOT unregister), <0 = failure.
+int gpu_host_register(void * host_ptr, size_t bytes);
 bool gpu_host_unregister(void * host_ptr);
 // Batch H2D: issue count (1..8) independent host->device copies concurrently on
 // the backend's dedicated copy-worker streams.  Each host source copy is a

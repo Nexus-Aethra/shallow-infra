@@ -541,8 +541,8 @@ static uint64_t record_event_on(GpuHandle * h, void * stream) {
     return id;
 }
 
-bool gpu_host_register(void * host_ptr, size_t bytes) {
-    return si_hip_gfx906_mem_host_register(host_ptr, bytes) == 0;
+int gpu_host_register(void * host_ptr, size_t bytes) {
+    return si_hip_gfx906_mem_host_register(host_ptr, bytes);
 }
 
 bool gpu_host_unregister(void * host_ptr) {
