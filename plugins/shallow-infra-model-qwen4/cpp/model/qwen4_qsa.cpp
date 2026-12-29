@@ -318,6 +318,8 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         const bool trunk_w2 = runtime_ && chain && il >= 0 && il < cfg.n_layer &&
                               runtime_->pageManagerForLayer(il) != nullptr;
         if (trunk_w2) return qsa_forward_w2(L, st, position, il, x_override);
+        if (x_override)
+            throw std::runtime_error("QSA x_override requires trunk W2 page-managed path");
         std::vector<float> qpacked((size_t)(q_dim * 2));
         std::vector<float> kcur((size_t)kv_dim);
         std::vector<float> vcur((size_t)kv_dim);

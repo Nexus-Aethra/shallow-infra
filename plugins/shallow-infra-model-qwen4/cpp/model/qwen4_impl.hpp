@@ -516,6 +516,7 @@ std::string expert_stats_json () const ;
 std::string qsa_stats_json () const ;
 
 
+bool device_activation_enabled () const ;
 std::string gpu_chain_stats_json () const ;
 
 

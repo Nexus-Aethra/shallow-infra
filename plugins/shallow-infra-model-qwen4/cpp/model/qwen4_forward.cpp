@@ -9,6 +9,16 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+    bool Qwen4Engine::Impl::device_activation_enabled() const {
+        if (!runtime_ || !chain || dump_enabled) return false;
+        const char * da = std::getenv("SI_W7_DEVICE_ACT");
+        const bool requested = !(da && da[0] == '0');
+        if (!requested) return false;
+        if (runtime_->experts() && runtime_->experts()->asyncDemandLoads())
+            return false;
+        return true;
+    }
+
     int Qwen4Engine::Impl::ple_hist_len() const { return (cfg.ple_conv_k - 1) * cfg.ple_ngram; }
 
     void Qwen4Engine::Impl::reset_state() {
@@ -49,14 +59,12 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         // per-layer fences are stream dependencies; the only host-visible sync
         // is the logits boundary at the end of this forward.
         if (chain) chain->pipe().beginToken(0);
-        // W7-01 Stage-3 P2: device-resident HC activation chain.  Flag-gated
-        // (default off = byte-for-byte legacy host-round-trip path).  Debug
-        // dumps require host activations, so they force the legacy path.
-        bool dev_act = false;
-        if (runtime_ && chain) {
-            const char * da = std::getenv("SI_W7_DEVICE_ACT");
-            dev_act = (da && da[0] != '0') && !dump_enabled;
-        }
+        // W7-01 Stage-3 P2: device-resident HC activation chain.  Default on;
+        // SI_W7_DEVICE_ACT=0 restores the byte-for-byte legacy host path.
+        // Debug dumps require host activations and force legacy; async-demand
+        // expert finalization (drainDemandLoads) also requires the legacy
+        // compute-drained endStep sequence, so it disables dev_act fail-closed.
+        bool dev_act = device_activation_enabled();
         std::vector<float> emb((size_t)cfg.hidden);
         dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
                        (size_t)cfg.hidden, emb.data());
