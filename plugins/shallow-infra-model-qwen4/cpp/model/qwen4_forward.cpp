@@ -84,20 +84,10 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             if (il == cfg.ple_layer) {
                 const auto tp = std::chrono::steady_clock::now();
                 if (dev_act) {
-                    // PLE still runs on the host residual (Stage-3 S3).  For a
-                    // non-zero PLE layer the device residual is authoritative,
-                    // so refresh host res before PLE; layer 0 host res is the
-                    // just-uploaded initial embedding.  Re-upload async; the
-                    // following hc_mix compute wait orders it.
-                    if (il > 0) {
-                        float * rd = chain->resident(kSlotHcRes, res.size());
-                        const GpuDownload req = {res.data(), rd,
-                                                  res.size() * sizeof(float)};
-                        if (!chain->downloadSync(&req, 1, GPU_SYNC_CHAIN_BOUNDARY))
-                            throw std::runtime_error("W7 device PLE res refresh failed");
-                    }
-                    apply_ple(res, ple_emb);
-                    hc_res_upload(res);
+                    // Device-resident PLE: update the canonical HC residual in
+                    // place and keep the PLE history device state canonical, so
+                    // no host refresh/apply boundary is needed.
+                    apply_ple_w3(res, ple_emb, /*res_device=*/true);
                 } else {
                     apply_ple(res, ple_emb);
                 }
