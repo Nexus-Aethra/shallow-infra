@@ -188,7 +188,8 @@ namespace si {
 
     std::vector<float> Qwen4Engine::Impl::moe_forward(const LayerW & L, int il,
                                                        const float * x_override,
-                                                       float ** out_dev) {
+                                                       float ** out_dev,
+                                                       bool defer_end_step) {
         const int hidden = cfg.hidden;
         const int n_exp = cfg.n_experts;
         const int topk = cfg.n_experts_used;
@@ -237,9 +238,11 @@ namespace si {
             // stream.  keep_device (dev_act): no host boundary here; endStep only
             // deactivates ledger residency (no lease/memory release), and later
             // slot reuse is fenced by evictSlot's computeMarker/eventWaitCopy, while
-            // same-layer replanning is after the token-boundary sync.  dev_act is
-            // disabled when async-demand drain (needs compute-drained endStep) is on.
-            runtime_->experts()->endStep();
+            // same-layer replanning is after the token-boundary sync.  Because
+            // async-demand finalization (drainDemandLoads) releases copy events that
+            // the compute stream may still be waiting on, dev_act defers the single
+            // endStep to the head token boundary after compute has drained.
+            if (!defer_end_step) runtime_->experts()->endStep();
             if (out_dev) return {};
             dump("ffn_moe_out", il, out.data(), out.size());
             dump("ffn_out", il, out.data(), out.size());
