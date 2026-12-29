@@ -97,16 +97,18 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             }
 
             auto tp = std::chrono::steady_clock::now();
-            if (dev_act)
-                hc_mix(res, L.hc_attn, inject, "attn", il, true, true);
-            else
+            const float * cur_dev = nullptr;
+            if (dev_act) {
+                cur_dev = hc_mix_launch(res, L.hc_attn, /*res_device=*/true);
+            } else {
                 hc_mix(res, L.hc_attn, inject, "attn", il);
+                cur_ = mixed_;
+            }
             perf_hc_mix_ms += perf_ms(tp);
-            cur_ = mixed_;
             tp = std::chrono::steady_clock::now();
             std::vector<float> block = L.recr
-                ? gdn_forward(L, il)
-                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il);
+                ? gdn_forward(L, il, cur_dev)
+                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il, cur_dev);
             if (L.recr) perf_gdn_ms += perf_ms(tp);
             else perf_qsa_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
@@ -117,18 +119,22 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             perf_hc_combine_ms += perf_ms(tp);
 
             tp = std::chrono::steady_clock::now();
-            if (dev_act)
-                hc_mix(res, L.hc_ffn, inject, "ffn", il, true, true);
-            else
+            if (dev_act) {
+                cur_dev = hc_mix_launch(res, L.hc_ffn, /*res_device=*/true);
+            } else {
                 hc_mix(res, L.hc_ffn, inject, "ffn", il);
+                cur_ = mixed_;
+            }
             perf_hc_mix_ms += perf_ms(tp);
-            cur_ = mixed_;
-            block = moe_forward(L, il);
             tp = std::chrono::steady_clock::now();
-            if (dev_act)
-                hc_combine_device(&block, nullptr);
-            else
+            float * ffn_dev = nullptr;
+            if (dev_act) {
+                block = moe_forward(L, il, cur_dev, &ffn_dev);
+                hc_combine_device(nullptr, ffn_dev);
+            } else {
+                block = moe_forward(L, il);
                 hc_combine(res, block, inject);
+            }
             perf_hc_combine_ms += perf_ms(tp);
         }
         end_token_experts();

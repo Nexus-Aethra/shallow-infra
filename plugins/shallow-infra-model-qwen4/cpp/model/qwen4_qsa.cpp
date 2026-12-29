@@ -36,7 +36,8 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         qd.ready = true;
     }
 
-    std::vector<float> Qwen4Engine::Impl::qsa_forward_w2(const LayerW & L, QsaState & st, int position, int il) {
+    std::vector<float> Qwen4Engine::Impl::qsa_forward_w2(const LayerW & L, QsaState & st, int position, int il,
+                                                        const float * x_override) {
         if (!runtime_ || !chain || !runtime_->sessions() || !runtime_->pageManagerForLayer(il))
             throw std::runtime_error("W4 PageManager/SessionManager is unavailable for QSA");
         const int hd = cfg.head_dim;
@@ -88,10 +89,13 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         // and the Q/K/V (plus indexer) projections write straight into the W2
         // device buffers.  No per-projection host staging, no intermediate
         // syncs: everything below is enqueued on the compute stream in order.
-        if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
-            throw std::runtime_error("W2 QSA activation upload failed");
-        const float * x_act = chain->resident(GpuChainRunner::kSlotActivationInput,
-                                              (size_t)cfg.hidden);
+        const float * x_act = x_override;
+        if (!x_act) {
+            if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
+                throw std::runtime_error("W2 QSA activation upload failed");
+            x_act = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                    (size_t)cfg.hidden);
+        }
         if (!x_act) throw std::runtime_error("W2 QSA activation slot unavailable");
         {
             const Tensor & qw = *L.qsa.wq;
@@ -296,7 +300,8 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         return out;
     }
 
-    std::vector<float> Qwen4Engine::Impl::qsa_forward(const LayerW & L, QsaState & st, int position, int il) {
+    std::vector<float> Qwen4Engine::Impl::qsa_forward(const LayerW & L, QsaState & st, int position, int il,
+                                                     const float * x_override) {
         const int hd = cfg.head_dim;
         const int nq = cfg.n_heads;
         const int nkv = cfg.n_kv_heads;
@@ -312,7 +317,7 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         // whole layer device-resident (projections write into W2 buffers).
         const bool trunk_w2 = runtime_ && chain && il >= 0 && il < cfg.n_layer &&
                               runtime_->pageManagerForLayer(il) != nullptr;
-        if (trunk_w2) return qsa_forward_w2(L, st, position, il);
+        if (trunk_w2) return qsa_forward_w2(L, st, position, il, x_override);
         std::vector<float> qpacked((size_t)(q_dim * 2));
         std::vector<float> kcur((size_t)kv_dim);
         std::vector<float> vcur((size_t)kv_dim);

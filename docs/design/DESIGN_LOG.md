@@ -349,3 +349,25 @@
   41.748us → 27.846us（约 33% 提速）；完整插件栈 Qwen4-35B-A3B 16-token greedy
   harness PASS，ids/text 与合并前基线一致，ms_per_generated_token 573.505 → 508.484
   （约 11.4% 端到端提速），cpu_matvec_calls=0。
+
+## D-024（2026-12-29）：device_act 激活链打通 HC mixed 与 MoE FFN 设备指针接力
+
+- 问题：`SI_W7_DEVICE_ACT=1` 下 `qwen4_forward.cpp` 仍每层调用 `hc_mix` 把
+  `mixed_` D2H 回 host（2×40=80 边界/fwd），再在 GDN/QSA/MoE 内把 `cur_` 重新
+  upload 到 `kSlotActivationInput`；FFN 侧 `run_w3_shared_expert` 又把 routed+shared
+  输出 D2H 回 host（40/fwd），`hc_combine_device` 再 uploadAsync 回设备。
+- 修复：
+  - `gdn_forward`/`qsa_forward`/`moe_forward` 增加可选 `x_override` 设备指针，非空时
+    直接消费 `hc_mix_launch` 返回的 `kSlotHcMixed`，跳过 `cur_` upload。
+  - dev_act 主循环 attn/ffn 两次 `hc_mix` 改直接调用 `hc_mix_launch(..., res_device=true)`
+    （无 D2H），不再写 host `cur_`/`mixed_`。
+  - `run_w3_shared_expert` 增加 `keep_device/out_dev`：dev_act 下 routed+shared 结果留在
+    `moe_out_dev` 并直接交给 `hc_combine_device(nullptr, ffn_dev)`，跳过 shared 边界
+    D2H 与 block H2D；legacy/MTP 3 参数调用保持原样。默认仍由 `SI_W7_DEVICE_ACT=1`
+    opt-in，legacy 路径（含 dump）不变。
+- 验证：重新构建 model/engine/backend 插件成功；`SI_W7_DEVICE_ACT=1` 16-token greedy
+  harness PASS，ids/text 与合并前基线逐字一致；`host_boundaries` 4060→1660
+  （`chain` sync 桶 4040→1640，剩余 GDN30+QSA10+router40+PLE1+refresh1/fwd），
+  `host_syncs` 9049→6629（`reasons [502,1640,20,0,4467,...]`），`compute_ops`
+  13900→12300，`h2d_bytes` 10011425608→9887373128，`d2h_bytes`
+  1464034080→1353252320；elapsed 472.148→433.487 ms/token，cpu_matvec_calls=0。

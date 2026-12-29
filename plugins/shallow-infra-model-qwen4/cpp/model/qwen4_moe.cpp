@@ -37,7 +37,9 @@ namespace si {
 
     std::vector<float> Qwen4Engine::Impl::run_w3_shared_expert(const LayerW & L,
                                             float * routed_out_dev,
-                                            const float * x_dev) {
+                                            const float * x_dev,
+                                            bool keep_device,
+                                            float ** out_dev) {
         const int hidden = cfg.hidden;
         const int ff = cfg.expert_ff;
         const size_t h_bytes = static_cast<size_t>(hidden) * sizeof(float);
@@ -64,11 +66,17 @@ namespace si {
             device_tensor(dw), static_cast<int>(dw.type), gate_inp, 1, hidden, ff,
             gate, up, ff_h, down, sg, out);
         if (!ok) throw std::runtime_error("W3 shared expert failed");
+        ++chain->counters().w3_vec_ops;
+        if (keep_device) {
+            if (!out_dev)
+                throw std::runtime_error("W3 shared expert keep_device without out_dev");
+            *out_dev = out;
+            return {};
+        }
         std::vector<float> result((size_t)hidden);
         const GpuDownload req = {result.data(), out, h_bytes};
         if (!chain->downloadSync(&req, 1))
             throw std::runtime_error("W3 shared expert boundary failed");
-        ++chain->counters().w3_vec_ops;
         return result;
     }
 
@@ -177,7 +185,9 @@ namespace si {
         return out_dev;
     }
 
-    std::vector<float> Qwen4Engine::Impl::moe_forward(const LayerW & L, int il) {
+    std::vector<float> Qwen4Engine::Impl::moe_forward(const LayerW & L, int il,
+                                                       const float * x_override,
+                                                       float ** out_dev) {
         const int hidden = cfg.hidden;
         const int n_exp = cfg.n_experts;
         const int topk = cfg.n_experts_used;
@@ -195,10 +205,13 @@ namespace si {
             // ONCE and router / routed experts / shared expert all read the same
             // resident device input; the routed+shared outputs stay on device and
             // share one host boundary inside run_w3_shared_expert.
-            if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
-                throw std::runtime_error("W3 MoE activation upload failed");
-            const float * x_dev = chain->resident(GpuChainRunner::kSlotActivationInput,
-                                                  (size_t)cfg.hidden);
+            const float * x_dev = x_override;
+            if (!x_dev) {
+                if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
+                    throw std::runtime_error("W3 MoE activation upload failed");
+                x_dev = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                        (size_t)cfg.hidden);
+            }
             if (!x_dev) throw std::runtime_error("W3 MoE activation slot unavailable");
             auto tp = std::chrono::steady_clock::now();
             const W3Route route = moe_route_w3(L, x_dev);
@@ -212,13 +225,15 @@ namespace si {
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tp).count();
             tp = std::chrono::steady_clock::now();
-            std::vector<float> out = run_w3_shared_expert(L, routed_dev, x_dev);
+            std::vector<float> out = run_w3_shared_expert(
+                L, routed_dev, x_dev, out_dev != nullptr, out_dev);
             perf_moe_shared_ms +=
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tp).count();
             // The shared-expert boundary above drained the MoE compute stream, so
             // the expert slot leases can be deactivated/released safely now.
             runtime_->experts()->endStep();
+            if (out_dev) return {};
             dump("ffn_moe_out", il, out.data(), out.size());
             dump("ffn_out", il, out.data(), out.size());
             return out;
