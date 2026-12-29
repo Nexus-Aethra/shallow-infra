@@ -471,6 +471,18 @@ void testErrors() {
     }
     expectReject(bad, "moe.weighted_combine invalid initialize rejected");
 
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.shared_scale_add") op.inputs[0] = "y";
+    }
+    expectReject(bad, "moe.shared_scale_add non-aliased out rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.weighted_combine") op.inputs[0] = "y";
+    }
+    expectReject(bad, "moe.weighted_combine non-aliased out rejected");
+
     resetCalls();
     g_calls.return_code = -7;
     check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),

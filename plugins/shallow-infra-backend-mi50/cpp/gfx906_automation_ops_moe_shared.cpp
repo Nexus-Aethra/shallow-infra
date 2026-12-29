@@ -104,6 +104,9 @@ bool prepareSharedScaleAdd(void *, const BackendOpPrepareContext & ctx,
         !refMinBytes(&ctx.outputs[0], matrix_bytes, "out", err)) {
         return false;
     }
+    if (ctx.inputs[0].device_ptr != ctx.outputs[0].device_ptr) {
+        return fail(err, "moe.shared_scale_add requires in-place out input/output alias");
+    }
     auto * b = new SharedScaleAddBinding();
     b->out = static_cast<float *>(ctx.outputs[0].device_ptr);
     b->shared_down = static_cast<const float *>(ctx.inputs[1].device_ptr);
@@ -172,6 +175,9 @@ bool prepareWeightedCombine(void *, const BackendOpPrepareContext & ctx,
         !refMinBytes(&ctx.inputs[2], weight_bytes, "weights", err) ||
         !refMinBytes(&ctx.outputs[0], out_bytes, "out", err)) {
         return false;
+    }
+    if (ctx.inputs[0].device_ptr != ctx.outputs[0].device_ptr) {
+        return fail(err, "moe.weighted_combine requires in-place out input/output alias");
     }
     auto * b = new WeightedCombineBinding();
     b->out = static_cast<float *>(ctx.outputs[0].device_ptr);

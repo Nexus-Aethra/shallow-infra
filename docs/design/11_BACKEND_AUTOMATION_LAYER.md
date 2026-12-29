@@ -78,9 +78,13 @@ stride；`gdn.gated_rmsnorm` 要求 `norm_w` 输入并校验 shared/row stride �
 | QSA | `qsa.qk_preprocess` / `qsa.kv_append` / `qsa.attn` | `gfx906_qsa_attention_abi.h` |
 
 `moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` 已在本层封装，prepare
-校验 tokens/hidden/top_k 维度、乘法溢出、`initialize` 仅 0/1 以及各张量最小字节数。尚未封装：
-QSA indexer kernels、MTP 专用 kernel、以及 `gfx906_moe_ops` 的其余入口；可在后续 PR 按同一
-`BackendOpRegistry` 模式增量加入。
+校验 tokens/hidden/top_k 维度、乘法溢出、`initialize` 仅 0/1 以及各张量最小字节数；
+`moe.shared_scale_add` / `moe.weighted_combine` 还要求输入 `out` 与输出指向同一 device
+buffer（in-place alias），否则 fail-closed。`gfx906_moe_ops_kernels.cpp` 的 weighted
+combine kernel 已改为按 `hidden` 跨步循环，支持任意 hidden（不再受 256 列截断）。
+至此 `gfx906_moe_ops_abi.h` 的 5 个入口（softmax/topk/shared_gate/shared_scale_add/
+weighted_combine）全部封装；尚未封装：QSA indexer kernels、MTP 专用 kernel，可在后续 PR
+按同一 `BackendOpRegistry` 模式增量加入。
 
 MI50 插件导出：
 
@@ -104,8 +108,9 @@ void  si_mi50_backend_slot_plugin_destroy(void *);
     `moe.grouped` 量化几何、`moe.shared_gate`/`moe.shared_scale_add`/`moe.weighted_combine`、
     `gdn.gated_rmsnorm` 3 输入与 `ple.gate` 共享 value）、
     属性校验错误 fail-closed（page_stride 越界、renorm_floor<=0、shared op 缺维度/
-    输出过小/initialize 非 0/1、norm 缺权重、量化 stride 不匹配、rmsnorm eps=0 等负向断言）、kernel 返回错误传播、C ABI factory
-    创建/执行/销毁。
+    输出过小/initialize 非 0/1/非 aliased out、norm 缺权重、量化 stride 不匹配、rmsnorm eps=0
+    等负向断言）、kernel 返回错误传播、C ABI factory 创建/执行/销毁；真实 GPU
+    `engine/tests/test_gpu_moe.cpp` 增加 hidden=520 的 weighted_combine 与 shared 回归用例。
 - `bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh`：hipcc 全量编译插件，
   `nm -D` 校验 driver contract 与 slot plugin factory 导出、无 memory 符号嵌入。
 - 真实 GPU E2E（Qwen4 model 插件 emit tensors/ops → engine ModelSlotManager 挂载 → MI50

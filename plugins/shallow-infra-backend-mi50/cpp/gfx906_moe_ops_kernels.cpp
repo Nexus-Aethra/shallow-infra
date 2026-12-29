@@ -95,15 +95,15 @@ __global__ void moe_weighted_combine_f32_kernel(
     float * __restrict__ out, const float * __restrict__ expert_down,
     const float * __restrict__ weights, int top_k, int hidden, int initialize) {
     const int t = blockIdx.x;
-    const int d = threadIdx.x;
-    if (d >= hidden) return;
     const size_t out_off = static_cast<size_t>(t) * hidden;
-    float acc = initialize ? 0.0f : out[out_off + d];
-    for (int k = 0; k < top_k; ++k) {
-        const size_t down_idx = (static_cast<size_t>(t) * top_k + k) * hidden + d;
-        acc += weights[static_cast<size_t>(t) * top_k + k] * expert_down[down_idx];
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        float acc = initialize ? 0.0f : out[out_off + d];
+        for (int k = 0; k < top_k; ++k) {
+            const size_t down_idx = (static_cast<size_t>(t) * top_k + k) * hidden + d;
+            acc += weights[static_cast<size_t>(t) * top_k + k] * expert_down[down_idx];
+        }
+        out[out_off + d] = acc;
     }
-    out[out_off + d] = acc;
 }
 
 int launch_error(hipError_t err) {
