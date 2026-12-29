@@ -755,3 +755,16 @@
   2. N2：`map_uploaded_valid[0] = (map_event[0] != 0)`，初始上传未成功时不标记为已上传。
   3. N3：router D2H 固定页中转改用 `posix_memalign(4096, pin_bytes)` 精确页对齐分配，注册区间 `[raw, raw+pin_bytes)` 完整等于自身分配页块、不与相邻堆对象共享首尾页，根除与邻居页共享引发的跨界 SVM 敏感；析构 unreg 后指针置 nullptr。
 - 报告：`docs/reports/PERF_MOE_IO_SLOTMAP_20261229.md` 补 D-038 小节。
+
+## D-040 消除 map_host 页固定共享页重叠导致的析构期 hipHostUnregister abort（紧急稳定性修复）
+
+- 现象：PR #34/#35（D-037/38）合并后跑多进程默认基线 A/B 时，进程 teardown 阶段触发 ROCm 内部 `Memobj map does not have ptr: 0x...` → SIGABRT（rc=-6），`hipHostUnregister` 的 ROCm `guarantee` abort 无法被外层 try/catch 捕获。
+- 根因：`map_host` 是各层 `std::vector<int32_t>`（1KB）堆对象，D-037/38 对其 `data()` 做 4KB 页对齐外包注册后，`map_pin_range` 可能与相邻堆分配共享边界页；当重叠页注册/解注册导致 ROCm 内部映射被邻域解注册一并移除时，后续对该精确基址调用 `hipHostUnregister` 会在 `MemObjMap` 找不到 key 直接 abort。
+- 修复（源头消除重叠 + 驱动 ABI 包装层兜底防崩）：
+  1. `si_hip_gfx906_mem_host_unregister`（`gfx906_memory.cpp`）：在 `g_reg_mtx` 下仅当精确基址 `ptr` 在 `g_reg_ranges` 表中存在时才调用 `hipHostUnregister`（并先从表中移除以防异常路径重复调用）；未找到（重复解注册/非基址/非本进程注册）时清 `hipGetLastError()` 并返回 `-1` fail-closed，绝不进入 ROCm `hipHostUnregister`。
+  2. `map_host` 不再直接固定自身堆 vector 页：改为在 `setHostSource` 的 `pin_host_sources` 分支内分配两块独立的 `posix_memalign(4096, align4k(num_experts*4))` 独占页缓冲 `map_stage_pin[2]`（注册精确区间 `[sp, sp+stage_bytes)`，零邻居页共享），仅 `hostRegister==0` 记为 owned；未启用 pin 或注册失败时 `map_stage_pin[b]==nullptr` 回退直接从 `map_host` 上传。清理/重入路径先 `hostUnregister` 后 `std::free` 并置 nullptr。
+  3. `flushSlotMapAsync`（非 Fenced）上传源改为 `map_stage_pin[target]`（先 `memcpy` 1KB 内容）；`flushSlotMapAsyncFenced` 保持原 `map_host.data()` 直传不动（其 `consumer_compute_event` 分支仅做流等待不做 host 排空，避免 host staging 覆写竞态），无 pin staging 时回退 `map_host.data()`。H2D host 缓冲复用无数据竞争：覆写 `map_stage_pin[target]` 前已有原代码的 `map_event[target]` `eventReady`/`eventSync` 排空，且该 event 记录在同一 copy stream 的前一笔 H2D 之后，保证前一笔 DMA 已读完该 staging 页。`flushSlotMapIfUnchanged` 跳过路径完全不经 staging，亦不受影响。
+- 验证（wpp flock）：
+  - C ABI 专项测试 `/tmp/unreg_guard_test`：`reg=0 u1=0 u2_dup=-1 u3_nonbase=-1 u4_null=0`（重复/非基址解注册均安全返回 -1，零 abort）。
+  - 连续 8 次独立进程完整生命周期跑 `plugin_path_harness_main16`（每次含初始化、页注册、生成与析构解注册）：8/8 退出码 0，严格 ids/text 断言全部通过。
+  - 全量 W4 CPU 单测 7/7 PASS。

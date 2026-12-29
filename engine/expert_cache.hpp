@@ -467,7 +467,8 @@ private:
         int32_t * map_dev[2] = {nullptr, nullptr};
         uint64_t map_lease[2] = {0, 0};
         std::vector<int32_t> map_host;
-        void * map_pin_range = nullptr;  // owned page-aligned pin base (or nullptr)
+        void * map_stage_pin[2] = {nullptr, nullptr};  // posix_memalign'd registered H2D staging pages
+        size_t map_stage_pin_bytes = 0;
         std::vector<int32_t> map_uploaded[2];
         bool map_uploaded_valid[2] = {false, false};
         int map_active = 0;

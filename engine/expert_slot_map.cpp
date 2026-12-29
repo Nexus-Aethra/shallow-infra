@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -29,7 +30,14 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
         p->map_event[target] = 0;
     }
     const size_t bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
-    const uint64_t ev = be_->h2dAsync(p->map_dev[target], p->map_host.data(), bytes);
+    const void * src_host = p->map_host.data();
+    if (p->map_stage_pin[target] && p->map_stage_pin_bytes >= bytes) {
+        // The existing map_event[target] drain above already proved the prior
+        // H2D from this buffer completed reading it.
+        std::memcpy(p->map_stage_pin[target], p->map_host.data(), bytes);
+        src_host = p->map_stage_pin[target];
+    }
+    const uint64_t ev = be_->h2dAsync(p->map_dev[target], src_host, bytes);
     if (!ev) return 0;
     p->map_event[target] = ev;
     p->map_uploaded[target] = p->map_host;
@@ -71,6 +79,9 @@ uint64_t ExpertCache::flushSlotMapAsyncFenced(int layer,
             p->map_event[target] = 0;
         }
     }
+    // Keep legacy map_host source on the Fenced path: its consumer_compute_event
+    // branch uses stream-order waits rather than host-draining map_event[target],
+    // so overwriting host staging immediately would race in-flight DMA reads.
     const size_t bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
     const uint64_t ev = be_->h2dAsync(p->map_dev[target], p->map_host.data(), bytes);
     if (!ev) return 0;
