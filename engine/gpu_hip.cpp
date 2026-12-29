@@ -601,8 +601,10 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     if (args.slot_stride_gate_up != expect_gu || args.slot_stride_down != expect_d)
         return false;
 
-    // Large-ff fallback scratch (per-assignment h[ff] vectors).  The common
-    // case (ff*4 <= 32 KiB) uses dynamic shared memory inside the kernel.
+    // Small per-assignment h[ff] scratch for the row-parallel grouped-MoE
+    // path.  The backend falls back to the fused one-block kernel if this is
+    // absent; the engine always supplies it so decode top-k assignments get a
+    // grid covering all CUs instead of one block per assignment.
     SiGfxMoeGroupedArgs a{};
     a.gate_slots = args.gate_slots;
     a.up_slots = args.up_slots;
@@ -623,23 +625,21 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     a.x = args.x;
     a.out = args.out;
 
-    const size_t lds_bytes = static_cast<size_t>(args.ff) * sizeof(float);
-    if (lds_bytes > 32u * 1024u) {
-        const size_t need = static_cast<size_t>(args.n_tokens) * args.top_k * lds_bytes;
-        if (need > h->moe_scratch_cap) {
-            if (h->moe_scratch) {
-                gpu_free(h, h->moe_scratch, h->moe_scratch_cap);
-                h->moe_scratch = nullptr;
-                h->moe_scratch_cap = 0;
-            }
-            void * p = gpu_alloc(h, need);
-            if (!p) return false;
-            h->moe_scratch = p;
-            h->moe_scratch_cap = need;
+    const size_t h_bytes = static_cast<size_t>(args.ff) * sizeof(float);
+    const size_t need = static_cast<size_t>(args.n_tokens) * args.top_k * h_bytes;
+    if (need > h->moe_scratch_cap) {
+        if (h->moe_scratch) {
+            gpu_free(h, h->moe_scratch, h->moe_scratch_cap);
+            h->moe_scratch = nullptr;
+            h->moe_scratch_cap = 0;
         }
-        a.scratch = h->moe_scratch;
-        a.scratch_bytes = h->moe_scratch_cap;
+        void * p = gpu_alloc(h, need);
+        if (!p) return false;
+        h->moe_scratch = p;
+        h->moe_scratch_cap = need;
     }
+    a.scratch = h->moe_scratch;
+    a.scratch_bytes = h->moe_scratch_cap;
 
     // The MoE kernel atomically accumulates into out; zero it on the same
     // compute stream before launch (stream ordering makes this race-free).

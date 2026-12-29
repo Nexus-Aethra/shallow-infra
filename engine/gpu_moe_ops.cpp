@@ -2,6 +2,7 @@
 #include "gpu_vec.hpp"
 
 #include "gfx906_moe_ops_abi.h"
+#include "gfx906_moe_shared_expert_abi.h"
 #include "gfx906_vec_abi.h"
 
 namespace si {
@@ -96,6 +97,31 @@ bool gpu_moe_shared_expert_f32(GpuHandle * h, const float * x,
     if (!h || !x || !gate_weight || !up_weight || !down_weight || !gate_inp ||
         !gate || !up || !hidden_ff || !shared_down || !shared_gate || !out ||
         tokens <= 0 || hidden <= 0 || expert_ff <= 0) return false;
+
+    // Fused dense shared-expert path: one shared_gate launch + two row-parallel
+    // kernels (gate/up+SwiGLU, down*shared_gate+out).  Used when gate/up share
+    // a quant kind supported by the fused kernels; otherwise keep the generic
+    // six-op fallback below.
+    if (gate_weight_type == up_weight_type) {
+        if (!gpu_moe_shared_gate_f32(h, x, gate_inp, shared_gate, tokens, hidden))
+            return false;
+        SiGfxMoeSharedExpertArgs sa{};
+        sa.x = x;
+        sa.gate_weight = gate_weight;
+        sa.up_weight = up_weight;
+        sa.down_weight = down_weight;
+        sa.shared_gate = shared_gate;
+        sa.hidden_ff = hidden_ff;
+        sa.out = out;
+        sa.gate_w_type = gate_weight_type;
+        sa.down_w_type = down_weight_type;
+        sa.tokens = tokens;
+        sa.hidden = hidden;
+        sa.ff = expert_ff;
+        const int frc = si_hip_gfx906_moe_shared_expert_on_stream(
+            gpu_compute_stream(h), &sa);
+        if (frc == 0) return true;
+    }
 
     if (!gpu_matmul(h, gate_weight, gate_weight_type, expert_ff, hidden,
                     tokens, x, gate))
