@@ -264,23 +264,62 @@ namespace si {
                                         (size_t)cfg.hidden);
             }
             if (!x_dev) throw std::runtime_error("W3 MoE activation slot unavailable");
+            static const bool overlap_shared = [] {
+                const char * e = std::getenv("SI_W5_MOE_OVERLAP_SHARED");
+                return !(e && e[0] == '0');
+            }();
             auto tp = std::chrono::steady_clock::now();
             const W3Route route = moe_route_w3(L, x_dev, false);
             perf_moe_route_ms +=
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tp).count();
-            tp = std::chrono::steady_clock::now();
-            float * routed_dev = run_w4_routed_experts(
-                L, il, route.experts, route.probs, x_dev);
-            perf_moe_routed_ms +=
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - tp).count();
-            tp = std::chrono::steady_clock::now();
-            std::vector<float> out = run_w3_shared_expert(
-                L, routed_dev, x_dev, out_dev != nullptr, out_dev);
-            perf_moe_shared_ms +=
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - tp).count();
+            std::vector<float> out;
+            float * routed_dev = nullptr;
+            if (overlap_shared) {
+                // Launch shared expert into its own zeroed resident buffer BEFORE
+                // run_w4_routed_experts: shared kernels execute on compute_stream
+                // concurrently with host planLayer / expert H2D PCIe transfers.
+                // Final merge is one float add out = routed + shared on the same
+                // stream (IEEE-754 R + (0 + S) == R + S, bit-exact with legacy).
+                float * sh_tmp = chain->resident(kSlotMoeSharedOvOut, (size_t)hidden);
+                if (!sh_tmp || !gpu_fill_zero_f32(gpu, sh_tmp, hidden))
+                    throw std::runtime_error("W3 shared overlap buffer init failed");
+                float * sh_keep = nullptr;
+                (void)run_w3_shared_expert(L, sh_tmp, x_dev, true, &sh_keep);
+                tp = std::chrono::steady_clock::now();
+                routed_dev = run_w4_routed_experts(
+                    L, il, route.experts, route.probs, x_dev);
+                perf_moe_routed_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tp).count();
+                tp = std::chrono::steady_clock::now();
+                if (!gpu_residual_add_f32(gpu, routed_dev, routed_dev, sh_tmp,
+                                          static_cast<int>(hidden)))
+                    throw std::runtime_error("W3 shared overlap combine failed");
+                perf_moe_shared_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tp).count();
+                if (!out_dev) {
+                    out.resize((size_t)hidden);
+                    const GpuDownload req = {out.data(), routed_dev,
+                                             static_cast<size_t>(hidden) * sizeof(float)};
+                    if (!chain->downloadSync(&req, 1))
+                        throw std::runtime_error("W3 shared overlap download failed");
+                }
+            } else {
+                tp = std::chrono::steady_clock::now();
+                routed_dev = run_w4_routed_experts(
+                    L, il, route.experts, route.probs, x_dev);
+                perf_moe_routed_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tp).count();
+                tp = std::chrono::steady_clock::now();
+                out = run_w3_shared_expert(
+                    L, routed_dev, x_dev, out_dev != nullptr, out_dev);
+                perf_moe_shared_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tp).count();
+            }
             // Legacy path: shared-expert boundary above already drained the compute
             // stream.  keep_device (dev_act): no host boundary here; endStep only
             // deactivates ledger residency (no lease/memory release), and later
@@ -290,7 +329,10 @@ namespace si {
             // the compute stream may still be waiting on, dev_act defers the single
             // endStep to the head token boundary after compute has drained.
             if (!defer_end_step) runtime_->experts()->endStep();
-            if (out_dev) return {};
+            if (out_dev) {
+                if (overlap_shared) *out_dev = routed_dev;
+                return {};
+            }
             dump("ffn_moe_out", il, out.data(), out.size());
             dump("ffn_out", il, out.data(), out.size());
             return out;
