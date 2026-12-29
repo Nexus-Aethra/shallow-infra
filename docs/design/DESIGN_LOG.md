@@ -733,3 +733,16 @@
   - `run_w4_tests.sh` CPU 全过（`test_expert_cache` 166、`test_predictor_bridge` 86、`test_vram_w4_integration` 506、`test_w7_expert_sync` 802 checks）；GPU smoke 新增跨界字节一致性测试通过（`test_expert_cache` OK 219 checks，`partial-SVM cross-boundary H2D OK`），结束后 VRAM 同样回到 408,883,200B。
   - 插件路径 harness 无回归（PR #31/#32 已验证 D-034/D-035 主路径 ~84–93ms/token 与 main 输出一致）。
 - 报告：`docs/reports/FIX_PIN_PARTIAL_SVM_20261229.md`。
+
+## D-037 槽位图按需上传与 router 固定页 D2H（消 MoE 层内 host 串行开销）
+
+- 定位依据（逐子调用 chrono 插桩，`moe_route_w3` + `run_w4_routed_experts` 9 段计时，20 forward / 800 层均值）：
+  - `routeDL`（router `downloadSync`）0.569ms/层（~22.8ms/token）；`planLayer` 0.371ms/层（其中大头为 demand-miss `issueExpertLoad` 的 worker batch 派发阻塞）；`flushSlotMapAsync` **0.161ms/层（~6.4ms/token，仅传 1KB slot_map）**；`router_enq` 0.053ms/层、`setAssign` 0.027ms/层、`poll` 0.008ms/层。
+  - 同时微基准测得 grouped MoE 算子本体吞吐良好（top-8 行并行 + memset 171–178 GB/s，40 层纯 kernel 时间仅 ~3.6ms/token；`q4k matvec` 130–175 GB/s），证明当时 60ms+ 级瓶颈不在 MoE GEMV 算力而在层内 host/PCIe 串行。
+- 改动（严格保持模型输出与既有单测契约不变）：
+  1. `map_host` 页锁定（`ExpertCache::initPool` 一次性 `hostRegister` 页对齐区间，池清理处随 `pin_ranges` 一同 `hostUnregister`）：消除每次上传 1KB slot_map 时的 pageable 驱动 staging。
+  2. 新增 `ExpertCache::flushSlotMapIfUnchanged(int layer)`（不动 legacy `flushSlotMapAsync` 的非零返回/双缓冲翻转契约，既有测试零改动）：当 `map_host` 与当前 `map_active` 设备缓冲已上传内容一致时，直接返回当前活跃 `map_event`（或 `pollSlotMap` 已释放后的 0，DMA 已完成），不重复 H2D、不翻转 `map_active`；生产路径 `run_w4_routed_experts` 改用该方法，调用处既有 `waitComputePreferred(map_event)` 对 0 与非零事件均安全。
+  3. `planLayer` 内去掉每次调用两次 `std::set<uint16_t>` 红黑树堆分配（`cur` 仅 top_k 个元素、`pred` 小集合），改为小 `vector` 线性查找 lambda，语义等价且零额外堆分配。
+  4. `moe_route_w3` 增加默认参数 `need_weights = true`（MTP 等默认调用方仍下载 `weights`，行为不变）；主 forward 传 `false` 免掉第 3 路 `weights` D2H（主路径专家权重已由 `setAssignmentsDevice` 直接在设备侧使用 `weights_dev`）。router D2H 统一先落常驻 `malloc` 固定页中转块（页对齐外包 `gpu_host_register`，仅 `hrc==0` 时析构 `gpu_host_unregister`；`hrc<0` 回退直接 D2H 进 `std::vector`），完成后 `memcpy` 回 `W3Route`。
+- 测试：新增独立单测 TU `engine/tests/test_moe_slotmap_opt.cpp`（注册进 `run_w4_tests.sh`，避免向已 880 行的 `test_expert_cache.cpp` 继续堆行数）：覆盖不变时跳过 H2D/不翻转 `map_active`、legacy 双缓冲交替契约保持、脏映射正常上传并字节一致、未知层安全返回 0。
+- 报告：`docs/reports/PERF_MOE_IO_SLOTMAP_20261229.md`。
