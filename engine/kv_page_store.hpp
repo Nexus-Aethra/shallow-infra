@@ -75,10 +75,11 @@ public:
     // Concurrent batch H2D when the backend supports it (default: sequential
     // h2dAsync).  On failure every event created by this call is released and
     // out_events is zeroed (caller must not release partially-filled entries).
-    // Page-lock/unlock an existing host range (default: no-op true).  Never
-    // invalidates pageable copy fallback.
-    virtual bool hostRegister(void * host_ptr, size_t bytes) {
-        (void)host_ptr; (void)bytes; return true;
+    // Page-lock an existing host range (default: no-op success owned).  Return
+    // 0 = registered/owned (caller must hostUnregister), 1 = already registered
+    // elsewhere (do NOT hostUnregister), <0 = failure (fallback pageable).
+    virtual int hostRegister(void * host_ptr, size_t bytes) {
+        (void)host_ptr; (void)bytes; return 0;
     }
     virtual bool hostUnregister(void * host_ptr) {
         (void)host_ptr; return true;
