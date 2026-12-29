@@ -25,6 +25,7 @@ struct Calls {
     int shared_gate = 0, shared_scale_add = 0, weighted_combine = 0;
     int swiglu = 0, hc_mix = 0, qsa_attn = 0, gdn_norm = 0, ple_gate = 0;
     int qsa_append = 0, qsa_pre = 0;
+    int idx_append = 0, idx_prepare = 0, idx_select = 0, idx_zero = 0, idx_dense = 0;
     void * last_stream = nullptr;
     int last_qgemv_type = -1, last_qgemv_rows = 0, last_qgemv_cols = 0;
     size_t last_qgemv_row_bytes = 0;
@@ -36,6 +37,17 @@ struct Calls {
     int last_sg_tokens = 0, last_sg_hidden = 0;
     int last_sc_tokens = 0, last_sc_hidden = 0;
     int last_wc_tokens = 0, last_wc_topk = 0, last_wc_hidden = 0, last_wc_init = -1;
+    int last_ia_M = 0, last_ia_pos0 = 0, last_ia_cap_cells = 0, last_ia_cap_pools = 0;
+    int last_ia_idx_dim = 0, last_ia_kpool = 0, last_ia_rope_dim = 0;
+    float last_ia_rope_base = 0.0f, last_ia_eps = 0.0f;
+    int last_ip_M = 0, last_ip_pos0 = 0, last_ip_heads = 0, last_ip_idx_dim = 0;
+    int last_ip_rope_dim = 0;
+    float last_ip_rope_base = 0.0f, last_ip_eps = 0.0f;
+    int last_is_M = 0, last_is_pos0 = 0, last_is_heads = 0, last_is_idx_dim = 0;
+    int last_is_kpool = 0, last_is_topk = 0, last_is_npool = 0, last_is_pstride = 0;
+    int last_is_cstride = 0, last_is_dense = -1;
+    float last_is_scale = 0.0f;
+    int last_id_M = 0, last_id_pos0 = 0, last_id_cstride = 0, last_id_cap = 0;
     int return_code = 0;
 } g_calls;
 
@@ -163,6 +175,53 @@ int si_hip_gfx906_qsa_attn_f32(void * stream, const float *, const float *, cons
                               int, int, int, int, int, int, float) {
     g_calls.qsa_attn++; g_calls.last_stream = stream; return g_calls.return_code;
 }
+int si_hip_gfx906_qsa_idx_append_pool(
+    void * stream, const float *, float *, float *, int M, int pos0, int cap_cells,
+    int cap_pools, int idx_dim, int kpool, const float *, int rope_dim,
+    float rope_base, float eps) {
+    g_calls.idx_append++; g_calls.last_stream = stream;
+    g_calls.last_ia_M = M; g_calls.last_ia_pos0 = pos0;
+    g_calls.last_ia_cap_cells = cap_cells; g_calls.last_ia_cap_pools = cap_pools;
+    g_calls.last_ia_idx_dim = idx_dim; g_calls.last_ia_kpool = kpool;
+    g_calls.last_ia_rope_dim = rope_dim; g_calls.last_ia_rope_base = rope_base;
+    g_calls.last_ia_eps = eps;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_idx_prepare_q(
+    void * stream, const float *, float *, int M, int pos0, int n_heads, int idx_dim,
+    const float *, int rope_dim, float rope_base, float eps) {
+    g_calls.idx_prepare++; g_calls.last_stream = stream;
+    g_calls.last_ip_M = M; g_calls.last_ip_pos0 = pos0;
+    g_calls.last_ip_heads = n_heads; g_calls.last_ip_idx_dim = idx_dim;
+    g_calls.last_ip_rope_dim = rope_dim; g_calls.last_ip_rope_base = rope_base;
+    g_calls.last_ip_eps = eps;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_idx_select(
+    void * stream, const float *, const float *, float *, int32_t *, int32_t *,
+    int32_t *, int32_t *, int64_t *, int M, int pos0, int n_heads, int idx_dim,
+    int kpool, int top_k_cells, int n_pool_stride, int pools_stride, int cells_stride,
+    int dense_mode, float scale, int32_t *) {
+    g_calls.idx_select++; g_calls.last_stream = stream;
+    g_calls.last_is_M = M; g_calls.last_is_pos0 = pos0;
+    g_calls.last_is_heads = n_heads; g_calls.last_is_idx_dim = idx_dim;
+    g_calls.last_is_kpool = kpool; g_calls.last_is_topk = top_k_cells;
+    g_calls.last_is_npool = n_pool_stride; g_calls.last_is_pstride = pools_stride;
+    g_calls.last_is_cstride = cells_stride; g_calls.last_is_dense = dense_mode;
+    g_calls.last_is_scale = scale;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_idx_stats_zero(void * stream, int64_t *) {
+    g_calls.idx_zero++; g_calls.last_stream = stream; return g_calls.return_code;
+}
+int si_hip_gfx906_qsa_idx_dense_cells(
+    void * stream, int32_t *, int32_t *, int64_t *, int M, int pos0,
+    int cells_stride, int cap_cells) {
+    g_calls.idx_dense++; g_calls.last_stream = stream;
+    g_calls.last_id_M = M; g_calls.last_id_pos0 = pos0;
+    g_calls.last_id_cstride = cells_stride; g_calls.last_id_cap = cap_cells;
+    return g_calls.return_code;
+}
 } // extern "C"
 
 namespace {
@@ -191,6 +250,19 @@ struct Fixture {
     std::vector<uint8_t> vpool = std::vector<uint8_t>(512, 0);
     std::vector<uint8_t> blocktable = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> qout = std::vector<uint8_t>(512, 0);
+    std::vector<uint8_t> idx_new = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> idx_cache = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_pools = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_norm = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> idx_qin = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_qout = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_scores = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_sel = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_pcount = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> idx_cells = std::vector<uint8_t>(128, 0);
+    std::vector<uint8_t> idx_ccount = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> idx_stats = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> idx_err = std::vector<uint8_t>(64, 0);
     uint32_t gen_table[4] = {};
 
     std::vector<NonExpertParamRegion> regions;
@@ -233,6 +305,19 @@ struct Fixture {
         addRegion("vpool", vpool);
         addRegion("blocktable", blocktable);
         addRegion("qout", qout);
+        addRegion("idx_new", idx_new);
+        addRegion("idx_cache", idx_cache);
+        addRegion("idx_pools", idx_pools);
+        addRegion("idx_norm", idx_norm);
+        addRegion("idx_qin", idx_qin);
+        addRegion("idx_qout", idx_qout);
+        addRegion("idx_scores", idx_scores);
+        addRegion("idx_sel", idx_sel);
+        addRegion("idx_pcount", idx_pcount);
+        addRegion("idx_cells", idx_cells);
+        addRegion("idx_ccount", idx_ccount);
+        addRegion("idx_stats", idx_stats);
+        addRegion("idx_err", idx_err);
 
         expert.layer = 0;
         expert.num_experts = 4;
@@ -275,6 +360,19 @@ struct Fixture {
         addTensor("blocktable", "non_expert:blocktable", 16);
         addTensor("qout", "non_expert:qout", 64);
         addTensor("pvalue", "non_expert:q", 16);
+        addTensor("idx_new", "non_expert:idx_new", 32);
+        addTensor("idx_cache", "non_expert:idx_cache", 128);
+        addTensor("idx_pools", "non_expert:idx_pools", 64);
+        addTensor("idx_norm", "non_expert:idx_norm", 16);
+        addTensor("idx_q_in", "non_expert:idx_qin", 64);
+        addTensor("idx_q_out", "non_expert:idx_qout", 64);
+        addTensor("idx_scores", "non_expert:idx_scores", 24);
+        addTensor("idx_sel_pools", "non_expert:idx_sel", 16);
+        addTensor("idx_pools_count", "non_expert:idx_pcount", 8);
+        addTensor("idx_cells", "non_expert:idx_cells", 64);
+        addTensor("idx_cells_count", "non_expert:idx_ccount", 8);
+        addTensor("idx_stats", "non_expert:idx_stats", 24);
+        addTensor("idx_err", "non_expert:idx_err", 4);
 
         plan.model_id = "mi50-test";
         auto addOp = [&](const std::string & name, const std::string & op,
@@ -333,6 +431,27 @@ struct Fixture {
                {"n_logical_pages", "2"}, {"page_stride_elems", "16"},
                {"cells_stride", "0"}, {"dense", "1"}, {"has_gate", "0"},
                {"scale", "0.5"}});
+        addOp("idxstatszero", "qsa.idx_stats_zero", {"idx_stats"}, {}, {});
+        addOp("idxappend", "qsa.idx_append_pool",
+              {"idx_new", "idx_cache", "idx_pools", "idx_norm"}, {},
+              {{"M", "2"}, {"pos0", "4"}, {"cap_cells", "8"}, {"cap_pools", "4"},
+               {"idx_dim", "4"}, {"kpool", "2"}, {"rope_dim", "4"},
+               {"rope_base", "10000"}, {"eps", "1e-5"}});
+        addOp("idxprep", "qsa.idx_prepare_q", {"idx_q_in", "idx_norm"}, {"idx_q_out"},
+              {{"M", "2"}, {"pos0", "4"}, {"n_heads", "2"}, {"idx_dim", "4"},
+               {"rope_dim", "4"}, {"rope_base", "10000"}, {"eps", "1e-5"}});
+        addOp("idxselect", "qsa.idx_select",
+              {"idx_q_out", "idx_pools", "idx_stats", "idx_err"},
+              {"idx_scores", "idx_sel_pools", "idx_pools_count", "idx_cells",
+               "idx_cells_count"},
+              {{"M", "2"}, {"pos0", "4"}, {"n_heads", "2"}, {"idx_dim", "4"},
+               {"kpool", "2"}, {"top_k_cells", "4"}, {"n_pool_stride", "3"},
+               {"pools_stride", "2"}, {"cells_stride", "5"}, {"dense", "0"},
+               {"scale", "0.5"}});
+        addOp("idxdense", "qsa.idx_dense_cells", {"idx_stats"},
+              {"idx_cells", "idx_cells_count"},
+              {{"M", "2"}, {"pos0", "4"}, {"cells_stride", "6"},
+               {"cap_cells", "8"}});
     }
 };
 
@@ -346,7 +465,7 @@ void testAutomationFlow() {
     std::string err;
     check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
           "MI50 generateScript succeeds");
-    check(script != nullptr && plugin.opCount(script) == 17, "seventeen MI50 ops compiled");
+    check(script != nullptr && plugin.opCount(script) == 22, "twenty-two MI50 ops compiled");
     BackendRunRequest req;
     req.stream = reinterpret_cast<void *>(0xabc);
     req.expected_generation = 11;
@@ -375,6 +494,28 @@ void testAutomationFlow() {
     check(g_calls.weighted_combine == 1 && g_calls.last_wc_tokens == 1 &&
               g_calls.last_wc_topk == 2 && g_calls.last_wc_hidden == 4 &&
               g_calls.last_wc_init == 1, "moe.weighted_combine launched with attrs");
+    check(g_calls.idx_zero == 1 && g_calls.idx_append == 1 &&
+              g_calls.idx_prepare == 1 && g_calls.idx_select == 1 &&
+              g_calls.idx_dense == 1 && g_calls.last_stream == req.stream,
+          "QSA indexer ops launched on request stream");
+    check(g_calls.last_ia_M == 2 && g_calls.last_ia_pos0 == 4 &&
+              g_calls.last_ia_cap_cells == 8 && g_calls.last_ia_cap_pools == 4 &&
+              g_calls.last_ia_idx_dim == 4 && g_calls.last_ia_kpool == 2 &&
+              g_calls.last_ia_rope_dim == 4 && g_calls.last_ia_rope_base == 10000.0f &&
+              g_calls.last_ia_eps == 1e-5f, "qsa.idx_append_pool attrs forwarded");
+    check(g_calls.last_ip_M == 2 && g_calls.last_ip_pos0 == 4 &&
+              g_calls.last_ip_heads == 2 && g_calls.last_ip_idx_dim == 4 &&
+              g_calls.last_ip_rope_dim == 4 && g_calls.last_ip_rope_base == 10000.0f &&
+              g_calls.last_ip_eps == 1e-5f, "qsa.idx_prepare_q attrs forwarded");
+    check(g_calls.last_is_M == 2 && g_calls.last_is_pos0 == 4 &&
+              g_calls.last_is_heads == 2 && g_calls.last_is_idx_dim == 4 &&
+              g_calls.last_is_kpool == 2 && g_calls.last_is_topk == 4 &&
+              g_calls.last_is_npool == 3 && g_calls.last_is_pstride == 2 &&
+              g_calls.last_is_cstride == 5 && g_calls.last_is_dense == 0 &&
+              g_calls.last_is_scale == 0.5f, "qsa.idx_select attrs forwarded");
+    check(g_calls.last_id_M == 2 && g_calls.last_id_pos0 == 4 &&
+              g_calls.last_id_cstride == 6 && g_calls.last_id_cap == 8,
+          "qsa.idx_dense_cells attrs forwarded");
     check(g_calls.add == 1, "vec.add launched");
     check(g_calls.swiglu == 1 && g_calls.hc_mix == 1 && g_calls.qsa_attn == 1 &&
               g_calls.gdn_norm == 1 && g_calls.ple_gate == 1 &&
@@ -482,6 +623,84 @@ void testErrors() {
         if (op.op == "moe.weighted_combine") op.inputs[0] = "y";
     }
     expectReject(bad, "moe.weighted_combine non-aliased out rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_append_pool") op.attrs["cap_cells"] = "4";
+    }
+    expectReject(bad, "qsa.idx_append_pool cap_cells overflow rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_append_pool") op.attrs["rope_dim"] = "3";
+    }
+    expectReject(bad, "qsa.idx_append_pool odd rope_dim rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_append_pool") op.attrs.erase("kpool");
+    }
+    expectReject(bad, "qsa.idx_append_pool missing kpool rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "idx_new") t.bytes = 16;
+    }
+    expectReject(bad, "qsa.idx_append_pool too-small raw_new rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_prepare_q") op.attrs["rope_dim"] = "3";
+    }
+    expectReject(bad, "qsa.idx_prepare_q odd rope_dim rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "idx_q_out") t.bytes = 32;
+    }
+    expectReject(bad, "qsa.idx_prepare_q too-small q_out rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_select") op.attrs["n_pool_stride"] = "2";
+    }
+    expectReject(bad, "qsa.idx_select n_pool_stride below max_n_pool rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_select") op.attrs["pools_stride"] = "1";
+    }
+    expectReject(bad, "qsa.idx_select pools_stride below top pools rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_select") op.attrs["cells_stride"] = "4";
+    }
+    expectReject(bad, "qsa.idx_select cells_stride below need_cells rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_select") op.attrs["dense"] = "1";
+    }
+    expectReject(bad, "qsa.idx_select dense cells_stride below pos0+M rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_dense_cells") op.attrs["cap_cells"] = "5";
+    }
+    expectReject(bad, "qsa.idx_dense_cells cap_cells below pos0+M rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "qsa.idx_dense_cells") op.attrs["cells_stride"] = "5";
+    }
+    expectReject(bad, "qsa.idx_dense_cells cells_stride below pos0+M rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "idx_stats") t.bytes = 16;
+    }
+    expectReject(bad, "qsa.idx_stats_zero too-small stats rejected");
 
     resetCalls();
     g_calls.return_code = -7;

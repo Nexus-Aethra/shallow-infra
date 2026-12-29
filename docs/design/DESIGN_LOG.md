@@ -203,3 +203,23 @@
 - 验证：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc 全量插件
   构建与 helper 库构建通过；MI50 真机 `test_gpu_moe` 通过
   （`checks=49 failures=0`，含 hidden=520 用例）。
+
+## D-018 Backend QSA lightning-indexer 自动化算子（2026-12-29）
+
+- 新增 `gfx906_automation_ops_qsa_indexer.cpp`，通过 `BackendOpRegistry` 封装
+  `gfx906_qsa_indexer_abi.h` 的全部 5 个入口：
+  - `qsa.idx_append_pool`：`raw_new [M,idx_dim]` + `raw_cache [cap_cells,idx_dim]` +
+    `pools [cap_pools,idx_dim]`（+可选 `norm_w [idx_dim]`），原地追加/池化，outputs 0；
+  - `qsa.idx_prepare_q`：`q_in [M,n_heads,idx_dim]`（+可选 `norm_w`）→ `q_out`，允许 alias；
+  - `qsa.idx_select`：`q, pools`（+可选 `stats_dev`、`err_code_dev`）→
+    `scores_out, sel_pools_out, pools_count_out, cells_out, cells_count_out`；
+  - `qsa.idx_stats_zero`：`stats_dev [3] int64` 异步清零；
+  - `qsa.idx_dense_cells`：可选 `stats_dev` → `cells_out, cells_count_out`。
+- prepare 严格校验维度、rope_dim 偶性/上界、`pos0+M`/元素/字节溢出，以及
+  `cap_cells/cap_pools/n_pool_stride/pools_stride/cells_stride` 容量约束（与 raw ABI
+  的 ARG/DIM/CAP 规则一致），launch 只异步提交到 `BackendRunRequest.stream`。
+- `test_gfx906_automation` fixture 扩展至 22 个 op，覆盖 5 个新算子属性/stream 透传与
+  cap_cells 越界、odd rope_dim、missing attr、too-small tensor、n_pool_stride/
+  pools_stride/cells_stride 越界、dense cells_stride、stats too-small 等负向断言。
+- 验证：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc
+  `build_clevis_plugin.sh` 全量插件构建通过。
