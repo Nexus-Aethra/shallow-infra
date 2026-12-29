@@ -646,19 +646,20 @@ bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
     return true;
 }
 
-uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes) {
+uint64_t gpu_d2h_async(GpuHandle * h, void * dst_host, const void * src_dev, size_t nbytes, void * stream_override) {
     if (!h || !dst_host || !src_dev || nbytes == 0) return 0;
-    if (!h->copy_stream) {
+    void * st = stream_override ? stream_override : h->copy_stream;
+    if (!st) {
         if (si_hip_gfx906_mem_d2h(dst_host, src_dev, nbytes, nullptr) != 0) return 0;
         h->stats.d2h_bytes += nbytes;
         ++h->stats.copy_ops;
         return record_event_on(h, h->compute_stream);
     }
-    // Caller orders this copy after compute via gpu_event_wait_copy(marker).
-    if (si_hip_gfx906_mem_d2h(dst_host, src_dev, nbytes, h->copy_stream) != 0) return 0;
+    // Default path: caller orders copy after compute via gpu_event_wait_copy(marker).
+    if (si_hip_gfx906_mem_d2h(dst_host, src_dev, nbytes, st) != 0) return 0;
     h->stats.d2h_bytes += nbytes;
     ++h->stats.copy_ops;
-    return record_event_on(h, h->copy_stream);
+    return record_event_on(h, st);
 }
 
 uint64_t gpu_d2d_async(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nbytes) {

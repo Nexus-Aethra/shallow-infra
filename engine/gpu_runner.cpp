@@ -1,6 +1,5 @@
 // W5 GPU execution-chain helper implementation.
 #include "gpu_runner.hpp"
-#include "gfx906_memory_abi.h"
 
 #include "engine_runtime.hpp"
 #include "page_manager.hpp"
@@ -109,39 +108,40 @@ bool GpuChainRunner::downloadSync(const GpuDownload * reqs, int n_reqs, int reas
     if (!h_ || n_reqs < 0 || (n_reqs > 0 && !reqs)) return false;
     SyncReasonScope reason_scope(reason);
 
-    // D-039 default: issue the D2H copies directly on compute_stream, which
-    // already serializes them after all prior router/compute kernels.  Because
-    // downloadSync blocks the host until these copies finish, the compute
-    // stream is drained on return just as with the legacy compute-marker +
-    // copy-stream handoff -- minus one cross-stream hipStreamWaitEvent and
-    // marker round-trip per layer boundary.
+    // D-039 default: enqueue D2H directly on compute_stream (already ordered
+    // after all prior compute kernels), reusing gpu_d2h_async's stats and event
+    // tracking via stream_override.  Blocks host on the last FIFO event and
+    // releases every event handle.  SI_W5_LEGACY_DL_COPY_STREAM=1 opts out.
     static const bool legacy_copy_stream = [] {
         const char * e = std::getenv("SI_W5_LEGACY_DL_COPY_STREAM");
         return e && e[0] == '1';
     }();
     void * cs = gpu_compute_stream(h_);
-    if (!legacy_copy_stream && cs != nullptr) {
+    if (!legacy_copy_stream && cs != nullptr && n_reqs > 0) {
+        std::vector<uint64_t> evs;
+        evs.reserve(static_cast<size_t>(n_reqs));
         bool ok = true;
         for (int i = 0; i < n_reqs && ok; ++i) {
             if (!reqs[i].host || !reqs[i].dev || reqs[i].bytes == 0) {
                 ok = false;
                 break;
             }
-            if (si_hip_gfx906_mem_d2h(reqs[i].host, reqs[i].dev, reqs[i].bytes, cs) != 0)
-                ok = false;
+            const uint64_t ev = gpu_d2h_async(h_, reqs[i].host, reqs[i].dev, reqs[i].bytes, cs);
+            if (ev == 0) { ok = false; break; }
+            evs.push_back(ev);
             counters_.host_staging_bytes += reqs[i].bytes;
         }
-        const uint64_t ev = ok ? gpu_compute_marker(h_) : 0;
-        if (ev == 0 || !gpu_event_sync(h_, ev)) {
-            if (ev != 0) gpu_event_release(h_, ev);
+        if (!ok || evs.empty() || !gpu_event_sync(h_, evs.back())) {
+            for (uint64_t e : evs) gpu_event_release(h_, e);
             (void)gpu_compute_sync(h_);
             (void)gpu_copy_sync(h_);
             releasePendingEvents();
             return false;
         }
-        gpu_event_release(h_, ev);
+        for (uint64_t e : evs) gpu_event_release(h_, e);
         releasePendingEvents();
         ++counters_.host_boundaries;
+        if (reason == GPU_SYNC_TOKEN_BOUNDARY) pipe_->noteBoundarySynced();
         return true;
     }
 
@@ -181,6 +181,7 @@ bool GpuChainRunner::downloadSync(const GpuDownload * reqs, int n_reqs, int reas
     }
     releasePendingEvents();
     ++counters_.host_boundaries;
+    if (reason == GPU_SYNC_TOKEN_BOUNDARY) pipe_->noteBoundarySynced();
     return true;
 }
 
