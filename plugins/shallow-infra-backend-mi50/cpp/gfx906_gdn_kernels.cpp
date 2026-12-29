@@ -26,7 +26,7 @@ __global__ void gdn_conv1d_silu_f32_kernel(
     const float * __restrict__ conv_w,
     float * __restrict__ hist, float * __restrict__ out, int out_row_stride,
     int T, int channels, int conv_k, int hist_len) {
-    const int ch = blockIdx.x;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels) return;
     float * h = hist + static_cast<size_t>(ch) * hist_len;
     const float * w = conv_w + static_cast<size_t>(ch) * conv_k;
@@ -123,7 +123,8 @@ extern "C" int si_hip_gfx906_gdn_conv1d_silu_f32(
         hist_len != conv_k - 1 || x_row_stride < channels || out_row_stride < channels)
         return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    gdn_conv1d_silu_f32_kernel<<<channels, 1, 0, s>>>(
+    const int blocks = (channels - 1) / w3::kBlockThreads + 1;
+    gdn_conv1d_silu_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         x, x_row_stride, conv_w, hist, out, out_row_stride, T, channels, conv_k, hist_len);
     return launch_error(hipGetLastError());
 }
