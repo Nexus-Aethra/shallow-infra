@@ -558,6 +558,15 @@ bool EngineRuntime::initW4Infra(std::string * err) {
         // Qwen4 layer/expert constant.
         pc.predict_k = std::min(spec_.moe.n_experts,
                                 std::max(1, spec_.moe.top_k * 2));
+        // Prefetch admission floor: only speculate on candidates whose router
+        // probability is meaningfully above uniform (5x 1/n_experts).  On the
+        // current synchronous pageable H2D path every speculative copy costs
+        // host time on the critical path; the low-confidence tail (ranks
+        // beyond the routed top_k) hit rarely and mostly burns H2D bandwidth.
+        // Model-derived from n_experts; SI_W5_PREDICT_MIN_PROB still overrides
+        // it in PredictorBridge (including an explicit 0 to disable).
+        if (pc.min_confidence <= 0.0)
+            pc.min_confidence = 5.0 / static_cast<double>(spec_.moe.n_experts);
         predictor_ = std::make_unique<PredictorBridge>(pc, copy_backend_);
         if (options_.start_predictor) predictor_->start();
     }

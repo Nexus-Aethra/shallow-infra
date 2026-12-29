@@ -585,3 +585,25 @@
   - 可选：SI_W5_EXPERT_POLL_DEDUP=1 374.9ms；SI_W5_EXPERT_ASYNC_DEMAND=1 406.2ms
     （+dedup 372.4ms），未优于默认 legacy，维持关闭。
 - 报告：`docs/reports/PERF_EXPERT_POLL_TARGETED_20261229.md`。
+
+## D-032（2026-12-29）：Prefetch 置信度门限默认值（模型自适应 5/n_experts）
+
+- 问题：PR #27/#28 后 main `f65156f` 端到端 ~200.6 ms/token。
+  `SI_LOAD_TRACE=1` 显示 `issueExpertLoad` 的 3 次 pageable `hipMemcpyAsync`
+  合计 2047.6 ms/20tok（3505 专家，约 584 µs/专家；broker tag/begin/tail
+  合计仅 ~51 ms，kernel launch ~21 ms）。其中 prefetch_loads=2016 只被消费
+  472 次（23.4%），1544 次无效预取约 3.2 GB H2D；evictions 仅 11，说明不是
+  全量替换。
+- 改动：`EngineRuntime::createW4Infra()` 在 `pc.min_confidence<=0` 时设置
+  模型自适应默认 `5.0 / spec_.moe.n_experts`（Qwen4 256 专家 ≈0.01953）；
+  `SI_W5_PREDICT_MIN_PROB` 环境变量仍可覆盖（含显式 0 关闭）。
+- 验证（wpp，flock）：
+  - `run_w4_tests.sh` ALL PASSED（test_w7_expert_sync OK 802 checks）；
+    插件栈重建 RC=0；`check_w5_stats.py` W5_STATS_OK / W7_SYNC_OK。
+  - A/B 同 harness 16 tokens：main f65156f 200.571 ms/token；默认门限
+    137.055 / 132.800 ms/token（中位 134.9，-32.7%，1.49×）；ids/text
+    逐字一致；demand_loads 1489→1961，prefetch_loads 2016→0，
+    h2d_bytes_decode 7.31→4.10 GB（-44%），evictions 11→0。
+  - 门限扫描：0.005 与旧默认相同（201.7ms）；0.01 142.3ms（85 loads）；
+    0.02 136.0ms（0 loads）；5/256≈0.01953 与 0.02 一致。
+- 报告：`docs/reports/PERF_PREFETCH_CONFIDENCE_GATE_20261229.md`。
