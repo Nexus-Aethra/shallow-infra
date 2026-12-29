@@ -159,15 +159,25 @@
   留待后续 PR。
 
 
-## D-016 Qwen4 插件引擎核心构建新鲜度与专家 stride 绑定校验（2026-12-29）
+## D-016 VramManager alloc_slot lease id 冲突修复与 Qwen4 MoE 真机跑通（2026-12-29）
 
-- 新增 `engine/ensure_engine_core.sh`：插件构建前按 mtime 检查
-  engine/memory/backend 头文件与源文件，缺失或过期即重建
-  `libshallow_infra_engine_core.so`，避免插件头文件与旧核心库跨 ABI 混用导致
-  expert pool 几何与运行时参数不一致；engine/model 插件构建脚本统一调用。
-- `ExpertCache::setHostSource()` 在 VRAM 模式下绑定 host 专家矩阵时，按层校验
-  gate/up/down host stride 与对应 FixedSlot pool 的 `slot_bytes` 完全一致，不一致
-  立即抛出包含 layer/matrix/host/pool 数值的错误，取代首次专家上传时才触发的
-  模糊 `lease pointer offset mismatch`；保留 `issueExpertLoad()` 防御性检查。
-- 测试：`test_expert_host_stride_validation` 覆盖 gate/up/down 三类不一致与正常
-  绑定路径（`run_w4_tests.sh` CPU 套件）。
+- 根因：`VramManager::alloc_in_pool()` 以 `next_lease_id + 1` 分配并回写
+  `next_lease_id`（“最后已分配 id”语义），而 `alloc_slot()` 使用
+  `next_lease_id++`（“下一个 id”语义）后直接 `emplace`。当此前存在活跃的
+  Arena lease（EngineRuntime 启动期有 200+ 控制/兼容区 lease）时，`alloc_slot()`
+  与最后一个活跃 lease 撞 id，`emplace` 静默失败但函数仍返回该旧 id；
+  `lease_info()` 因此返回另一个 pool（如 `w5_compat_scratch`）的指针，触发
+  ExpertCache 的 `lease pointer offset mismatch`。修复：`alloc_slot()` 统一为
+  `info.id = ++impl_->next_lease_id;`，与 `alloc_in_pool()` 语义一致。
+- 回归测试：`test_vram_manager` 新增“活跃 Arena lease 后调用 alloc_slot”断言，
+  校验 lease id 唯一及 `lease_info()` 的 pool/slot/ptr 属于目标 FixedSlot pool。
+- 辅助防线（保留）：新增 `engine/ensure_engine_core.sh`，插件构建前按 mtime
+  检查 engine/memory/backend 源文件，过期即重建 engine core，防止跨 ABI 混用旧库；
+  `ExpertCache::setHostSource()` 在 VRAM 模式逐层校验 host stride 与 FixedSlot
+  pool `slot_bytes`，不一致立即抛错（`test_expert_host_stride_validation`）。
+- 真机验证（MI50/gfx906，wpp）：按上述修复重建 engine core/engine plugin/model
+  plugin 后，`plugin_path_harness` 跑 Qwen4-35B-A3B Q4_K_XL 的 16-token greedy
+  生成通过，输出 ids/text 与基线一致：
+  `PLUGIN_PATH_HARNESS_PASS ids=16 compute_ops=13900 w4_expert_plans=800
+  predictor_compared=6080 predictor_hits=3469 predictor_prefetch_loads=2016
+  qsa_queries=200 cpu_matvec_calls=0`。
