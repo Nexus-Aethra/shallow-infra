@@ -157,3 +157,17 @@
 - 范围边界：本 PR 只做 backend 自动化脚本与算子包装；Qwen4 model 插件 emit op/tensor、
   engine runtime 接线、workspace authority 分配、状态页 device pointer、HIP Graph 优化
   留待后续 PR。
+
+
+## D-016 Qwen4 插件引擎核心构建新鲜度与专家 stride 绑定校验（2026-12-29）
+
+- 新增 `engine/ensure_engine_core.sh`：插件构建前按 mtime 检查
+  engine/memory/backend 头文件与源文件，缺失或过期即重建
+  `libshallow_infra_engine_core.so`，避免插件头文件与旧核心库跨 ABI 混用导致
+  expert pool 几何与运行时参数不一致；engine/model 插件构建脚本统一调用。
+- `ExpertCache::setHostSource()` 在 VRAM 模式下绑定 host 专家矩阵时，按层校验
+  gate/up/down host stride 与对应 FixedSlot pool 的 `slot_bytes` 完全一致，不一致
+  立即抛出包含 layer/matrix/host/pool 数值的错误，取代首次专家上传时才触发的
+  模糊 `lease pointer offset mismatch`；保留 `issueExpertLoad()` 防御性检查。
+- 测试：`test_expert_host_stride_validation` 覆盖 gate/up/down 三类不一致与正常
+  绑定路径（`run_w4_tests.sh` CPU 套件）。

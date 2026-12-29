@@ -1140,6 +1140,54 @@ void test_expert_evict_deferred_reclaim() {
     W4_CHECK_EQ(gs.evict_host_drained, 0u);
 }
 
+// Host stride must equal the FixedSlot pool geometry; bind-time validation
+// turns a stale per-layer quant plan into an actionable error instead of a
+// late ExpertCache lease pointer mismatch on the first expert upload.
+void test_expert_host_stride_validation() {
+    ModelSpec spec;
+    std::string err;
+    W4_CHECK(loadTiny(spec, err));
+    VramPlanResult r;
+    W4_CHECK(buildTiny(r, err, 2, 4, 3));
+    VmCtx ctx;
+    W4_CHECK(ctx.init(r));
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+
+    ExpertCacheConfig cfg;
+    cfg.layer_ids = {0};
+    cfg.num_experts = 12;
+    cfg.top_k = 3;
+    cfg.hidden = 192;
+    cfg.expert_ff = 96;
+    cfg.w_type = 8;
+    cfg.slots_per_layer = 3;
+    ExpertCache cache(cfg, be, &ctx.vm);
+    ExpertHostTier tier = makeExpertTier(cache, 12);
+
+    auto expect_mismatch = [&](ExpertHostSource bad, const char * matrix) {
+        bool threw = false;
+        try {
+            cache.setHostSource(0, bad);
+        } catch (const std::runtime_error & e) {
+            const std::string msg = e.what();
+            threw = msg.find("host stride mismatch for layer 0") != std::string::npos &&
+                    msg.find(matrix) != std::string::npos;
+        }
+        W4_CHECK(threw);
+    };
+    ExpertHostSource bad = tier.src;
+    bad.gate_stride += 1;
+    expect_mismatch(bad, "gate");
+    bad = tier.src;
+    bad.up_stride += 1;
+    expect_mismatch(bad, "up");
+    bad = tier.src;
+    bad.down_stride += 1;
+    expect_mismatch(bad, "down");
+
+    cache.setHostSource(0, tier.src);
+}
+
 // ---------------------------------------------------------------------------
 // 12. MTP commit releases shadow leases fenced by the shadow D2D event
 //     (boundary drain + event fence; never fence 0).
@@ -1204,5 +1252,6 @@ int main() {
     test_expert_stream_order();
     test_expert_evict_deferred_reclaim();
     test_mtp_commit_stream_fence();
+    test_expert_host_stride_validation();
     return w4test::finish("test_vram_w4_integration");
 }
