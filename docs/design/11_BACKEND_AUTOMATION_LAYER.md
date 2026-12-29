@@ -71,14 +71,17 @@ stride；`gdn.gated_rmsnorm` 要求 `norm_w` 输入并校验 shared/row stride �
 |---|---|---|
 | 向量 | `vec.add` / `vec.rmsnorm` / `vec.argmax` / `vec.swiglu` / `vec.fill_zero` / `vec.rope_partial` | `gfx906_vec_abi.h` |
 | 矩阵 | `gemm` | `si_hip_gfx906_qgemv/qgemm/fgemm_on_stream` |
-| MoE | `moe.softmax` / `moe.topk` / `moe.grouped` / `moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` | `gfx906_moe_ops_abi.h`、`gfx906_moe_grouped_abi.h` |
+| MoE | `moe.softmax` / `moe.topk` / `moe.router_softmax_topk` / `moe.grouped` / `moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` | `gfx906_moe_ops_abi.h`、`gfx906_moe_grouped_abi.h` |
 | HC | `hc.prepare` / `hc.mix` / `hc.combine` | `gfx906_hc_abi.h` |
 | GDN | `gdn.gate` / `gdn.conv1d_silu` / `gdn.delta` / `gdn.gated_rmsnorm` | `gfx906_gdn_abi.h` |
 | PLE | `ple.gate` / `ple.conv_residual` | `gfx906_ple_abi.h` |
 | QSA | `qsa.qk_preprocess` / `qsa.kv_append` / `qsa.attn` | `gfx906_qsa_attention_abi.h` |
 | QSA indexer | `qsa.idx_append_pool` / `qsa.idx_prepare_q` / `qsa.idx_select` / `qsa.idx_stats_zero` / `qsa.idx_dense_cells` | `gfx906_qsa_indexer_abi.h` |
 
-`moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` 已在本层封装，prepare
+`moe.router_softmax_topk` 封装单 launch 的 softmax+top-k+renorm（input `logits`，outputs
+`probs, topk_ids, topk_weights`，attrs `tokens/n_experts/top_k/renorm_floor(默认1e-6)/renorm(默认1)`），
+数值与 `moe.softmax` 后接 `moe.topk` 等价；engine `gpu_moe_router_f32` 已改用该融合入口（每层少
+一次 launch）。`moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` 已在本层封装，prepare
 校验 tokens/hidden/top_k 维度、乘法溢出、`initialize` 仅 0/1 以及各张量最小字节数；
 `moe.shared_scale_add` / `moe.weighted_combine` 还要求输入 `out` 与输出指向同一 device
 buffer（in-place alias），否则 fail-closed。`gfx906_moe_ops_kernels.cpp` 的 weighted
@@ -122,12 +125,14 @@ void  si_mi50_backend_slot_plugin_destroy(void *);
     分发、stream 透传、generation guard、prepare 失败逆序回滚、launch 失败中断、destroy
     逆序清理、`ModelSlotManager` mount/unmount 集成（自动从 plan ops 生成脚本）。
   - `test_gfx906_automation`：CPU-only fake raw kernels 验证 MI50 适配器脚本组装/启动
-    （fixture 覆盖 22 个代表 op，含 `qsa.qk_preprocess`/`qsa.kv_append`/`qsa.attn`、
-    5 个 QSA indexer op、`moe.grouped` 量化几何、`moe.shared_gate`/`moe.shared_scale_add`/
-    `moe.weighted_combine`、`gdn.gated_rmsnorm` 3 输入与 `ple.gate` 共享 value）、
+    （fixture 覆盖 23 个代表 op，含 `qsa.qk_preprocess`/`qsa.kv_append`/`qsa.attn`、
+    5 个 QSA indexer op、`moe.softmax`/`moe.topk`/`moe.router_softmax_topk`、`moe.grouped`
+    量化几何、`moe.shared_gate`/`moe.shared_scale_add`/`moe.weighted_combine`、
+    `gdn.gated_rmsnorm` 3 输入与 `ple.gate` 共享 value）、
     属性校验错误 fail-closed（page_stride 越界、renorm_floor<=0、shared op 缺维度/
     输出过小/initialize 非 0/1/非 aliased out、QSA indexer cap/stride/rope/too-small、
-    norm 缺权重、量化 stride 不匹配、rmsnorm eps=0 等负向断言）、kernel 返回错误传播、
+    norm 缺权重、量化 stride 不匹配、rmsnorm eps=0、router 缺 top_k/top_k>n_experts/
+    renorm_floor<=0/too-small tensor 等负向断言）、kernel 返回错误传播、
     C ABI factory 创建/执行/销毁；真实 GPU `engine/tests/test_gpu_moe.cpp` 增加 hidden=520
     的 weighted_combine 与 shared 回归用例；QSA indexer 另测可选输入省略路径与指针透传。
 - `bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh`：hipcc 全量编译插件，

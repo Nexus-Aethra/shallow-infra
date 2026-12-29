@@ -27,6 +27,17 @@ bool gpu_moe_topk_renorm_f32(GpuHandle * h, const float * probs,
         n_experts, top_k, renorm_floor, renorm ? 1 : 0));
 }
 
+bool gpu_moe_router_softmax_topk_f32(GpuHandle * h, const float * logits,
+                                     float * probs, int32_t * topk_ids,
+                                     float * topk_weights, int tokens,
+                                     int n_experts, int top_k,
+                                     float renorm_floor, bool renorm) {
+    if (!h) return false;
+    return rc_ok(si_hip_gfx906_moe_router_softmax_topk_f32(
+        gpu_compute_stream(h), logits, probs, topk_ids, topk_weights, tokens,
+        n_experts, top_k, renorm_floor, renorm ? 1 : 0));
+}
+
 bool gpu_moe_router_f32(GpuHandle * h, const float * x,
                         const void * router_weight, int router_weight_type,
                         int tokens, int hidden, int n_experts,
@@ -40,9 +51,9 @@ bool gpu_moe_router_f32(GpuHandle * h, const float * x,
     if (!gpu_matmul(h, router_weight, router_weight_type, n_experts, hidden,
                     tokens, x, logits))
         return false;
-    if (!gpu_moe_softmax_f32(h, logits, probs, tokens, n_experts)) return false;
-    return gpu_moe_topk_renorm_f32(h, probs, topk_ids, topk_weights, tokens,
-                                   n_experts, top_k, renorm_floor, renorm);
+    return gpu_moe_router_softmax_topk_f32(h, logits, probs, topk_ids,
+                                           topk_weights, tokens, n_experts, top_k,
+                                           renorm_floor, renorm);
 }
 
 bool gpu_moe_shared_gate_f32(GpuHandle * h, const float * x,

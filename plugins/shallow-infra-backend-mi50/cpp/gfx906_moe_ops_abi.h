@@ -20,6 +20,14 @@ int si_hip_gfx906_moe_topk_renorm_f32(
     void * stream, const float * probs, int32_t * topk_ids, float * topk_weights,
     int tokens, int n_experts, int top_k, float renorm_floor, int renorm);
 
+// Fused softmax + top-k + renorm in one launch (identical numerics to calling
+// si_hip_gfx906_moe_softmax_f32 then si_hip_gfx906_moe_topk_renorm_f32).
+// logits may alias probs; probs is always written with normalized values.
+int si_hip_gfx906_moe_router_softmax_topk_f32(
+    void * stream, const float * logits, float * probs,
+    int32_t * topk_ids, float * topk_weights,
+    int tokens, int n_experts, int top_k, float renorm_floor, int renorm);
+
 // shared_gate[t] = sigmoid(dot(gate_inp, x[t])).
 int si_hip_gfx906_moe_shared_gate_f32(
     void * stream, const float * x, const float * gate_inp, float * shared_gate,

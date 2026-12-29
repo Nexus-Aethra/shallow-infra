@@ -226,3 +226,25 @@
   路径与 stub 指针/stream 透传。
 - 验证：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc
   `build_clevis_plugin.sh` 全量插件构建通过。
+
+## D-019 Backend 融合 MoE router softmax+top-k 算子（2026-12-29）
+
+- `gfx906_moe_ops_abi.h` 新增 `si_hip_gfx906_moe_router_softmax_topk_f32`；
+  `gfx906_moe_ops_kernels.cpp` 新增 `moe_router_softmax_topk_f32_kernel`：每 token 一个
+  block（`w3::kBlockThreads`），复用原 softmax 的 block max/sum 归约与循环顺序，写回归一化
+  `probs` 后 `__syncthreads()`，thread 0 执行与 `moe_topk_renorm_f32_kernel` 相同的确定性
+  O(k*E) top-k/renorm（tie 取较小 expert id，renorm_floor 语义一致）；`logits` 允许 alias `probs`。
+- engine `gpu_moe_ops.{hpp,cpp}` 新增 `gpu_moe_router_softmax_topk_f32`，并让
+  `gpu_moe_router_f32` 用单次融合 launch 替换 softmax+topk 两次 launch（Qwen4 每层
+  router 少一次 kernel launch，ids/probs/weights 语义与旧路径一致）。
+- automation 新增 `gfx906_automation_ops_moe_router.cpp` 注册 `moe.router_softmax_topk`
+  （inputs `logits`，outputs `probs, topk_ids, topk_weights`，attrs
+  `tokens/n_experts/top_k/renorm_floor/renorm`），prepare 校验维度/renorm_floor/乘法与
+  元素/字节溢出和各张量最小字节数，launch 仅向 `BackendRunRequest.stream` 异步提交。
+- `test_gfx906_automation` fixture 扩至 23 个 op，覆盖 `moe.router_softmax_topk` 属性/指针/
+  stream 透传、默认 renorm/floor 路径及 missing top_k、top_k>n_experts、renorm_floor<=0、
+  too-small logits/topk_ids/topk_weights 负向断言；`engine/tests/test_gpu_moe.cpp` 新增
+  `test_fused_router_case`（T=5/E=12/K=3 与 T=3/E=256/K=8，覆盖正常与 logits==probs
+  alias 路径、非法 top_k 拒绝）并新增融合前后 T256/E256/K8 微基准输出。
+- 验证：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc 全量插件构建与
+  真机 `test_gpu_moe` 通过（结果见 PR）。

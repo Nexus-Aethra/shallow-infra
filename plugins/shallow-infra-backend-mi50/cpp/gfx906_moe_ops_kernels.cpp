@@ -70,6 +70,64 @@ __global__ void moe_topk_renorm_f32_kernel(
     }
 }
 
+__global__ void moe_router_softmax_topk_f32_kernel(
+    const float * __restrict__ logits, float * __restrict__ probs,
+    int32_t * __restrict__ topk_ids, float * __restrict__ topk_weights,
+    int n_experts, int top_k, float renorm_floor, int renorm) {
+    const int t = blockIdx.x;
+    const size_t off = static_cast<size_t>(t) * n_experts;
+    const float * lr = logits + off;
+    float * pr = probs + off;
+
+    // Same block reductions and loop order as moe_softmax_f32_kernel so the
+    // fused path produces numerics identical to the separate launches.
+    float mx = -INFINITY;
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) mx = fmaxf(mx, lr[e]);
+    mx = w3::block_max_f32(mx);
+
+    float sum = 0.0f;
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
+        const float v = expf(lr[e] - mx);
+        pr[e] = v;
+        sum += v;
+    }
+    sum = w3::block_sum_f32(sum);
+    const float inv = 1.0f / sum;
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) pr[e] *= inv;
+    __syncthreads();
+
+    if (threadIdx.x != 0) return;
+    int32_t * ids = topk_ids + static_cast<size_t>(t) * top_k;
+    float * wts = topk_weights + static_cast<size_t>(t) * top_k;
+    // Same deterministic O(k*E) selection and tie-breaking as the separate
+    // top-k kernel.
+    for (int k = 0; k < top_k; ++k) {
+        int best = -1;
+        float best_v = -INFINITY;
+        for (int e = 0; e < n_experts; ++e) {
+            bool used = false;
+            for (int j = 0; j < k; ++j) {
+                if (ids[j] == e) { used = true; break; }
+            }
+            if (used) continue;
+            const float v = pr[e];
+            if (v > best_v || (v == best_v && (best < 0 || e < best))) {
+                best_v = v;
+                best = e;
+            }
+        }
+        ids[k] = best;
+        wts[k] = best_v;
+    }
+    if (renorm) {
+        double wsum = 0.0;
+        for (int k = 0; k < top_k; ++k) wsum += wts[k];
+        const float denom = static_cast<float>(
+            wsum < static_cast<double>(renorm_floor) ? renorm_floor : wsum);
+        for (int k = 0; k < top_k; ++k) wts[k] /= denom;
+    }
+}
+
 __global__ void moe_shared_gate_f32_kernel(
     const float * __restrict__ x, const float * __restrict__ gate_inp,
     float * __restrict__ shared_gate, int hidden) {
@@ -130,6 +188,21 @@ extern "C" int si_hip_gfx906_moe_topk_renorm_f32(
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     moe_topk_renorm_f32_kernel<<<tokens, 1, 0, s>>>(
         probs, topk_ids, topk_weights, n_experts, top_k, renorm_floor, renorm);
+    return launch_error(hipGetLastError());
+}
+
+extern "C" int si_hip_gfx906_moe_router_softmax_topk_f32(
+    void * stream, const float * logits, float * probs,
+    int32_t * topk_ids, float * topk_weights, int tokens, int n_experts,
+    int top_k, float renorm_floor, int renorm) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!logits || !probs || !topk_ids || !topk_weights || tokens <= 0 ||
+        n_experts <= 0 || top_k <= 0 || top_k > n_experts ||
+        renorm_floor <= 0.0f) return -1001;
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    moe_router_softmax_topk_f32_kernel<<<tokens, w3::kBlockThreads, 0, s>>>(
+        logits, probs, topk_ids, topk_weights, n_experts, top_k, renorm_floor,
+        renorm);
     return launch_error(hipGetLastError());
 }
 
