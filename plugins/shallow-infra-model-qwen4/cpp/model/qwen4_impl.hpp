@@ -592,7 +592,7 @@ void hc_combine (std::vector<float> & res, const std::vector<float> & block,
 void compute_ple_emb (int token_id, std::vector<float> & emb) ;
 
 
-void apply_ple_w3 (std::vector<float> & res, const std::vector<float> & emb) ;
+void apply_ple_w3 (std::vector<float> & res, const std::vector<float> & emb, bool res_device = false) ;
 
 
 void apply_ple (std::vector<float> & res, const std::vector<float> & emb) ;

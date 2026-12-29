@@ -40,7 +40,10 @@ namespace si {
         dump("ple_embd", -1, emb.data(), emb.size());
     }
 
-    void Qwen4Engine::Impl::apply_ple_w3(std::vector<float> & res, const std::vector<float> & emb) {
+    void Qwen4Engine::Impl::apply_ple_w3(std::vector<float> & res, const std::vector<float> & emb,
+                                         bool res_device) {
+        if (res_device && dump_enabled)
+            throw std::runtime_error("W3 PLE res_device not supported with dumps");
         if (!runtime_ || !chain || !runtime_->sessions())
             throw std::runtime_error("W4 SessionManager is unavailable for PLE");
         const PleDims pd{cfg.hc, cfg.hidden, static_cast<int>(emb.size()),
@@ -51,7 +54,8 @@ namespace si {
         const size_t hc_bytes = static_cast<size_t>(hc_dim) * sizeof(float);
         const size_t hist_bytes = ple_hist_bytes(pd);
         float * emb_dev = chain->resident(kSlotPleEmb, emb.size());
-        float * res_dev = chain->resident(kSlotPleRes, (size_t)hc_dim);
+        float * res_dev = res_device ? chain->resident(kSlotHcRes, (size_t)hc_dim)
+                                     : chain->resident(kSlotPleRes, (size_t)hc_dim);
         float * key = chain->resident(kSlotPleKey, (size_t)hc_dim);
         float * value = chain->resident(kSlotPleValue, (size_t)cfg.hidden);
         float * qnorm = chain->resident(kSlotPleQnorm, (size_t)hc_dim);
@@ -63,8 +67,9 @@ namespace si {
             !conv_out || !gate_vals)
             throw std::runtime_error("W3 PLE scratch allocation failed");
 
-        bool ok = chain->uploadAsync(emb.data(), emb.size(), emb_dev) &&
-                  chain->uploadAsync(res.data(), (size_t)hc_dim, res_dev);
+        bool ok = chain->uploadAsync(emb.data(), emb.size(), emb_dev);
+        if (ok && !res_device)
+            ok = chain->uploadAsync(res.data(), (size_t)hc_dim, res_dev);
         const float * nk = static_cast<const float *>(
             chain->constant(ple_norm_key, hc_bytes));
         const float * nq = static_cast<const float *>(
@@ -86,6 +91,14 @@ namespace si {
                 qnorm, gated, xnorm, conv_out, gate_vals, pd);
         }
         if (!ok) throw std::runtime_error("W3 PLE apply failed");
+        if (res_device) {
+            // dev_act: PLE updates the canonical device HC residual (kSlotHcRes)
+            // in place and keeps the PLE history device state canonical; no host
+            // boundary is needed. Host mirrors are refreshed at token boundary
+            // only where required (res); ple_hist is a legacy/CPU mirror.
+            ++chain->counters().w3_vec_ops;
+            return;
+        }
         ple_hist.resize(ple_hist_elements(pd));
         const GpuDownload reqs[2] = {
             {res.data(), res_dev, hc_bytes},

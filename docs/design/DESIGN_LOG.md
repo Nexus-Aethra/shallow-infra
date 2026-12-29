@@ -453,3 +453,31 @@
     device_activation=true，host_boundaries 1757→1507（-10×25 target forwards），
     host_syncs 8335→8085，d2h 69,343,288→66,271,288（-3,072,000），
     tentative_rollbacks=30 正确，无回滚失败。
+
+## D-028（2026-12-29）：PLE dev_act 残差/历史留设备，移除 PLE refresh 与 apply 两个 host 边界
+
+- 问题：dev_act 下 PLE 层（layer 1）仍为先在 host 侧 apply：先 `downloadSync` 刷新
+  host HC residual，再 `apply_ple_w3` 上传 residual、跑 PLE kernel 后 `downloadSync`
+  回 residual 与 288KB ple_hist，随后 `hc_res_upload` 再传回设备（每 fwd 2 个
+  chain boundary，PleHost→Device 往返）。但 dev_act 下 kSlotHcRes 是 canonical，
+  PLE 历史设备态已由 SessionManager 持有并纳入 MTP tentative shadow。
+- 修复：`apply_ple_w3` 增加可选 `bool res_device`；dev_act 下 `qwen4_forward`
+  直接调用 `apply_ple_w3(res, ple_emb, true)`：跳过 host residual 上传与
+  refresh downloadSync，以 `kSlotHcRes` 作为 PLE in-place residual 输入/输出
+  （与 hc_mix_launch/hc_combine_device 同流），跳过后置 res/ple_hist
+  downloadSync；host ple_hist 仅保留为 legacy/CPU mirror，设备 hist 仍为
+  canonical 并由 tentative shadow 回滚。dump + res_device 在入口 fail-closed；
+  legacy/opt-out 传 false 路径逐字不变。
+- 验证（wpp）：
+  - 插件栈重建 RC=0；默认 harness PASS ids/text 逐字一致，device_activation=true，
+    host_boundaries 860→820（-40 = PLE 2 boundaries ×20 forward），reasons
+    [502,800,20,0,4467,0,0,0]（host_syncs 5829→5789），d2h_bytes
+    28605920→21396960（-7,208,960 = 20×(2×32768 res + 294912 hist)），
+    qsa 统计一致，438.434 ms/token，cpu_matvec_calls=0。
+  - SI_W7_DEVICE_ACT=0：PASS ids 一致，bounds=5660，host_syncs=10629，
+    d2h=1464034080。
+  - helper + engine binary 重建 RC=0；MTP GPU smoke（--gpu --mtp --mtp-gpu）
+    PASS，MTP ids/text 与基线逐字一致，drafts_accepted=7/10，
+    device_activation=true，host_boundaries 1507→1457（-2×25），
+    host_syncs 8085→8035，d2h 66,271,288→57,260,088（-9,011,200），
+    tentative_rollbacks=30 正确，无回滚失败。
