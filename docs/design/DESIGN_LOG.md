@@ -782,3 +782,8 @@
   - MTP GPU 套件（干净重编 `build/shallow-infra-engine`，`MTP_GPU_TEST_LOCKED=1` flock）：12 组 strict GPU/CPU D=1..4 全 PASS（ids/COW 完整），shadow worst_cos=1.0、argmax_match=28/28，reset-check PASS，events_live 平坦；前后 VRAM 精确均为 408,883,200B 零泄漏（脚本 rc=1 仅为写死无桌面基线 88,506,368B）。
   - 全量 W4 CPU 单测 7/7 PASS（新增 `async_demand_env_opt_out` 单测覆盖 `=0` 覆盖 true 与结构默认不变契约）。
 - 报告：`docs/reports/PERF_ASYNC_DEFAULT_CS_DL_20261229.md`。
+
+## D-041 shared expert 与 planLayer/H2D 时间窗重叠（perf/moe-shared-overlap）
+- **动机**：D-039 之后每层 `routeDL` 排空 compute_stream 后，host 在 `planLayer` 与 demand H2D 提交期间 GPU 计算流出现局部空窗；shared expert 只依赖 `x_dev`、不依赖 top-8 expert ids，且对输出缓冲做 `+=` 累加。
+- **方案**：`moe_forward` W4 分支默认将 shared expert 先计算到独立常驻缓冲 `kSlotMoeSharedOvOut`（先异步清零），再在 compute_stream 上与随后 host 的 `planLayer`/H2D 并发执行；`run_w4_routed_experts` 写 `moe_out_dev` 后调用一次 `gpu_residual_add_f32(routed_dev, routed_dev, sh_tmp)` 做向量加合并，并显式满足 `out_dev != nullptr` 时 `*out_dev = routed_dev` 的指针返回契约。`SI_W5_MOE_OVERLAP_SHARED=0` 回退旧路径。
+- **正确性**：复用主仓库既有 `gpu_fill_zero_f32`（core 零改动）；6 组交替 16-token 严格 ids/text 断言全过，48-token 4 组交替 ids/text 逐字一致。

@@ -71,6 +71,7 @@ enum Qwen4ChainSlot : int {
     // W7-01 Stage-3 P2: lm_head output staging when the head HC mix stays
     // device-resident (single TOKEN-boundary D2H for logits + final res).
     kSlotHeadLogits,
+    kSlotMoeSharedOvOut,
 };
 
 class MtpGpuAdapter;  // qwen4_mtp_gpu.hpp (GPU migration of the MTP draft block)
