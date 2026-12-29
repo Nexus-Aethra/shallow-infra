@@ -94,8 +94,13 @@ weighted_combine）全部封装。
   pools_count_out, cells_out, cells_count_out`；
 - stats_zero：inputs `stats_dev`，outputs 0；
 - dense_cells：inputs `[stats_dev]`，outputs `cells_out, cells_count_out`。
-prepare 校验维度、rope 合法性、`pos0+M` 不溢出 int、`cap_cells/cap_pools/n_pool_stride/
-pools_stride/cells_stride` 容量与全部字节数（含溢出检查），与 raw ABI 的 CAP/ARG 规则一致；
+  可变/原地缓冲（`raw_cache`、`pools`、`stats_dev`、`err_code_dev`）沿用与
+  `qsa.qk_preprocess`/`qsa.kv_append` 相同的 in-place input 约定；`qsa.idx_select` 采用
+  位置参数，若需传 `err_code_dev` 必须同时提供 `stats_dev` 占位（第 3 个输入为
+  `stats_dev`、第 4 个为 `err_code_dev`）。
+prepare 校验维度、rope 合法性、`pos0+M`/`M*n_heads` 不溢出 int、`cap_cells/cap_pools/
+n_pool_stride/pools_stride/cells_stride` 容量、append_pool 动态 shared memory 上限以及
+全部字节数（含溢出检查），与 raw ABI 的 CAP/ARG 规则一致；
 launch 仅异步提交到 `BackendRunRequest.stream`。后端 raw ABI 中没有独立 MTP 专用 kernel：
 MTP 由既有 `gemm`、QSA attention/indexer、`moe.*` 等自动化 op 组合覆盖。
 
@@ -124,7 +129,7 @@ void  si_mi50_backend_slot_plugin_destroy(void *);
     输出过小/initialize 非 0/1/非 aliased out、QSA indexer cap/stride/rope/too-small、
     norm 缺权重、量化 stride 不匹配、rmsnorm eps=0 等负向断言）、kernel 返回错误传播、
     C ABI factory 创建/执行/销毁；真实 GPU `engine/tests/test_gpu_moe.cpp` 增加 hidden=520
-    的 weighted_combine 与 shared 回归用例。
+    的 weighted_combine 与 shared 回归用例；QSA indexer 另测可选输入省略路径与指针透传。
 - `bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh`：hipcc 全量编译插件，
   `nm -D` 校验 driver contract 与 slot plugin factory 导出、无 memory 符号嵌入。
 - 真实 GPU E2E（Qwen4 model 插件 emit tensors/ops → engine ModelSlotManager 挂载 → MI50

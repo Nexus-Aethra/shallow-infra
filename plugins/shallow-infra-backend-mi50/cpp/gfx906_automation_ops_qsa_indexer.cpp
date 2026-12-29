@@ -12,6 +12,9 @@ namespace mi50 {
 namespace detail {
 namespace {
 
+// gfx906 LDS budget used by the existing QSA attention adapter (60 KiB).
+constexpr uint64_t kMaxDynamicSmemFloats = 15360ull;
+
 bool checkedMulU64(uint64_t a, uint64_t b, uint64_t * out) {
     if (a != 0 && b > UINT64_MAX / a) return false;
     *out = a * b;
@@ -87,6 +90,9 @@ bool prepareQsaIdxAppendPool(void *, const BackendOpPrepareContext & ctx,
         return fail(err, "qsa.idx_append_pool invalid dims/attrs");
     }
     if (!checkedRope(rope_dim, idx_dim, err)) return false;
+    if (static_cast<uint64_t>(idx_dim) + 4ull > kMaxDynamicSmemFloats) {
+        return fail(err, "qsa.idx_append_pool dynamic shared memory exceeds 60 KiB");
+    }
     int end_cells = 0;
     if (!checkedPosEnd(pos0, M, &end_cells, err)) return false;
     if (end_cells > cap_cells) {
@@ -186,6 +192,9 @@ bool prepareQsaIdxPrepareQ(void *, const BackendOpPrepareContext & ctx,
                             "qsa.idx_prepare_q", err) ||
         !mulBytes(static_cast<uint64_t>(idx_dim), sizeof(float), &norm_bytes)) {
         return false;
+    }
+    if (rows > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        return fail(err, "qsa.idx_prepare_q M * n_heads exceeds int range");
     }
     if (!refMinBytes(&ctx.inputs[0], q_bytes, "q_in", err) ||
         !refMinBytes(&ctx.outputs[0], q_bytes, "q_out", err)) {
