@@ -801,9 +801,45 @@ void test_forward_boundary_and_poll_global() {
 
 } // namespace
 
+void test_host_pin_ranges() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    // Default config enables host pinning (mock hostRegister is a no-op true).
+    {
+        ExpertCache cache(makeCfg(6), be);
+        std::vector<HostTier> tiers(5);
+        for (int l = 0; l < 5; ++l) {
+            tiers[l] = makeTier(cache, 12);
+            cache.setHostSource(l, tiers[l].src);
+            W4_CHECK_EQ(cache.pinnedHostRangeCount(l), size_t(3));
+            // Re-setting the same host source must not accumulate stale ranges.
+            cache.setHostSource(l, tiers[l].src);
+            W4_CHECK_EQ(cache.pinnedHostRangeCount(l), size_t(3));
+        }
+        // Config-level opt-out leaves pin_ranges empty.
+        ExpertCacheConfig c2 = makeCfg(6);
+        c2.pin_host_sources = false;
+        ExpertCache cache2(c2, be);
+        HostTier t = makeTier(cache2, 12);
+        cache2.setHostSource(0, t.src);
+        W4_CHECK_EQ(cache2.pinnedHostRangeCount(0), size_t(0));
+    }
+    // Env opt-out SI_W5_EXPERT_PIN_HOST=0 overrides default-on config.
+    setenv("SI_W5_EXPERT_PIN_HOST", "0", 1);
+    {
+        ExpertCacheConfig c3 = makeCfg(6);
+        W4_CHECK(c3.pin_host_sources); // struct default still true; env read by ctor
+        ExpertCache cache3(c3, be);
+        HostTier t = makeTier(cache3, 12);
+        cache3.setHostSource(0, t.src);
+        W4_CHECK_EQ(cache3.pinnedHostRangeCount(0), size_t(0));
+    }
+    unsetenv("SI_W5_EXPERT_PIN_HOST");
+}
+
 int main(int argc, char ** argv) {
     (void)argc;
     (void)argv;
+    test_host_pin_ranges();
     test_strides_and_admission();
     test_strict_protection_and_skip();
     test_assignments_and_args();

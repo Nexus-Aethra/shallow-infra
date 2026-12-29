@@ -103,6 +103,12 @@ public:
     uint64_t h2dAsync(void * dst, const void * src, size_t n) override {
         return gpu_h2d_async(h_, dst, src, n);
     }
+    bool hostRegister(void * host_ptr, size_t bytes) override {
+        return gpu_host_register(host_ptr, bytes);
+    }
+    bool hostUnregister(void * host_ptr) override {
+        return gpu_host_unregister(host_ptr);
+    }
     bool h2dAsyncBatch(int count, void * const * dst, const void * const * src,
                        const size_t * nbytes, uint64_t * out) override {
         return gpu_h2d_async_batch(h_, count, dst, src, nbytes, out);

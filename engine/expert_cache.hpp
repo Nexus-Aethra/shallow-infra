@@ -106,6 +106,11 @@ struct ExpertCacheConfig {
     // preserves the legacy synchronous demand path byte-for-byte.
     // Env: SI_W5_EXPERT_ASYNC_DEMAND=1 (accepts 1/t/T/o/O).
     bool async_demand_loads = false;
+    // Pre-page-lock each layer's host expert weight ranges with hipHostRegister
+    // in setHostSource() so demand/prefetch H2D from mmap'd GGUF pages runs at
+    // true async DMA speed instead of driver-blocking pageable staging.
+    // Env: SI_W5_EXPERT_PIN_HOST=0 to disable (default on).
+    bool pin_host_sources = true;
 };
 
 // Host-side read-only expert tier for one layer.  Each matrix is a contiguous
@@ -276,6 +281,12 @@ public:
     // Host tier registration (required before any load).
     void setHostSource(int layer, ExpertHostSource src);
     bool hasHostSource(int layer) const;
+    // Number of page-aligned host ranges page-locked via hostRegister() for
+    // this layer (diagnostics/tests; unregistered ranges stay pageable).
+    size_t pinnedHostRangeCount(int layer) const {
+        const LayerPool * p = pool(layer);
+        return p ? p->pin_ranges.size() : 0;
+    }
 
     // Replace the default protection + LRU victim policy.
     void setVictimPolicy(ExpertVictimPolicy policy);
@@ -446,6 +457,7 @@ private:
         void * down_dev = nullptr;
         int gate_pool = -1, up_pool = -1, down_pool = -1;
         ExpertHostSource host;
+        std::vector<void *> pin_ranges;  // owned page-aligned bases (hipHostRegister'd)
 
         int32_t * map_dev[2] = {nullptr, nullptr};
         uint64_t map_lease[2] = {0, 0};

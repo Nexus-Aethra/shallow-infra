@@ -115,6 +115,22 @@ int si_hip_gfx906_mem_host_free(void * ptr, size_t /*bytes*/) {
     return hip_rc(hipHostFree(ptr));
 }
 
+int si_hip_gfx906_mem_host_register(void * ptr, size_t bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (ptr == nullptr || bytes == 0) return -1;
+    const hipError_t err = hipHostRegister(ptr, bytes, hipHostRegisterDefault);
+    if (err == hipSuccess || err == hipErrorHostMemoryAlreadyRegistered)
+        return 0;
+    (void)hipGetLastError();
+    return hip_rc(err);
+}
+
+int si_hip_gfx906_mem_host_unregister(void * ptr) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (ptr == nullptr) return 0;
+    return hip_rc(hipHostUnregister(ptr));
+}
+
 // ---------------------------------------------------------------------------
 // Copies / memset.  A null stream selects the synchronous default-stream path;
 // a non-null stream enqueues the async copy on that stream.
