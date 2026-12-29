@@ -541,6 +541,14 @@ static uint64_t record_event_on(GpuHandle * h, void * stream) {
     return id;
 }
 
+bool gpu_host_register(void * host_ptr, size_t bytes) {
+    return si_hip_gfx906_mem_host_register(host_ptr, bytes) == 0;
+}
+
+bool gpu_host_unregister(void * host_ptr) {
+    return si_hip_gfx906_mem_host_unregister(host_ptr) == 0;
+}
+
 uint64_t gpu_h2d_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes) {
     if (!h || !dst_dev || !src_host || nbytes == 0) return 0;
     if (!h->copy_stream) {

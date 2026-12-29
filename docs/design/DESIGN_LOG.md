@@ -639,3 +639,57 @@
   evict_async_markers=1588，122.312ms，ids/text 逐字一致；workers=0 回退
   134.208ms，ids/text 一致；默认重测 113.039ms。
 - 报告：`docs/reports/PERF_H2D_COPY_BATCH_20261229.md`。
+
+## D-034 专家 host 源页锁定（hipHostRegister）消除 pageable 拷贝串行
+
+- 背景与定位（main `94f0525`，PR #30 合并后）：
+  - 逐阶段计时（20 forward / 800 MoE 层）：routeDL ~463ms/20fwd、plan ~995ms/20fwd；
+    对 `issueExpertLoad` 内部插桩显示 `batch`（`gpu_h2d_async_batch` 主线程等 3 worker
+    完成提交）累计 ~1175ms/20fwd，而 `eventSync` 仅 ~34ms——瓶颈是 **pageable 源页
+    的驱动内 host staging 拷贝本身**，不是事件同步或 CPU 决策。
+  - worker 内 pinned-ring 中转实验（`/home/wpp/si-wt/pinned-h2d`）反而慢 ~9ms
+    （121 vs 112ms，多一次 memcpy + guard 同步），已放弃不入库。
+- 根因与方案：
+  - GGUF 专家权重通过只读 `mmap` 映射在普通 pageable 页上；`hipMemcpyAsync` 对 pageable
+    源页由驱动做 host 端临时固定并阻塞调用线程拷贝。改用 `hipHostRegister` 对每层
+    gate/up/down 连续专家页段（按 4096 页对齐取外包区间）一次性预固定后，驱动直接
+    对固定物理页做异步 DMA。
+  - 独立压测（真实 GGUF mmap 1GB）：`hipHostRegister` 141.2ms（rc=0）；注册后即使张量
+    基址非页对齐（偏移 64B），150 次切片拷贝总 host 调用仅 **2.2ms（~15µs/次）**，
+    3 线程并发提交仅 **1.0ms**，DMA 带宽 **9.91–10.94 GB/s**（pageable 约 3.5 GB/s）。
+- 改动（默认开启，`SI_W5_EXPERT_PIN_HOST=0` 或 `ExpertCacheConfig::pin_host_sources=false` 关闭）：
+  - gfx906 后端 C ABI 新增 `si_hip_gfx906_mem_host_register` / `_unregister`
+    （`hipHostRegisterDefault`；`hipErrorHostMemoryAlreadyRegistered` 视为成功，
+    兼容相邻张量共享边界页；失败返回非 0）。
+  - `gpu_host_register` / `gpu_host_unregister` 与 `ICopyBackend::hostRegister` /
+    `hostUnregister`（默认 no-op true，Mock 无副作用；`GpuCopyBackend` 覆盖）。
+  - `ExpertCache::setHostSource` 对 `gate/up/down` 三段 `[floor(lo,4096), ceil(end,4096))`
+    逐段注册并记入 `LayerPool::pin_ranges`；注册失败不回退报错、该段保持 pageable；
+    同层重入先解注册旧范围；析构在所有流与 slot event 同步完成后 `hostUnregister`。
+    新增只读诊断接口 `pinnedHostRangeCount(int layer)`。
+  - 专家语义不变：不引入专家缺失/补救，GPU 计算仍按当前 slot_map/常驻槽执行，
+    仅改变 host 源页的固定属性。
+- 验证（wpp，flock 串行）：
+  - 全量注册 **120/120 段成功、共 21.39 GB**，`setHostSource` 注册总耗时 **2914.1 ms**
+    （一次性初始化开销）；进程退出后 VRAM 精确回落至基线 **408,883,200 B**（`:8080` 未监听）。
+  - `run_w4_tests.sh` ALL PASSED（`test_expert_cache` OK 166 checks 含新增
+    `test_host_pin_ranges`；`test_w7_expert_sync` OK 802 checks）。
+    注：`run_w4_tests.sh --gpu` 的残留进程检查用 `pgrep -f shallow-infra-engine`
+    误匹配了外层 shell 命令行自身，已用干净命令独立复核 VRAM/端口无残留。
+  - 同锁交替 A/B（16 generated tokens = 20 forward，prefill 5 + decode 15，4 轮中位）：
+    main `94f0525` **174.93 ms/token**（elapsed 中位 2798.9ms）；本分支
+    `SI_W5_EXPERT_PIN_HOST=0` **173.74 ms/token**；本分支默认 **93.42 ms/token**
+    （elapsed 中位 1494.6ms，**1.87× / -46.6%**）；默认 pin + `SI_W5_EXPERT_ASYNC_DEMAND=1`
+    **90.76 ms/token**（**1.93×**，host_syncs 7205→1322）。四组 ids/text 逐字一致。
+    本轮主机背景负载较高（tModLoader 服务与桌面进程，load ~5–8），故 main 绝对值高于
+    历史安静时段的 108–115ms，交替对照与 pin=0 对照证明增益来自页锁定本身。
+  - 长生成（`MEAS_TOKENS=48` 单请求）：pin+async 为 3090–3131ms（**64.4–65.2 ms/generated-token**，
+    平均 ~15.4 tok/s），pin+sync 为 3192.9ms（66.52 ms/token）；48-token 下 ids 序列一致。
+  - 强制淘汰安全验证（`SI_W5_EXPERT_SLOTS=24`，pin 默认开启）：`evictions=1588`、
+    90.91 ms/token、RC=0、ids/text 一致（PR #30 同场景为 122.31ms）。
+- 下一步：剩余 ~64ms/token 中，`routeDL`（每层 router `downloadSync` 等前序 GPU 算完+D2H）
+  约 22.7ms/forward，`planLayer` 内 `issueExpertLoad` 调用仍约 11ms/forward（含 worker
+  派发/事件创建开销），`wait`（slot_map flush + `waitForCompute`）约 10.7ms/forward。
+  下一步推进设备侧 router→slot_map（去每层 `downloadSync`）与 canonical copy_stream
+  直接批量入队（页锁定后无需 worker 中转）。
+- 报告：`docs/reports/PERF_EXPERT_HOST_REGISTER_20261229.md`。

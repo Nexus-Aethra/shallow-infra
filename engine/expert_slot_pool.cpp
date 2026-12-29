@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace si {
@@ -97,6 +98,8 @@ void ExpertCache::applyEnvPolicy() {
     envInt("SI_W5_EXPERT_PREFILL_MAX", cfg_.prefill_max_prefetch_per_plan);
     envInt("SI_W5_EXPERT_DECODE_MAX", cfg_.decode_max_prefetch_per_plan);
     envInt("SI_W5_EXPERT_PREFETCH_MIN_FREE", cfg_.prefetch_min_free_slots);
+    if (const char * pin_h = std::getenv("SI_W5_EXPERT_PIN_HOST"))
+        cfg_.pin_host_sources = std::strcmp(pin_h, "0") != 0;
     const char * dedup = std::getenv("SI_W5_EXPERT_POLL_DEDUP");
     if (dedup && (*dedup == '1' || *dedup == 't' || *dedup == 'T' ||
                   *dedup == 'o' || *dedup == 'O'))
@@ -166,6 +169,12 @@ ExpertCache::~ExpertCache() {
         broker_.freeArena(p.tok_w_dev, assign_bytes, p.tok_w_lease, 0);
         p.tok_exp_dev = nullptr;
         p.tok_w_dev = nullptr;
+    }
+
+    // Release pinned host page ranges after all GPU copies are drained.
+    for (auto & kv : pools_) {
+        for (void * pr : kv.second->pin_ranges) be_->hostUnregister(pr);
+        kv.second->pin_ranges.clear();
     }
 }
 
@@ -296,6 +305,29 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
         }
     }
     p->host = src;
+    // Page-lock the three contiguous expert arrays once so every later
+    // issueExpertLoad hipMemcpyAsync from them is a true non-blocking DMA
+    // (~15us host call, ~10 GB/s) instead of pageable driver staging (~200us
+    // blocking host call, ~3.5 GB/s).  Registration failure is non-fatal:
+    // unregistered matrices simply continue through the pageable path.
+    // Re-entry guard: release any previously registered ranges for this layer.
+    for (void * pr : p->pin_ranges) be_->hostUnregister(pr);
+    p->pin_ranges.clear();
+    if (cfg_.pin_host_sources && cfg_.num_experts > 0) {
+        const uint8_t * bases[3] = {src.gate, src.up, src.down};
+        const size_t strides[3] = {src.gate_stride, src.up_stride, src.down_stride};
+        constexpr uintptr_t kPage = 4096;
+        for (int m = 0; m < 3; ++m) {
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(bases[m]) & ~(kPage - 1);
+            const uintptr_t hi = (reinterpret_cast<uintptr_t>(bases[m]) +
+                                  static_cast<size_t>(cfg_.num_experts) * strides[m] +
+                                  (kPage - 1)) & ~(kPage - 1);
+            if (hi <= lo) continue;
+            void * pbase = reinterpret_cast<void *>(lo);
+            if (be_->hostRegister(pbase, static_cast<size_t>(hi - lo)))
+                p->pin_ranges.push_back(pbase);
+        }
+    }
 }
 
 bool ExpertCache::hasHostSource(int layer) const {
