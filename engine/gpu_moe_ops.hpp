@@ -24,7 +24,18 @@ bool gpu_moe_topk_renorm_f32(GpuHandle * h, const float * probs,
                              int tokens, int n_experts, int top_k,
                              float renorm_floor, bool renorm);
 
-// Full router projection + softmax + top-k.  router_weight is [n_experts][hidden]
+// Fused softmax + top-k + optional renorm in a single launch.  logits may
+// alias probs; probs is always written.  Numerics match calling
+// gpu_moe_softmax_f32 followed by gpu_moe_topk_renorm_f32.
+bool gpu_moe_router_softmax_topk_f32(GpuHandle * h, const float * logits,
+                                     float * probs, int32_t * topk_ids,
+                                     float * topk_weights, int tokens,
+                                     int n_experts, int top_k,
+                                     float renorm_floor, bool renorm);
+
+// Full router projection + fused softmax/top-k.  router_weight is
+// [n_experts][hidden] using the numeric gpu_matmul weight type.  gpu_matmul
+// currently supports m=1 quantized types only; F32/BF16 and m>1 are W1 deps.
 // using the numeric gpu_matmul weight type.  gpu_matmul currently supports
 // m=1 quantized types only; F32/BF16 and m>1 are W1 dependencies.
 bool gpu_moe_router_f32(GpuHandle * h, const float * x,

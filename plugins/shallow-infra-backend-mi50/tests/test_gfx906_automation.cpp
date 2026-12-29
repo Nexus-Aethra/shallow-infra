@@ -26,6 +26,12 @@ struct Calls {
     int swiglu = 0, hc_mix = 0, qsa_attn = 0, gdn_norm = 0, ple_gate = 0;
     int qsa_append = 0, qsa_pre = 0;
     int idx_append = 0, idx_prepare = 0, idx_select = 0, idx_zero = 0, idx_dense = 0;
+    int router_fused = 0;
+    int last_rf_tokens = 0, last_rf_n_experts = 0, last_rf_top_k = 0;
+    int last_rf_renorm = -1;
+    float last_rf_floor = 0.0f;
+    const void * last_rf_logits = nullptr, * last_rf_probs = nullptr;
+    const void * last_rf_ids = nullptr, * last_rf_weights = nullptr;
     void * last_stream = nullptr;
     int last_qgemv_type = -1, last_qgemv_rows = 0, last_qgemv_cols = 0;
     size_t last_qgemv_row_bytes = 0;
@@ -234,6 +240,18 @@ int si_hip_gfx906_qsa_idx_dense_cells(
     g_calls.last_id_cstride = cells_stride; g_calls.last_id_cap = cap_cells;
     return g_calls.return_code;
 }
+int si_hip_gfx906_moe_router_softmax_topk_f32(
+    void * stream, const float * logits, float * probs, int32_t * topk_ids,
+    float * topk_weights, int tokens, int n_experts, int top_k,
+    float renorm_floor, int renorm) {
+    g_calls.router_fused++; g_calls.last_stream = stream;
+    g_calls.last_rf_logits = logits; g_calls.last_rf_probs = probs;
+    g_calls.last_rf_ids = topk_ids; g_calls.last_rf_weights = topk_weights;
+    g_calls.last_rf_tokens = tokens; g_calls.last_rf_n_experts = n_experts;
+    g_calls.last_rf_top_k = top_k; g_calls.last_rf_floor = renorm_floor;
+    g_calls.last_rf_renorm = renorm;
+    return g_calls.return_code;
+}
 } // extern "C"
 
 namespace {
@@ -275,6 +293,10 @@ struct Fixture {
     std::vector<uint8_t> idx_ccount = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> idx_stats = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> idx_err = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> rlogits = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> rprobs = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> rids = std::vector<uint8_t>(64, 0);
+    std::vector<uint8_t> rweights = std::vector<uint8_t>(64, 0);
     uint32_t gen_table[4] = {};
 
     std::vector<NonExpertParamRegion> regions;
@@ -330,6 +352,10 @@ struct Fixture {
         addRegion("idx_ccount", idx_ccount);
         addRegion("idx_stats", idx_stats);
         addRegion("idx_err", idx_err);
+        addRegion("rlogits", rlogits);
+        addRegion("rprobs", rprobs);
+        addRegion("rids", rids);
+        addRegion("rweights", rweights);
 
         expert.layer = 0;
         expert.num_experts = 4;
@@ -385,6 +411,10 @@ struct Fixture {
         addTensor("idx_cells_count", "non_expert:idx_ccount", 8);
         addTensor("idx_stats", "non_expert:idx_stats", 24);
         addTensor("idx_err", "non_expert:idx_err", 4);
+        addTensor("rlogits", "non_expert:rlogits", 32);
+        addTensor("rprobs", "non_expert:rprobs", 32);
+        addTensor("rids", "non_expert:rids", 16);
+        addTensor("rweights", "non_expert:rweights", 16);
 
         plan.model_id = "mi50-test";
         auto addOp = [&](const std::string & name, const std::string & op,
@@ -464,6 +494,10 @@ struct Fixture {
               {"idx_cells", "idx_cells_count"},
               {{"M", "2"}, {"pos0", "4"}, {"cells_stride", "6"},
                {"cap_cells", "8"}});
+        addOp("routerfused", "moe.router_softmax_topk", {"rlogits"},
+              {"rprobs", "rids", "rweights"},
+              {{"tokens", "2"}, {"n_experts", "4"}, {"top_k", "2"},
+               {"renorm_floor", "6.103515625e-5"}, {"renorm", "1"}});
     }
 };
 
@@ -477,7 +511,7 @@ void testAutomationFlow() {
     std::string err;
     check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
           "MI50 generateScript succeeds");
-    check(script != nullptr && plugin.opCount(script) == 22, "twenty-two MI50 ops compiled");
+    check(script != nullptr && plugin.opCount(script) == 23, "twenty-three MI50 ops compiled");
     BackendRunRequest req;
     req.stream = reinterpret_cast<void *>(0xabc);
     req.expected_generation = 11;
@@ -544,6 +578,16 @@ void testAutomationFlow() {
           "qsa.idx_select pointers forwarded");
     check(g_calls.last_id_stats == f.idx_stats.data(),
           "qsa.idx_dense_cells stats pointer forwarded");
+    check(g_calls.router_fused == 1 && g_calls.last_stream == req.stream &&
+              g_calls.last_rf_logits == f.rlogits.data() &&
+              g_calls.last_rf_probs == f.rprobs.data() &&
+              g_calls.last_rf_ids == f.rids.data() &&
+              g_calls.last_rf_weights == f.rweights.data() &&
+              g_calls.last_rf_tokens == 2 && g_calls.last_rf_n_experts == 4 &&
+              g_calls.last_rf_top_k == 2 &&
+              g_calls.last_rf_floor == 6.103515625e-5f &&
+              g_calls.last_rf_renorm == 1,
+          "moe.router_softmax_topk attrs/pointers/stream forwarded");
     check(g_calls.add == 1, "vec.add launched");
     check(g_calls.swiglu == 1 && g_calls.hc_mix == 1 && g_calls.qsa_attn == 1 &&
               g_calls.gdn_norm == 1 && g_calls.ple_gate == 1 &&
@@ -787,6 +831,42 @@ void testErrors() {
     }
     expectReject(bad, "qsa.idx_dense_cells pos0<0 rejected");
 
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.router_softmax_topk") op.attrs.erase("top_k");
+    }
+    expectReject(bad, "moe.router_softmax_topk missing top_k rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.router_softmax_topk") op.attrs["top_k"] = "5";
+    }
+    expectReject(bad, "moe.router_softmax_topk top_k > n_experts rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.router_softmax_topk") op.attrs["renorm_floor"] = "0";
+    }
+    expectReject(bad, "moe.router_softmax_topk renorm_floor<=0 rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "rlogits") t.bytes = 16;
+    }
+    expectReject(bad, "moe.router_softmax_topk too-small logits rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "rids") t.bytes = 8;
+    }
+    expectReject(bad, "moe.router_softmax_topk too-small topk_ids rejected");
+
+    bad = f.plan;
+    for (auto & t : bad.tensors) {
+        if (t.name == "rweights") t.bytes = 8;
+    }
+    expectReject(bad, "moe.router_softmax_topk too-small topk_weights rejected");
+
     resetCalls();
     g_calls.return_code = -7;
     check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
@@ -844,6 +924,33 @@ void testQsaIdxOptionalInputPaths() {
     if (script) plugin.destroyScript(script);
 }
 
+void testMoeRouterDefaults() {
+    resetCalls();
+    Fixture f;
+    ModelMountPlan plan = f.plan;
+    plan.operations.clear();
+    ModelOpDesc d;
+    d.name = "routerfused";
+    d.op = "moe.router_softmax_topk";
+    d.inputs = {"rlogits"};
+    d.outputs = {"rprobs", "rids", "rweights"};
+    d.attrs = {{"tokens", "2"}, {"n_experts", "4"}, {"top_k", "2"}};
+    plan.operations.push_back(std::move(d));
+    Mi50BackendSlotPlugin plugin;
+    void * script = nullptr;
+    std::string err;
+    check(plugin.generateScript(f.view, plan, nullptr, 0, &script, &err),
+          "moe.router_softmax_topk default attrs plan generates");
+    BackendRunRequest req;
+    req.stream = reinterpret_cast<void *>(0x6262);
+    check(script != nullptr && plugin.runToken(script, req, &err),
+          "moe.router_softmax_topk default attrs plan runs");
+    check(g_calls.router_fused == 1 && g_calls.last_rf_floor == 1e-6f &&
+              g_calls.last_rf_renorm == 1 && g_calls.last_stream == req.stream,
+          "moe.router_softmax_topk defaults applied");
+    if (script) plugin.destroyScript(script);
+}
+
 void testCFactory() {
     resetCalls();
     void * raw = si_mi50_backend_slot_plugin_create();
@@ -870,6 +977,7 @@ int main() {
     testAutomationFlow();
     testErrors();
     testQsaIdxOptionalInputPaths();
+    testMoeRouterDefaults();
     testCFactory();
     if (g_fails != 0) {
         std::printf("test_gfx906_automation: %d FAILURES\n", g_fails);

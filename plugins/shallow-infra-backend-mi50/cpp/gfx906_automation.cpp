@@ -608,6 +608,7 @@ BackendOpRegistry & registry() {
         add("moe.grouped", &prepareGrouped, &launchGrouped, &destroyGrouped);
         if (!detail::registerVecHcOps(r, &err) ||
             !detail::registerMoeSharedOps(r, &err) ||
+            !detail::registerMoeRouterOps(r, &err) ||
             !detail::registerGdnOps(r, &err) ||
             !detail::registerQsaOps(r, &err) ||
             !detail::registerQsaIndexerOps(r, &err)) {

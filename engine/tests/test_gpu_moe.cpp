@@ -84,6 +84,95 @@ void test_router_case(GpuHandle * h, Checker & ck, int T, int E, int K,
     gpu_free(h, id, (size_t)T * K * 4); gpu_free(h, wd, (size_t)T * K * 4);
 }
 
+void test_fused_router_case(GpuHandle * h, Checker & ck, int T, int E, int K,
+                            uint32_t seed, const std::string & label) {
+    auto logits = random_f32((size_t)T * E, seed, -3.0f, 3.0f);
+    auto ref_probs = cpu_softmax(logits, T, E);
+    auto ref_top = cpu_topk(ref_probs, T, E, K, 6.103515625e-5f, true);
+
+    float *ld = upload(h, logits);
+    float *fpd = alloc<float>(h, (size_t)T * E);
+    int32_t *fid = alloc<int32_t>(h, (size_t)T * K);
+    float *fwd = alloc<float>(h, (size_t)T * K);
+    ck.expect(gpu_moe_router_softmax_topk_f32(
+                  h, ld, fpd, fid, fwd, T, E, K, 6.103515625e-5f, true),
+              label + " fused router");
+    ck.expect(gpu_compute_sync(h), label + " fused sync");
+    ck.close(label + " fused probs", download(h, fpd, (size_t)T * E),
+             ref_probs, 1e-5, 1e-5);
+    ck.close_i32(label + " fused ids", download(h, fid, (size_t)T * K),
+                 ref_top.ids);
+    ck.close(label + " fused weights", download(h, fwd, (size_t)T * K),
+             ref_top.weights, 1e-5, 1e-5);
+    ck.expect(!gpu_moe_router_softmax_topk_f32(
+                  h, ld, fpd, fid, fwd, T, E, E + 1, 6.103515625e-5f, true),
+              label + " fused invalid top_k rejected");
+
+    // logits may alias probs; verify the in-place path against the reference.
+    float *alias = upload(h, logits);
+    int32_t *aid = alloc<int32_t>(h, (size_t)T * K);
+    float *awd = alloc<float>(h, (size_t)T * K);
+    ck.expect(gpu_moe_router_softmax_topk_f32(
+                  h, alias, alias, aid, awd, T, E, K, 6.103515625e-5f, true),
+              label + " fused alias router");
+    ck.expect(gpu_compute_sync(h), label + " fused alias sync");
+    ck.close(label + " fused alias probs", download(h, alias, (size_t)T * E),
+             ref_probs, 1e-5, 1e-5);
+    ck.close_i32(label + " fused alias ids", download(h, aid, (size_t)T * K),
+                 ref_top.ids);
+    ck.close(label + " fused alias weights", download(h, awd, (size_t)T * K),
+             ref_top.weights, 1e-5, 1e-5);
+
+    gpu_free(h, ld, logits.size() * 4);
+    gpu_free(h, fpd, logits.size() * 4);
+    gpu_free(h, fid, (size_t)T * K * 4);
+    gpu_free(h, fwd, (size_t)T * K * 4);
+    gpu_free(h, alias, logits.size() * 4);
+    gpu_free(h, aid, (size_t)T * K * 4);
+    gpu_free(h, awd, (size_t)T * K * 4);
+}
+
+
+void test_fused_ties_wide(GpuHandle * h, Checker & ck) {
+    const int T = 2, E = 300, K = 5;
+    std::vector<float> logits((size_t)T * E, 0.0f);
+    // Make one row have a tie at high vs low ids across the block stride.
+    for (int e = 0; e < E; ++e)
+        logits[(size_t)E + e] = (e == 0 || e == 299) ? 4.0f : 0.0f;
+    auto ref_probs = cpu_softmax(logits, T, E);
+    auto ref_top = cpu_topk(ref_probs, T, E, K, 6.103515625e-5f, true);
+    float *ld = upload(h, logits);
+    float *pd = alloc<float>(h, (size_t)T * E);
+    int32_t *id = alloc<int32_t>(h, (size_t)T * K);
+    float *wd = alloc<float>(h, (size_t)T * K);
+    ck.expect(gpu_moe_router_softmax_topk_f32(
+                  h, ld, pd, id, wd, T, E, K, 6.103515625e-5f, true),
+              "fused ties wide");
+    ck.expect(gpu_compute_sync(h), "fused ties wide sync");
+    ck.close("fused ties wide probs", download(h, pd, (size_t)T * E),
+             ref_probs, 1e-5, 1e-5);
+    ck.close_i32("fused ties wide ids", download(h, id, (size_t)T * K),
+                 ref_top.ids);
+    ck.close("fused ties wide weights", download(h, wd, (size_t)T * K),
+             ref_top.weights, 1e-5, 1e-5);
+
+    // The standalone top-k path shares the block-parallel implementation.
+    float *ppd = upload(h, ref_probs);
+    ck.expect(gpu_moe_topk_renorm_f32(h, ppd, id, wd, T, E, K,
+                                      6.103515625e-5f, true),
+              "standalone ties wide topk");
+    ck.expect(gpu_compute_sync(h), "standalone ties wide sync");
+    ck.close_i32("standalone ties wide ids", download(h, id, (size_t)T * K),
+                 ref_top.ids);
+    ck.close("standalone ties wide weights", download(h, wd, (size_t)T * K),
+             ref_top.weights, 1e-5, 1e-5);
+    gpu_free(h, ppd, ref_probs.size() * 4);
+    gpu_free(h, ld, logits.size() * 4);
+    gpu_free(h, pd, logits.size() * 4);
+    gpu_free(h, id, (size_t)T * K * 4);
+    gpu_free(h, wd, (size_t)T * K * 4);
+}
+
 void test_ties_and_floor(GpuHandle * h, Checker & ck) {
     const int E = 5, K = 2, T = 2;
     std::vector<float> probs = {
@@ -179,8 +268,51 @@ void benchmark_router(GpuHandle * h) {
     const double us = std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - t0).count() / iters;
     std::printf("BENCH router_softmax_topk_T256_E256_K8: %.3f us\n", us);
+    auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) {
+        gpu_moe_router_softmax_topk_f32(
+            h, ld, pd, id, wd, T, E, K, 6.103515625e-5f, true);
+    }
+    gpu_compute_sync(h);
+    const double fused_us = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - t1).count() / iters;
+    std::printf("BENCH router_softmax_topk_fused_T256_E256_K8: %.3f us\n", fused_us);
     gpu_free(h, ld, logits.size() * 4); gpu_free(h, pd, logits.size() * 4);
     gpu_free(h, id, (size_t)T * K * 4); gpu_free(h, wd, (size_t)T * K * 4);
+
+    const int T1 = 1, iters1 = 1000;
+    auto logits1 = random_f32((size_t)T1 * E, 1201, -4.0f, 4.0f);
+    float *l1 = upload(h, logits1), *p1 = alloc<float>(h, (size_t)T1 * E);
+    int32_t *i1 = alloc<int32_t>(h, (size_t)T1 * K);
+    float *w1 = alloc<float>(h, (size_t)T1 * K);
+    auto detect_and_run = [&](bool fused) {
+        for (int i = 0; i < iters1; ++i) {
+            if (fused)
+                gpu_moe_router_softmax_topk_f32(
+                    h, l1, p1, i1, w1, T1, E, K, 6.103515625e-5f, true);
+            else {
+                gpu_moe_softmax_f32(h, l1, p1, T1, E);
+                gpu_moe_topk_renorm_f32(h, p1, i1, w1, T1, E, K,
+                                        6.103515625e-5f, true);
+            }
+        }
+    };
+    detect_and_run(false);
+    gpu_compute_sync(h);
+    auto s0 = std::chrono::steady_clock::now();
+    detect_and_run(false);
+    gpu_compute_sync(h);
+    const double sep1 = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - s0).count() / iters1;
+    auto s1 = std::chrono::steady_clock::now();
+    detect_and_run(true);
+    gpu_compute_sync(h);
+    const double fused1 = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - s1).count() / iters1;
+    std::printf("BENCH router_softmax_topk_T1_E256_K8: %.3f us\n", sep1);
+    std::printf("BENCH router_softmax_topk_fused_T1_E256_K8: %.3f us\n", fused1);
+    gpu_free(h, l1, logits1.size() * 4); gpu_free(h, p1, logits1.size() * 4);
+    gpu_free(h, i1, (size_t)T1 * K * 4); gpu_free(h, w1, (size_t)T1 * K * 4);
 }
 
 }  // namespace
@@ -191,6 +323,9 @@ int main() {
 
     test_router_case(h, ck, 5, 12, 3, 1300, "tiny");
     test_router_case(h, ck, 3, 256, 8, 1310, "qwen_style");
+    test_fused_router_case(h, ck, 5, 12, 3, 1500, "fused_tiny");
+    test_fused_router_case(h, ck, 3, 256, 8, 1510, "fused_qwen_style");
+    test_fused_ties_wide(h, ck);
     test_ties_and_floor(h, ck);
     test_combine(h, ck, 3, 3, 192);
     test_combine(h, ck, 2, 8, 256);
