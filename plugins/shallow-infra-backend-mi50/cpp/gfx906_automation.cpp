@@ -609,7 +609,8 @@ BackendOpRegistry & registry() {
         if (!detail::registerVecHcOps(r, &err) ||
             !detail::registerMoeSharedOps(r, &err) ||
             !detail::registerGdnOps(r, &err) ||
-            !detail::registerQsaOps(r, &err)) {
+            !detail::registerQsaOps(r, &err) ||
+            !detail::registerQsaIndexerOps(r, &err)) {
             std::abort();
         }
         return r;
