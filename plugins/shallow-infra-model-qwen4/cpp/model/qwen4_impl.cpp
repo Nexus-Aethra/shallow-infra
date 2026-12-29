@@ -62,6 +62,7 @@ namespace si {
         if (route_dl_pin_range && route_dl_pin_owned) {
             gpu_host_unregister(route_dl_pin_range);
             route_dl_pin_owned = false;
+            route_dl_pin_range = nullptr;
         }
         if (route_dl_pin_raw) {
             std::free(route_dl_pin_raw);

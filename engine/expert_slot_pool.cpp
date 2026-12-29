@@ -247,16 +247,7 @@ void ExpertCache::initPool(LayerPool & p) {
     p.map_event[0] = be_->h2dAsync(p.map_dev[0], p.map_host.data(), map_bytes);
     p.map_active = 0;
     p.map_uploaded[0] = p.map_host;
-    p.map_uploaded_valid[0] = true;
-    // Page-lock map_host once (fixed-size vector for pool lifetime) so slot_map
-    // H2D uploads use direct DMA instead of pageable driver staging.
-    if (!p.map_host.empty() && be_) {
-        constexpr uintptr_t kPage = 4096;
-        const uintptr_t lo = reinterpret_cast<uintptr_t>(p.map_host.data()) & ~(kPage - 1);
-        const uintptr_t hi = (reinterpret_cast<uintptr_t>(p.map_host.data()) + map_bytes + kPage - 1) & ~(kPage - 1);
-        void * pbase = reinterpret_cast<void *>(lo);
-        if (be_->hostRegister(pbase, static_cast<size_t>(hi - lo)) == 0) p.map_pin_range = pbase;
-    }
+    p.map_uploaded_valid[0] = (p.map_event[0] != 0);
 
     p.assign_cap_tokens = cfg_.assignment_capacity_tokens > 0
                               ? cfg_.assignment_capacity_tokens
@@ -347,6 +338,17 @@ void ExpertCache::setHostSource(int layer, ExpertHostSource src) {
             // Only hrc == 0 ranges are owned by us and safe to unregister later;
             // hrc == 1 (already registered) and hrc < 0 (failed) are not pushed.
             if (hrc == 0) p->pin_ranges.push_back(pbase);
+        }
+        // map_pin_range is managed alongside pin_ranges inside setHostSource so
+        // it respects pin_host_sources (and SI_W5_EXPERT_PIN_HOST=0 opt-out) and
+        // survives the re-entry cleanup above by being re-registered right here.
+        if (!p->map_host.empty()) {
+            const size_t map_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
+            const uintptr_t mlo = reinterpret_cast<uintptr_t>(p->map_host.data()) & ~(kPage - 1);
+            const uintptr_t mhi = (reinterpret_cast<uintptr_t>(p->map_host.data()) + map_bytes + kPage - 1) & ~(kPage - 1);
+            void * mpbase = reinterpret_cast<void *>(mlo);
+            if (be_->hostRegister(mpbase, static_cast<size_t>(mhi - mlo)) == 0)
+                p->map_pin_range = mpbase;
         }
     }
 }

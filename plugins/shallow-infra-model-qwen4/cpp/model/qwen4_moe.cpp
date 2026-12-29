@@ -36,14 +36,15 @@ namespace si {
             route_dl_pin_range = nullptr;
             route_dl_pin_owned = false;
             if (route_dl_pin_raw) std::free(route_dl_pin_raw);
-            route_dl_pin_raw = std::malloc(pin_bytes + 4096);
+            void * aligned = nullptr;
+            const int arc = posix_memalign(&aligned, 4096, pin_bytes);
+            route_dl_pin_raw = (arc == 0) ? aligned : nullptr;
             route_dl_pin_raw_bytes = route_dl_pin_raw ? pin_bytes : 0;
             if (route_dl_pin_raw) {
-                constexpr uintptr_t kPage = 4096;
-                const uintptr_t lo = reinterpret_cast<uintptr_t>(route_dl_pin_raw) & ~(kPage - 1);
-                const uintptr_t hi = (reinterpret_cast<uintptr_t>(route_dl_pin_raw) + pin_bytes + kPage - 1) & ~(kPage - 1);
-                void * pbase = reinterpret_cast<void *>(lo);
-                const int hrc = gpu_host_register(pbase, static_cast<size_t>(hi - lo));
+                // Exact page-aligned allocation: registered range equals the
+                // allocation's own full pages and touches zero neighbor pages.
+                void * pbase = route_dl_pin_raw;
+                const int hrc = gpu_host_register(pbase, pin_bytes);
                 route_dl_pin_range = pbase;
                 route_dl_pin_owned = (hrc == 0);
                 if (hrc < 0) {
