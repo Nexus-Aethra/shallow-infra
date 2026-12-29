@@ -71,14 +71,16 @@ stride；`gdn.gated_rmsnorm` 要求 `norm_w` 输入并校验 shared/row stride �
 |---|---|---|
 | 向量 | `vec.add` / `vec.rmsnorm` / `vec.argmax` / `vec.swiglu` / `vec.fill_zero` / `vec.rope_partial` | `gfx906_vec_abi.h` |
 | 矩阵 | `gemm` | `si_hip_gfx906_qgemv/qgemm/fgemm_on_stream` |
-| MoE | `moe.softmax` / `moe.topk` / `moe.grouped` | `gfx906_moe_ops_abi.h`、`gfx906_moe_grouped_abi.h` |
+| MoE | `moe.softmax` / `moe.topk` / `moe.grouped` / `moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` | `gfx906_moe_ops_abi.h`、`gfx906_moe_grouped_abi.h` |
 | HC | `hc.prepare` / `hc.mix` / `hc.combine` | `gfx906_hc_abi.h` |
 | GDN | `gdn.gate` / `gdn.conv1d_silu` / `gdn.delta` / `gdn.gated_rmsnorm` | `gfx906_gdn_abi.h` |
 | PLE | `ple.gate` / `ple.conv_residual` | `gfx906_ple_abi.h` |
 | QSA | `qsa.qk_preprocess` / `qsa.kv_append` / `qsa.attn` | `gfx906_qsa_attention_abi.h` |
 
-尚未封装：QSA indexer kernels、MoE shared gate/scale_add/weighted_combine、MTP 专用 kernel、
-以及 `gfx906_moe_ops` 的其余入口；可在后续 PR 按同一 `BackendOpRegistry` 模式增量加入。
+`moe.shared_gate` / `moe.shared_scale_add` / `moe.weighted_combine` 已在本层封装，prepare
+校验 tokens/hidden/top_k 维度、乘法溢出、`initialize` 仅 0/1 以及各张量最小字节数。尚未封装：
+QSA indexer kernels、MTP 专用 kernel、以及 `gfx906_moe_ops` 的其余入口；可在后续 PR 按同一
+`BackendOpRegistry` 模式增量加入。
 
 MI50 插件导出：
 
@@ -98,10 +100,11 @@ void  si_mi50_backend_slot_plugin_destroy(void *);
     分发、stream 透传、generation guard、prepare 失败逆序回滚、launch 失败中断、destroy
     逆序清理、`ModelSlotManager` mount/unmount 集成（自动从 plan ops 生成脚本）。
   - `test_gfx906_automation`：CPU-only fake raw kernels 验证 MI50 适配器脚本组装/启动
-    （fixture 覆盖 14 个代表 op，含 `qsa.qk_preprocess`/`qsa.kv_append`/`qsa.attn`、
-    `moe.grouped` 量化几何、`gdn.gated_rmsnorm` 3 输入与 `ple.gate` 共享 value）、
-    属性校验错误 fail-closed（page_stride 越界、renorm_floor<=0、norm 缺权重、量化
-    stride 不匹配、rmsnorm eps=0 等负向断言）、kernel 返回错误传播、C ABI factory
+    （fixture 覆盖 17 个代表 op，含 `qsa.qk_preprocess`/`qsa.kv_append`/`qsa.attn`、
+    `moe.grouped` 量化几何、`moe.shared_gate`/`moe.shared_scale_add`/`moe.weighted_combine`、
+    `gdn.gated_rmsnorm` 3 输入与 `ple.gate` 共享 value）、
+    属性校验错误 fail-closed（page_stride 越界、renorm_floor<=0、shared op 缺维度/
+    输出过小/initialize 非 0/1、norm 缺权重、量化 stride 不匹配、rmsnorm eps=0 等负向断言）、kernel 返回错误传播、C ABI factory
     创建/执行/销毁。
 - `bash plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh`：hipcc 全量编译插件，
   `nm -D` 校验 driver contract 与 slot plugin factory 导出、无 memory 符号嵌入。

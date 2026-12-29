@@ -8,6 +8,7 @@ namespace mi50 {
 namespace detail {
 
 bool registerVecHcOps(BackendOpRegistry & reg, std::string * err);
+bool registerMoeSharedOps(BackendOpRegistry & reg, std::string * err);
 bool registerGdnOps(BackendOpRegistry & reg, std::string * err);
 bool registerQsaOps(BackendOpRegistry & reg, std::string * err);
 

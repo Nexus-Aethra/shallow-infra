@@ -607,6 +607,7 @@ BackendOpRegistry & registry() {
         add("moe.topk", &prepareTopk, &launchTopk, &destroyTopk);
         add("moe.grouped", &prepareGrouped, &launchGrouped, &destroyGrouped);
         if (!detail::registerVecHcOps(r, &err) ||
+            !detail::registerMoeSharedOps(r, &err) ||
             !detail::registerGdnOps(r, &err) ||
             !detail::registerQsaOps(r, &err)) {
             std::abort();

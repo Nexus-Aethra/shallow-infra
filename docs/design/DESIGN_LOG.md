@@ -157,3 +157,17 @@
 - 范围边界：本 PR 只做 backend 自动化脚本与算子包装；Qwen4 model 插件 emit op/tensor、
   engine runtime 接线、workspace authority 分配、状态页 device pointer、HIP Graph 优化
   留待后续 PR。
+
+
+## D-017 Backend MoE shared-expert 与 weighted-combine 自动化算子（2026-12-29）
+
+- 新增 `gfx906_automation_ops_moe_shared.cpp`，通过 `BackendOpRegistry` 封装
+  `gfx906_moe_ops_abi.h` 中剩余三个 MoE 入口：
+  - `moe.shared_gate`：`x [tokens,hidden]` + `gate_inp [hidden]` → `shared_gate [tokens]`
+  - `moe.shared_scale_add`：`out` + `shared_down` + `shared_gate` → `out`
+  - `moe.weighted_combine`：`out` + `expert_down [tokens,top_k,hidden]` +
+    `weights [tokens,top_k]` → `out`，`initialize` 仅接受 0/1
+- prepare 阶段校验维度、乘法溢出与各张量最小字节数，launch 只将绑定指针/属性异步提交到
+  `BackendRunRequest.stream`；不分配显存、不引入 host sync。
+- `test_gfx906_automation` 扩展 fixture 至 17 个 op，覆盖三个新算子属性透传与
+  missing attr / 输出过小 / initialize 非法等 fail-closed 负向断言。
