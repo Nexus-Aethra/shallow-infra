@@ -128,8 +128,12 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
     const std::vector<uint16_t> cur = dedup(current_in);
     const std::vector<uint16_t> pred = predicted_in ? dedup(*predicted_in)
                                                     : std::vector<uint16_t>{};
-    const std::set<uint16_t> cur_set(cur.begin(), cur.end());
-    const std::set<uint16_t> pred_set(pred.begin(), pred.end());
+    auto has_cur = [&cur](uint16_t v) {
+        return std::find(cur.begin(), cur.end(), v) != cur.end();
+    };
+    auto has_pred = [&pred](uint16_t v) {
+        return std::find(pred.begin(), pred.end(), v) != pred.end();
+    };
 
     LayerExpertPlan plan;
     plan.layer = layer;
@@ -144,7 +148,7 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         ++p->stats.evictions;
         ++plan.evictions;
         plan.evicted_experts.push_back(evict_e);
-        if (pred_set.count(static_cast<uint16_t>(evict_e))) {
+        if (has_pred(static_cast<uint16_t>(evict_e))) {
             ++p->stats.evicted_next;
             ++plan.evicted_next;
         }
@@ -306,7 +310,7 @@ LayerExpertPlan ExpertCache::planLayer(int layer, const std::vector<uint16_t> & 
         else ++p->stats.throttled_watermark;
     };
     for (uint16_t e : pred) {
-        if (cur_set.count(e)) continue;
+        if (has_cur(e)) continue;
         // Funnel denominator: every deduped predicted non-current candidate.
         ++plan.prefetch_candidates;
         ++p->stats.prefetch_candidates;

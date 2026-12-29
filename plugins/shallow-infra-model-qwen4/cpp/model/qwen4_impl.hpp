@@ -339,6 +339,10 @@ bool qsa_dump_on () const ;
     double perf_hc_mix_ms = 0, perf_hc_combine_ms = 0, perf_qsa_ms = 0, perf_gdn_ms = 0;
 
     double perf_moe_route_ms = 0, perf_moe_routed_ms = 0, perf_moe_shared_ms = 0;
+    void * route_dl_pin_raw = nullptr;
+    size_t route_dl_pin_raw_bytes = 0;
+    void * route_dl_pin_range = nullptr;
+    bool route_dl_pin_owned = false;
 
     double perf_ple_ms = 0, perf_head_ms = 0;
 
@@ -642,7 +646,7 @@ std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, i
     };
 
 
-W3Route moe_route_w3 (const LayerW & L, const float * x_dev) ;
+W3Route moe_route_w3 (const LayerW & L, const float * x_dev, bool need_weights = true) ;
 
 
 std::vector<float> run_w3_shared_expert (const LayerW & L,

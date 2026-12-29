@@ -1,4 +1,5 @@
 #include "qwen4_impl.hpp"
+#include <cstdlib>
 #include "qwen4_mtp_gpu.hpp"
 
 namespace si {
@@ -58,6 +59,15 @@ namespace si {
         // Release private MTP GPU PM/EC/scratch while the GpuHandle is still valid.
         delete mtp_gpu;
         mtp_gpu = nullptr;
+        if (route_dl_pin_range && route_dl_pin_owned) {
+            gpu_host_unregister(route_dl_pin_range);
+            route_dl_pin_owned = false;
+        }
+        if (route_dl_pin_raw) {
+            std::free(route_dl_pin_raw);
+            route_dl_pin_raw = nullptr;
+            route_dl_pin_raw_bytes = 0;
+        }
         if (gpu) {
             for (auto & own : gpu_owned) gpu_free(gpu, own.first, own.second);
             gpu_owned.clear();

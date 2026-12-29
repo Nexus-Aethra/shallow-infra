@@ -68,7 +68,7 @@ W4_SRCS=(
 
 # test_vram_w4_integration drives the real si::memory::VramManager state
 # machine against memory/tests/fake_backend.hpp (host IMemoryBackend).
-TESTS=(test_session_state test_page_manager test_expert_cache test_predictor_bridge test_vram_w4_integration test_w7_expert_sync)
+TESTS=(test_session_state test_page_manager test_expert_cache test_predictor_bridge test_vram_w4_integration test_w7_expert_sync test_moe_slotmap_opt)
 FAIL=0
 
 for t in "${TESTS[@]}"; do

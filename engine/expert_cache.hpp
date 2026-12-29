@@ -335,6 +335,11 @@ public:
 
     // ---- device slot_map double buffer ----
     uint64_t flushSlotMapAsync(int layer);
+    // Non-uploading fast path: when map_host already equals the content queued
+    // into the currently active device buffer (and compute stream was already
+    // ordered behind that upload), returns its live event handle (or 0) without
+    // uploading or flipping map_active.  Otherwise delegates to flushSlotMapAsync.
+    uint64_t flushSlotMapIfUnchanged(int layer);
     // W9-B/A1: fenced variant.  Before overwriting the non-active double
     // buffer, orders the copy stream behind consumer_compute_event (a
     // compute-stream marker recorded after the kernel that last consumed that
@@ -462,6 +467,9 @@ private:
         int32_t * map_dev[2] = {nullptr, nullptr};
         uint64_t map_lease[2] = {0, 0};
         std::vector<int32_t> map_host;
+        void * map_pin_range = nullptr;  // owned page-aligned pin base (or nullptr)
+        std::vector<int32_t> map_uploaded[2];
+        bool map_uploaded_valid[2] = {false, false};
         int map_active = 0;
         uint64_t map_event[2] = {0, 0};
 

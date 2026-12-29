@@ -32,6 +32,8 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
     const uint64_t ev = be_->h2dAsync(p->map_dev[target], p->map_host.data(), bytes);
     if (!ev) return 0;
     p->map_event[target] = ev;
+    p->map_uploaded[target] = p->map_host;
+    p->map_uploaded_valid[target] = true;
     p->map_active = target;
     ++p->stats.slot_map_uploads;
     return ev;
@@ -73,6 +75,8 @@ uint64_t ExpertCache::flushSlotMapAsyncFenced(int layer,
     const uint64_t ev = be_->h2dAsync(p->map_dev[target], p->map_host.data(), bytes);
     if (!ev) return 0;
     p->map_event[target] = ev;
+    p->map_uploaded[target] = p->map_host;
+    p->map_uploaded_valid[target] = true;
     p->map_active = target;
     ++p->stats.slot_map_uploads;
     return ev;
@@ -96,6 +100,18 @@ uint64_t ExpertCache::slotMapEvent(int layer) const {
     const LayerPool * p = pool(layer);
     return p ? p->map_event[p->map_active] : 0;
 }
+uint64_t ExpertCache::flushSlotMapIfUnchanged(int layer) {
+    LayerPool * p = pool(layer);
+    if (!p) return 0;
+    const int cur = p->map_active;
+    if (p->map_uploaded_valid[cur] && p->map_host == p->map_uploaded[cur]) {
+        // Active device buffer already holds identical content; compute stream
+        // was previously ordered behind its upload event (or DMA completed).
+        return p->map_event[cur];
+    }
+    return flushSlotMapAsync(layer);
+}
+
 bool ExpertCache::pollSlotMap(int layer) {
     LayerPool * p = pool(layer);
     if (!p) return false;

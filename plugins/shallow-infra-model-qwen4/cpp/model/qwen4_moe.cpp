@@ -1,13 +1,20 @@
 #include "qwen4_impl.hpp"
+#include <cstring>
+#include <cstdlib>
 
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
 
-    Qwen4Engine::Impl::W3Route Qwen4Engine::Impl::moe_route_w3(const LayerW & L, const float * x_dev) {
+    Qwen4Engine::Impl::W3Route Qwen4Engine::Impl::moe_route_w3(const LayerW & L, const float * x_dev, bool need_weights) {
         const int n_exp = cfg.n_experts;
         const int topk = cfg.n_experts_used;
         const size_t p_bytes = static_cast<size_t>(n_exp) * sizeof(float);
         const size_t k_bytes = static_cast<size_t>(topk) * sizeof(float);
+        const auto align4k = [](size_t v) { return (v + 4095u) & ~size_t(4095u); };
+        const size_t off_ids = align4k(p_bytes);
+        const size_t off_w = off_ids + align4k(k_bytes);
+        const size_t pin_bytes = off_w + align4k(k_bytes);
+
         float * logits = chain->resident(kSlotMoeLogits, (size_t)n_exp);
         float * probs = chain->resident(kSlotMoeProbs, (size_t)n_exp);
         int32_t * ids = reinterpret_cast<int32_t *>(chain->resident(kSlotMoeIds, (size_t)topk));
@@ -20,17 +27,56 @@ namespace si {
             1, cfg.hidden, n_exp, logits, probs, ids, weights,
             topk, 6.103515625e-5f, true);
         if (!ok) throw std::runtime_error("W3 MoE router/top-k failed");
+
+        // Reuse one page-locked host staging block for router D2H so DMA copies
+        // never stage into pageable std::vector memory (and avoid the 3rd weights
+        // D2H on the main W4 path, which reads assignment weights on device).
+        if (route_dl_pin_raw_bytes < pin_bytes) {
+            if (route_dl_pin_range && route_dl_pin_owned) gpu_host_unregister(route_dl_pin_range);
+            route_dl_pin_range = nullptr;
+            route_dl_pin_owned = false;
+            if (route_dl_pin_raw) std::free(route_dl_pin_raw);
+            route_dl_pin_raw = std::malloc(pin_bytes + 4096);
+            route_dl_pin_raw_bytes = route_dl_pin_raw ? pin_bytes : 0;
+            if (route_dl_pin_raw) {
+                constexpr uintptr_t kPage = 4096;
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(route_dl_pin_raw) & ~(kPage - 1);
+                const uintptr_t hi = (reinterpret_cast<uintptr_t>(route_dl_pin_raw) + pin_bytes + kPage - 1) & ~(kPage - 1);
+                void * pbase = reinterpret_cast<void *>(lo);
+                const int hrc = gpu_host_register(pbase, static_cast<size_t>(hi - lo));
+                route_dl_pin_range = pbase;
+                route_dl_pin_owned = (hrc == 0);
+                if (hrc < 0) {
+                    std::free(route_dl_pin_raw);
+                    route_dl_pin_raw = nullptr;
+                    route_dl_pin_raw_bytes = 0;
+                    route_dl_pin_range = nullptr;
+                }
+            }
+        }
+
         W3Route route;
         route.probs.resize((size_t)n_exp);
         route.experts.resize((size_t)topk);
-        route.weights.resize((size_t)topk);
+        if (need_weights) route.weights.resize((size_t)topk);
+
+        uint8_t * pin = static_cast<uint8_t *>(route_dl_pin_raw);
+        void * dst_p = pin ? static_cast<void *>(pin) : static_cast<void *>(route.probs.data());
+        void * dst_i = pin ? static_cast<void *>(pin + off_ids) : static_cast<void *>(route.experts.data());
+        void * dst_w = pin ? static_cast<void *>(pin + off_w) : (need_weights ? static_cast<void *>(route.weights.data()) : nullptr);
+
         const GpuDownload reqs[3] = {
-            {route.probs.data(), probs, p_bytes},
-            {route.experts.data(), ids, static_cast<size_t>(topk) * sizeof(int32_t)},
-            {route.weights.data(), weights, k_bytes},
+            {dst_p, probs, p_bytes},
+            {dst_i, ids, static_cast<size_t>(topk) * sizeof(int32_t)},
+            {dst_w, weights, k_bytes},
         };
-        if (!chain->downloadSync(reqs, 3))
+        if (!chain->downloadSync(reqs, need_weights ? 3 : 2))
             throw std::runtime_error("W3 MoE router boundary failed");
+        if (pin) {
+            std::memcpy(route.probs.data(), pin, p_bytes);
+            std::memcpy(route.experts.data(), pin + off_ids, topk * sizeof(int32_t));
+            if (need_weights) std::memcpy(route.weights.data(), pin + off_w, k_bytes);
+        }
         ++chain->counters().w3_vec_ops;
         return route;
     }
@@ -154,7 +200,7 @@ namespace si {
             if (!cache->setAssignmentsDevice(il, 1, ids_dev, weights_dev))
                 throw std::runtime_error("W4 setAssignmentsDevice failed");
 
-            const uint64_t map_event = cache->flushSlotMapAsync(il);
+            const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
             if (!chain->pipe().waitComputePreferred(map_event, "w4 slot_map upload"))
                 throw std::runtime_error("W4 slot_map upload wait failed");
             const uint64_t assign_event = cache->assignmentEvent(il);
@@ -218,7 +264,7 @@ namespace si {
             }
             if (!x_dev) throw std::runtime_error("W3 MoE activation slot unavailable");
             auto tp = std::chrono::steady_clock::now();
-            const W3Route route = moe_route_w3(L, x_dev);
+            const W3Route route = moe_route_w3(L, x_dev, false);
             perf_moe_route_ms +=
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tp).count();
