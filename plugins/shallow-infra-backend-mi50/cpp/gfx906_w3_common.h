@@ -23,15 +23,18 @@ __device__ __forceinline__ float warp_max_f32(float v) {
     return v;
 }
 
+constexpr int kMaxWarpsPerBlock = 16;  // supports up to 1024 threads/block
+
 __device__ __forceinline__ float block_sum_f32(float v) {
-    __shared__ float warp_part[kWarpsPerBlock];
+    __shared__ float warp_part[kMaxWarpsPerBlock];
     const int lane = threadIdx.x & 63;
     const int wid = threadIdx.x >> 6;
+    const int nwarps = (static_cast<int>(blockDim.x) + 63) / 64;
     v = warp_sum_f32(v);
     if (lane == 0) warp_part[wid] = v;
     __syncthreads();
     if (wid == 0) {
-        v = (lane < kWarpsPerBlock) ? warp_part[lane] : 0.0f;
+        v = (lane < nwarps) ? warp_part[lane] : 0.0f;
         v = warp_sum_f32(v);
     }
     __shared__ float result;

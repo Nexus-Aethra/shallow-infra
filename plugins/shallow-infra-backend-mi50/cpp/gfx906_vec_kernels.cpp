@@ -8,6 +8,13 @@
 
 namespace {
 
+int row_threads(int n) {
+    if (n >= 2048) return 1024;
+    if (n >= 1024) return 512;
+    if (n >= 256) return 256;
+    return (n <= 64) ? 64 : ((n + 63) / 64) * 64;
+}
+
 __global__ void rmsnorm_f32_kernel(
     const float * __restrict__ x, const float * __restrict__ w,
     float * __restrict__ y, int n, float eps, int w_row_stride) {
@@ -133,7 +140,7 @@ extern "C" int si_hip_gfx906_vec_rmsnorm_f32(
     if (!x || !y || rows <= 0 || n <= 0 || eps <= 0.0f || w_row_stride < 0 ||
         (w && w_row_stride > 0 && w_row_stride < n)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    rmsnorm_f32_kernel<<<rows, w3::kBlockThreads, 0, s>>>(x, w, y, n, eps, w_row_stride);
+    rmsnorm_f32_kernel<<<rows, row_threads(n), 0, s>>>(x, w, y, n, eps, w_row_stride);
     return launch_error(hipGetLastError());
 }
 
@@ -142,7 +149,7 @@ extern "C" int si_hip_gfx906_vec_l2norm_inplace_f32(
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!x || rows <= 0 || n <= 0 || eps <= 0.0f) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    l2norm_inplace_f32_kernel<<<rows, w3::kBlockThreads, 0, s>>>(x, n, eps);
+    l2norm_inplace_f32_kernel<<<rows, row_threads(n), 0, s>>>(x, n, eps);
     return launch_error(hipGetLastError());
 }
 
