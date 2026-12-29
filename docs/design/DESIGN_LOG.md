@@ -714,3 +714,22 @@
   - 全栈重建 RC=0（helper/backend/core/model/engine 全部重链）；`run_w4_tests.sh` ALL PASSED
     （`test_expert_cache` OK 166 checks）。
   - 插件路径 harness：默认 pin（trunk 120/120 段 hrc==0 成功）、pin+async、强制淘汰 slots=24 全部 RC=0，ids/text 与 main 逐字一致。
+
+## D-036 修复 hipHostRegister 页段边界跨界 H2D 与 event_query 残留错误（MTP 回归）
+
+- 现象与发现路径（全量回归驱动）：
+  - D-034（PR #31）默认开启专家 host 源 `hipHostRegister` 后，只测了非 MTP 的 `plugin_path_harness_main16`（全部通过），未跑 GPU MTP 套件。合并后用 `run_mtp_gpu_tests.sh` 补测发现所有 `SI_MTP_GPU=1/ab` 运行首步 draft 抛 `W3 MoE router/top-k failed`；二分 `SI_W5_EXPERT_PIN_HOST=0` 通过、`=1` 失败，确认回归源自页固定。
+- 根因链（逐层插桩实证）：
+  1. `MtpGpu` 的 router 权重 `L.moe.router`（2MB）未被 `gpu_weights` 预上传，走 `device_tensor` → `chain->constant(t.data, t.nbytes)` → `gpu_h2d_sync` → `si_hip_gfx906_mem_h2d`。
+  2. `t.data` 恰好落在相邻专家 `gate/up/down` 注册页段的边界页内（`lo <= t.data < hi`），而 `t.data + 2MB` **超出了注册页段上界 `hi`**。
+  3. 微基准复现（`/tmp/reg_cross_test`）：ROCm 6.3.3 SVM memobj 查找对**起点在注册 memobj 内、但拷贝长度越出该 memobj 末尾**的范围返回 `hipErrorInvalidValue`（`hipMemcpy` 与 `hipMemcpyAsync` 均返回 1）；而起点在 `lo` 之外跨入注册区间（Case 0）正常。跨界非专家权重的 `gpu_h2d_sync` 因此失败，`constant()` 返回 `nullptr`，router matmul 收到空权重指针（`w=(nil)`，实测插桩确认）。
+- 修复（仅在 gfx906 helper C ABI 层，改动集中且零热路径开销）：
+  - `si_hip_gfx906_mem_h2d` 首次 `hipMemcpy`/`hipMemcpyAsync` 返回 `hipErrorInvalidValue` 且 `src_host` 落在**本进程成功登记的 `g_reg_ranges` 已注册区间 `[lo, hi)` 内**时，自动用普通未注册 host bounce 缓冲（`malloc`+`memcpy`+拷贝+同步后 `free`）重发；未注册区间/非 `InvalidValue` 错误一律原样返回，不掩盖非法指针错误。
+  - `g_reg_ranges` 由 `si_hip_gfx906_mem_host_register`（`hipSuccess` 时插入精确 `[ptr, ptr+bytes)`）与 `_unregister`（`hipSuccess` 时按精确基址移除一项）维护；`hostRegister` 返回 `0` 的条目仍由调用方解注册，`pin_ranges` 与区间表一致。
+  - 顺带修复 `si_hip_gfx906_event_query`：对预期内的 `hipErrorNotReady` 调 `(void)hipGetLastError()` 清除线程局部残留错误，防止后续 kernel launch 的 `hipGetLastError()` 误报（该缺陷在本轮排查中被识别并一并消除）。
+- 验证（wpp，flock）：
+  - C ABI 微基准：64MB 注册页段跨界 H2D `cross_boundary_h2d=0`（修复前 `rc=-1`）、区间内 H2D `=0`。
+  - 完整 MTP GPU 套件（`run_mtp_gpu_tests.sh` 内层 `MTP_GPU_TEST_LOCKED=1`）：**所有功能性断言 PASS**（A/B shadow logits `worst_cos=1.0`、`argmax_match=28/28`；strict GPU D=1..4 与 CPU 对照 ids 与参考逐字一致、COW 语义完整；fault_init/session/step 注入回退 ids 一致；`reset_check` PASS；4 组 `events_live` 无正增量；`events_live` 跨 D 平坦；无残留进程、`:8080` 未监听）。脚本唯一非零项为写死的无桌面 VRAM 基线 `88,506,368B`：实测 `pre-run used=408,883,200B`、套件结束后稳定空闲 VRAM **精确回到 408,883,200B（零泄漏）**。
+  - `run_w4_tests.sh` CPU 全过（`test_expert_cache` 166、`test_predictor_bridge` 86、`test_vram_w4_integration` 506、`test_w7_expert_sync` 802 checks）；GPU smoke 新增跨界字节一致性测试通过（`test_expert_cache` OK 219 checks，`partial-SVM cross-boundary H2D OK`），结束后 VRAM 同样回到 408,883,200B。
+  - 插件路径 harness 无回归（PR #31/#32 已验证 D-034/D-035 主路径 ~84–93ms/token 与 main 输出一致）。
+- 报告：`docs/reports/FIX_PIN_PARTIAL_SVM_20261229.md`。

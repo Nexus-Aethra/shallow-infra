@@ -16,12 +16,18 @@
 // engine objects can include it.  Return convention: 0 = success, negative =
 // error; event_query additionally returns 1=complete / 0=not ready.
 #include "gfx906_memory_abi.h"
+#include <cstdlib>
+#include <cstring>
 #include "mi50_card_api.h"
 
 #include "shallow_infra/memory/backend.hpp"
 
 #include <hip/hip_runtime.h>
 #include <atomic>
+#include <mutex>
+#include <vector>
+#include <utility>
+#include <cstdint>
 
 namespace {
 
@@ -30,6 +36,19 @@ inline int hip_rc(hipError_t err) {
 }
 
 std::atomic<int> g_device_index{0};
+
+// Page-aligned host ranges successfully locked by THIS process via
+// si_hip_gfx906_mem_host_register (exact registered base -> end).
+std::mutex g_reg_mtx;
+std::vector<std::pair<uintptr_t, uintptr_t>> g_reg_ranges;
+
+bool in_registered_host_range(const void * p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard<std::mutex> lk(g_reg_mtx);
+    for (const auto & r : g_reg_ranges)
+        if (v >= r.first && v < r.second) return true;
+    return false;
+}
 
 inline int apply_device() {
     const int idx = g_device_index.load(std::memory_order_relaxed);
@@ -124,7 +143,12 @@ int si_hip_gfx906_mem_host_register(void * ptr, size_t bytes) {
     // registration entry (avoids RemoveMemObj abort on ROCm builds with overlap
     // precheck).  1 = already registered elsewhere: DMA may use the pages, but
     // this handle must NOT unregister them.  <0 = failure.
-    if (err == hipSuccess) return 0;
+    if (err == hipSuccess) {
+        std::lock_guard<std::mutex> lk(g_reg_mtx);
+        g_reg_ranges.emplace_back(reinterpret_cast<uintptr_t>(ptr),
+                                  reinterpret_cast<uintptr_t>(ptr) + bytes);
+        return 0;
+    }
     if (err == hipErrorHostMemoryAlreadyRegistered) {
         (void)hipGetLastError();
         return 1;
@@ -136,7 +160,15 @@ int si_hip_gfx906_mem_host_register(void * ptr, size_t bytes) {
 int si_hip_gfx906_mem_host_unregister(void * ptr) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (ptr == nullptr) return 0;
-    return hip_rc(hipHostUnregister(ptr));
+    const hipError_t err = hipHostUnregister(ptr);
+    if (err == hipSuccess) {
+        const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+        std::lock_guard<std::mutex> lk(g_reg_mtx);
+        for (auto it = g_reg_ranges.begin(); it != g_reg_ranges.end(); ++it) {
+            if (it->first == v) { g_reg_ranges.erase(it); break; }
+        }
+    }
+    return hip_rc(err);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,13 +176,49 @@ int si_hip_gfx906_mem_host_unregister(void * ptr) {
 // a non-null stream enqueues the async copy on that stream.
 // ---------------------------------------------------------------------------
 
+namespace {
+// When hipHostRegister() page-locks expert weight envelopes, an adjacent
+// non-expert host tensor (e.g. a router weight sharing the first boundary page)
+// can have its base pointer INSIDE [lo, hi) while [ptr, ptr+bytes) extends PAST
+// hi.  ROCm's SVM memobj lookup rejects any copy starting inside a registered
+// memobj that extends past its end with hipErrorInvalidValue.  Retry such a
+// failed H2D via an ordinary unregistered host bounce buffer (malloc pages do
+// not match the SVM memobj key), which always succeeds.
+int h2d_bounce_fallback(void * dst_dev, const void * src_host, size_t bytes,
+                        hipStream_t s) {
+    void * tmp = std::malloc(bytes);
+    if (tmp == nullptr) return -2;
+    std::memcpy(tmp, src_host, bytes);
+    hipError_t err;
+    if (s)
+        err = hipMemcpyAsync(dst_dev, tmp, bytes, hipMemcpyHostToDevice, s);
+    else
+        err = hipMemcpy(dst_dev, tmp, bytes, hipMemcpyHostToDevice);
+    hipError_t sync_err = hipSuccess;
+    if (err == hipSuccess && s) sync_err = hipStreamSynchronize(s);
+    std::free(tmp);
+    if (err != hipSuccess) return hip_rc(err);
+    return hip_rc(sync_err);
+}
+} // namespace
+
 int si_hip_gfx906_mem_h2d(void * dst_dev, const void * src_host, size_t bytes, void * stream) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (dst_dev == nullptr || src_host == nullptr || bytes == 0) return -1;
-    if (stream == nullptr)
-        return hip_rc(hipMemcpy(dst_dev, src_host, bytes, hipMemcpyHostToDevice));
-    return hip_rc(hipMemcpyAsync(dst_dev, src_host, bytes,
-                                 hipMemcpyHostToDevice, as_stream(stream)));
+    hipStream_t s = stream ? as_stream(stream) : nullptr;
+    hipError_t err;
+    if (s == nullptr)
+        err = hipMemcpy(dst_dev, src_host, bytes, hipMemcpyHostToDevice);
+    else
+        err = hipMemcpyAsync(dst_dev, src_host, bytes, hipMemcpyHostToDevice, s);
+    if (err == hipErrorInvalidValue && in_registered_host_range(src_host)) {
+        // Clear the failed call's last-error before attempting the fallback.
+        // Restricted to pointers inside a range we registered ourselves so we
+        // never mask genuine invalid-host-pointer errors with a bounce copy.
+        (void)hipGetLastError();
+        return h2d_bounce_fallback(dst_dev, src_host, bytes, s);
+    }
+    return hip_rc(err);
 }
 
 int si_hip_gfx906_mem_d2h(void * dst_host, const void * src_dev, size_t bytes, void * stream) {
@@ -256,7 +324,12 @@ int si_hip_gfx906_event_query(void * event) {
     if (event == nullptr) return -1;
     const hipError_t err = hipEventQuery(as_event(event));
     if (err == hipSuccess) return 1;
-    if (err == hipErrorNotReady) return 0;
+    if (err == hipErrorNotReady) {
+        // hipEventQuery(NotReady) sets thread-local last error in ROCm; clear it
+        // so a subsequent kernel launch's hipGetLastError() is not misled.
+        (void)hipGetLastError();
+        return 0;
+    }
     return hip_rc(err);
 }
 
