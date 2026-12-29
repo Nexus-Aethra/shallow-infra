@@ -24,7 +24,8 @@ namespace si {
         gd.ready = true;
     }
 
-    std::vector<float> Qwen4Engine::Impl::gdn_forward_w3(const LayerW & L, int il) {
+    std::vector<float> Qwen4Engine::Impl::gdn_forward_w3(const LayerW & L, int il,
+                                                       const float * x_override) {
         if (!runtime_ || !chain || !runtime_->sessions())
             throw std::runtime_error("W4 SessionManager is unavailable");
         const GdnDims d = make_gdn_dims(runtime_->spec().recurrent);
@@ -56,10 +57,13 @@ namespace si {
         // qkv_gate / beta_alpha are written straight into the W3 device inputs.
         const Tensor & qw = *L.gdn.qkv_gate;
         const Tensor & bw = *L.gdn.beta_alpha;
-        if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
-            throw std::runtime_error("W3 GDN activation upload failed");
-        const float * x_act = chain->resident(GpuChainRunner::kSlotActivationInput,
-                                              (size_t)cfg.hidden);
+        const float * x_act = x_override;
+        if (!x_act) {
+            if (!chain->uploadActivationAsync(cur_.data(), (size_t)cfg.hidden))
+                throw std::runtime_error("W3 GDN activation upload failed");
+            x_act = chain->resident(GpuChainRunner::kSlotActivationInput,
+                                    (size_t)cfg.hidden);
+        }
         if (!x_act || (size_t)qw.rows() > (size_t)gdn_qkvz_width(d) ||
             (size_t)bw.rows() > (size_t)(2 * d.n_v_heads) ||
             qw.ne0() != (uint64_t)cfg.hidden || bw.ne0() != (uint64_t)cfg.hidden)
@@ -145,7 +149,8 @@ namespace si {
             gpu_h2d_sync(gpu, conv, st.conv_hist.data(), gdn_conv_hist_bytes(d));
     }
 
-    std::vector<float> Qwen4Engine::Impl::gdn_forward(const LayerW & L, int il) {
+    std::vector<float> Qwen4Engine::Impl::gdn_forward(const LayerW & L, int il,
+                                                    const float * x_override) {
         GdnState & st = gdn_states[(size_t)L.gdn_idx];
         const int hidden = cfg.hidden;
         const int conv_channels = gdn_conv_channels();
@@ -154,7 +159,7 @@ namespace si {
         const int hd = cfg.ssm_head_dim;
         const int nv = cfg.n_ssm_v_heads;
 
-        if (runtime_ && chain) return gdn_forward_w3(L, il);
+        if (runtime_ && chain) return gdn_forward_w3(L, il, x_override);
 
         std::vector<float> qkvz((size_t)(conv_channels + n_v));
         std::vector<float> ba((size_t)(nv * 2));

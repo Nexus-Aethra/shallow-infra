@@ -600,23 +600,27 @@ void apply_ple (std::vector<float> & res, const std::vector<float> & emb) ;
 void ensure_gdn_device_temps (const GdnDims & d, GdnDeviceState & gd) ;
 
 
-std::vector<float> gdn_forward_w3 (const LayerW & L, int il) ;
+std::vector<float> gdn_forward_w3 (const LayerW & L, int il,
+                                         const float * x_override = nullptr) ;
 
 
 void sync_gdn_device_from_host (int il) ;
 
 
-std::vector<float> gdn_forward (const LayerW & L, int il) ;
+std::vector<float> gdn_forward (const LayerW & L, int il,
+                                      const float * x_override = nullptr) ;
 
 
 void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
                                   int idx_dim, int idx_heads, QsaDeviceState & qd) ;
 
 
-std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il) ;
+std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il,
+                                         const float * x_override = nullptr) ;
 
 
-std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il) ;
+std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il,
+                                      const float * x_override = nullptr) ;
 
     struct W3Route {
         std::vector<int> experts;
@@ -630,7 +634,9 @@ W3Route moe_route_w3 (const LayerW & L, const float * x_dev) ;
 
 std::vector<float> run_w3_shared_expert (const LayerW & L,
                                             float * routed_out_dev,
-                                            const float * x_dev) ;
+                                            const float * x_dev,
+                                            bool keep_device = false,
+                                            float ** out_dev = nullptr) ;
 
 
 // Returns the device-resident grouped-MoE output (the shared expert consumes
@@ -640,7 +646,9 @@ float * run_w4_routed_experts (
             const std::vector<float> & probs, const float * x_dev) ;
 
 
-std::vector<float> moe_forward (const LayerW & L, int il) ;
+std::vector<float> moe_forward (const LayerW & L, int il,
+                                      const float * x_override = nullptr,
+                                      float ** out_dev = nullptr) ;
 
 
 const std::vector<float> & forward (int token_id) ;
