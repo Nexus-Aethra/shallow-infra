@@ -167,7 +167,7 @@ int main() {
     PleDims tiny{2, 64, 64, 3, 2, 1e-6f};
     run_ple_case(h, ck, tiny, 4, 1500, "tiny", true);
 
-    PleDims qwen_style{4, 256, 2048, 4, 3, 1e-6f};
+    PleDims qwen_style{4, 2048, 2048, 4, 3, 1e-6f};
     run_ple_case(h, ck, qwen_style, 4, 1510, "qwen_style", true);
 
     // Full projection wrapper depends on W1 F32 gpu_matmul; current scaffold

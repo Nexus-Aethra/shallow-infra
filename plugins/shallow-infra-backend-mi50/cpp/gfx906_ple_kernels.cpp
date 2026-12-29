@@ -40,7 +40,7 @@ __global__ void ple_conv_residual_f32_kernel(
     const float * __restrict__ conv_w, float * __restrict__ hist,
     float * __restrict__ res, float * __restrict__ conv_out,
     int hc_dim, int conv_k, int ngram, int hist_len) {
-    const int ch = blockIdx.x;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= hc_dim) return;
     float * h = hist + static_cast<size_t>(ch) * hist_len;
     const float * w = conv_w + static_cast<size_t>(ch) * conv_k;
@@ -82,7 +82,8 @@ extern "C" int si_hip_gfx906_ple_conv_residual_f32(
     if (!xnorm || !gated || !conv_w || !hist || !res || hc_dim <= 0 ||
         conv_k <= 1 || ngram <= 0 || hist_len != (conv_k - 1) * ngram) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    ple_conv_residual_f32_kernel<<<hc_dim, 1, 0, s>>>(
+    const int blocks = (hc_dim + w3::kBlockThreads - 1) / w3::kBlockThreads;
+    ple_conv_residual_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         xnorm, gated, conv_w, hist, res, conv_out, hc_dim, conv_k, ngram, hist_len);
     return launch_error(hipGetLastError());
 }

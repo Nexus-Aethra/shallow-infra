@@ -256,3 +256,23 @@
   全量插件/helper 构建通过；`test_gpu_moe` 80 checks / 0 failures（max_abs=2.384186e-07）。
   基准（单次平均）：T=256 E=256 K=8 分离 softmax+topk 43.579 us vs 融合 41.738 us；
   T=1 分离 31.043 us vs 融合 29.073 us（改造前单线程 top-k 路径分别约 1270 us / 1243 us）。
+
+## D-020 Backend GDN/PLE depthwise-conv 通道并行化（2026-12-29）
+
+- 问题：`si_hip_gfx906_gdn_conv1d_silu_f32` 与
+  `si_hip_gfx906_ple_conv_residual_f32` 原按 `<<<channels/hc_dim, 1>>>` 启动，
+  每个 block 仅 1 个线程（其他 63 lanes 空转）；Qwen4 配置下 channels=8192
+  （GDN conv: 2*16*128 + 32*128，PLE hc_dim: 4*2048），造成大量单线程 wavefront。
+- 修复：
+  - `gfx906_gdn_kernels.cpp` 的 `gdn_conv1d_silu_f32_kernel` 改为
+    `ch = blockIdx.x * blockDim.x + threadIdx.x`，按
+    `ceil(channels / w3::kBlockThreads)` blocks × `w3::kBlockThreads` 线程启动；
+    每通道历史/卷积更新仍由单线程按 T 顺序完成，无跨通道共享状态和同步。
+  - `gfx906_ple_kernels.cpp` 的 `ple_conv_residual_f32_kernel` 同样改为
+    `ch = blockIdx.x * blockDim.x + threadIdx.x`，按 `ceil(hc_dim / w3::kBlockThreads)`
+    启动；每通道 hist/res/conv_out 独立。
+- 测试/基准（wpp MI50，`run_w3_tests.sh` 全量通过）：
+  - `test_gpu_gdn` 72 checks / `test_gpu_ple` 70 checks，0 failures；
+  - `test_gpu_ple` qwen_style fixture 调整为实际 hidden=2048（hc_dim=8192），覆盖真实通道规模；
+  - `gdn_step_qwen_style` 241.949 us → 221.822 us（约 8% 改善）；
+  - `ple_step_qwen_style`（C=4 D=2048）58.722 us → 41.172 us（约 30% 改善）。
