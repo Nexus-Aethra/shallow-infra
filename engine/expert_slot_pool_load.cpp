@@ -58,20 +58,35 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
     }
 
     s.events.clear();
+    // One expert = gate/up/down tensors (3 independent H2D transfers).  Issue
+    // them as a concurrent batch so the driver-blocking pageable staging copies
+    // overlap on the backend's copy-worker streams instead of serializing
+    // 3 x ~150us on the forward thread.  Events keep the exact single-copy
+    // contract: recorded on a copy stream before this function returns.
+    void * batch_dst[3] = {nullptr, nullptr, nullptr};
+    const void * batch_src[3] = {nullptr, nullptr, nullptr};
+    size_t batch_bytes[3] = {0, 0, 0};
     for (int m = 0; m < 3; ++m) {
-        const size_t bytes = strides[m];
-        const uint8_t * src = bases[m] + static_cast<size_t>(expert) * src_strides[m];
-        void * dst = static_cast<uint8_t *>(devs[m]) +
-                     static_cast<size_t>(slot) * bytes;
+        batch_bytes[m] = strides[m];
+        batch_src[m] = bases[m] + static_cast<size_t>(expert) * src_strides[m];
+        batch_dst[m] = static_cast<uint8_t *>(devs[m]) +
+                       static_cast<size_t>(slot) * strides[m];
         if (std::getenv("SI_W5_EXPERT_DEBUG")) {
             std::fprintf(stderr,
                          "[w4-load] L%d e%d slot%d m%d demand=%d type=%d src=%p base=%p stride=%zu src_stride=%zu bytes=%zu dst=%p\n",
                          p.layer, expert, slot, m, demand ? 1 : 0,
                          m == 0 ? p.host.gate_type : (m == 1 ? p.host.up_type : p.host.down_type),
-                         static_cast<const void *>(src),
-                         static_cast<const void *>(bases[m]), bytes, src_strides[m], bytes, dst);
+                         static_cast<const void *>(batch_src[m]),
+                         static_cast<const void *>(bases[m]), batch_bytes[m],
+                         src_strides[m], batch_bytes[m], batch_dst[m]);
         }
-        const uint64_t ev = be_->h2dAsync(dst, src, bytes);
+    }
+    uint64_t batch_ev[3] = {0, 0, 0};
+    if (!be_->h2dAsyncBatch(3, batch_dst, batch_src, batch_bytes, batch_ev))
+        throw std::runtime_error("ExpertCache: H2D expert upload failed");
+    for (int m = 0; m < 3; ++m) {
+        const size_t bytes = batch_bytes[m];
+        const uint64_t ev = batch_ev[m];
         if (!ev) throw std::runtime_error("ExpertCache: H2D expert upload failed");
         s.events.push_back(ev);
         if (broker_.vram() && *lease_ids[m] != 0)

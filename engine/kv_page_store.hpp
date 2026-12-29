@@ -72,6 +72,23 @@ public:
     // Async copies; 0 on failure.  src_host must stay valid until the returned
     // event completes (gpu.hpp contract).
     virtual uint64_t h2dAsync(void * dst_dev, const void * src_host, size_t nbytes) = 0;
+    // Concurrent batch H2D when the backend supports it (default: sequential
+    // h2dAsync).  On failure every event created by this call is released and
+    // out_events is zeroed (caller must not release partially-filled entries).
+    virtual bool h2dAsyncBatch(int count, void * const * dst_dev,
+                               const void * const * src_host,
+                               const size_t * nbytes, uint64_t * out_events) {
+        if (count <= 0 || count > 8) return false;
+        for (int i = 0; i < count; ++i) {
+            out_events[i] = h2dAsync(dst_dev[i], src_host[i], nbytes[i]);
+            if (!out_events[i]) {
+                for (int j = 0; j < i; ++j) eventRelease(out_events[j]);
+                for (int j = 0; j <= i; ++j) out_events[j] = 0;
+                return false;
+            }
+        }
+        return true;
+    }
     virtual uint64_t d2hAsync(void * dst_host, const void * src_dev, size_t nbytes) = 0;
     virtual uint64_t d2dAsync(void * dst_dev, const void * src_dev, size_t nbytes) = 0;
 
