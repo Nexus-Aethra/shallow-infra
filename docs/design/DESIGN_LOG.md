@@ -332,3 +332,20 @@
     编译并运行 `W5_RUNTIME_TEST: ALL PASSED`、engine 插件与 harness 构建通过；脚本最终
     rc=1 来自环境残留 VRAM 438MB vs 基线 88MB 的既有 hygiene 警告（无 KFD 进程），与本次
     构建修复无关。
+
+## D-023（2026-12-29）：宽行 RMSNorm/PLE gate 行内并行度提升
+
+- 问题：`rmsnorm_f32_kernel` / `l2norm_inplace_f32_kernel` / `ple_gate_f32_kernel`
+  固定按每行 256 线程（4 wavefronts）启动。Qwen4 hidden=2048 时整模型 RMSNorm
+  单 token 仅 1 个 block×256 线程，PLE gate 也仅 `hc=4` 个 block×256 线程，
+  每 block 内并行度不足，单行两遍遍历延迟偏高；`ple_step_qwen_style` 约 41.2us。
+- 修复：`w3::block_sum_f32` 改为按 `blockDim.x` 动态汇总最多 `kMaxWarpsPerBlock=16`
+  个 warp（≤1024 线程，既有 256 线程调用不变）；`gfx906_vec_kernels.cpp` 新增
+  `row_threads(n)`，n≥2048 用 1024 线程、n≥1024 用 512、n≥256 用 256、否则取
+  64 的倍数（≤64 用 64），用于 rmsnorm 与 l2norm；PLE gate 按 hidden 选
+  1024/256/64 线程并复用 `w3::block_sum_f32`。
+- 验证：`run_w3_tests.sh` 全部通过（vec 76 / gdn 72 / moe 80 / ple 70，failures=0）；
+  `rmsnorm_2048` 8.823us → 5.131us（约 42% 提速），`ple_step_qwen_style`
+  41.748us → 27.846us（约 33% 提速）；完整插件栈 Qwen4-35B-A3B 16-token greedy
+  harness PASS，ids/text 与合并前基线一致，ms_per_generated_token 573.505 → 508.484
+  （约 11.4% 端到端提速），cpu_matvec_calls=0。

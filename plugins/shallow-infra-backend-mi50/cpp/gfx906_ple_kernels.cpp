@@ -69,7 +69,8 @@ extern "C" int si_hip_gfx906_ple_gate_f32(
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!key || !qnorm || !value || !gated || hc <= 0 || hidden <= 0) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    ple_gate_f32_kernel<<<hc, w3::kBlockThreads, 0, s>>>(
+    const int threads = (hidden >= 1024) ? 1024 : ((hidden >= 256) ? 256 : 64);
+    ple_gate_f32_kernel<<<hc, threads, 0, s>>>(
         key, qnorm, value, gated, gate_vals, hidden);
     return launch_error(hipGetLastError());
 }
