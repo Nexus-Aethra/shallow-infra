@@ -505,6 +505,10 @@ private:
     void issueExpertLoad(LayerPool & p, int expert, int slot, bool demand,
                          LayerExpertPlan & plan);
     void completeSlot(LayerPool & p, ESlot & s);
+    // Complete the three matrix leases' pending LOADING tickets targetedly
+    // (events must still be live/ready).  O(log N) per lease instead of a
+    // whole-ledger broker sweep.
+    void completeSlotLeases(ESlot & s);
     void ensureAssignmentCapacity(LayerPool & p, int n_tokens);
     // W9-09: shared layer-call observer for poll()/planLayer() wrap detection.
     void observeLayerCall(int layer);

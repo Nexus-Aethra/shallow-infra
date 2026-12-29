@@ -165,6 +165,14 @@ size_t VramLeaseBroker::poll() {
     return transitions + reaped;
 }
 
+bool VramLeaseBroker::pollLease(uint64_t lease_id) {
+    if (!vram() || lease_id == 0) return false;
+    auto ready = [this](uint64_t event) -> bool {
+        return be_ != nullptr && be_->eventReady(event);
+    };
+    return mgr_->poll_transition(lease_id, ready);
+}
+
 bool VramLeaseBroker::leaseReaped(uint64_t lease_id) const {
     if (!vram() || lease_id == 0) return true;
     mem::Lease info{};

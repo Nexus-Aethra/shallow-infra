@@ -150,9 +150,22 @@ int main() {
     check(slot2 != 0 && vm.lease_info(slot2, &e2), "expert slot reloaded");
     check(e2.generation > e1.generation && e2.slot_index == 7 && e2.offset == e1.offset,
           "reloaded expert reuses slot 7 with newer generation (stale map detectable)");
+    events[107] = false;
+    check(vm.begin_load(slot2, 107), "expert slot reload LOADING");
+    check(!vm.poll_transition(slot2, event_ready), "targeted poll pending -> false");
     events[107] = true;
-    check(vm.begin_load(slot2, 107) && vm.poll_transitions(event_ready) == 1,
-          "expert slot reload completes LOADING -> READY");
+    check(vm.poll_transition(slot2, event_ready) &&
+              vm.residency(slot2) == ResidencyState::Ready,
+          "targeted poll completes LOADING -> READY");
+    check(!vm.poll_transition(slot2, event_ready),
+          "targeted poll on non-pending lease -> false");
+    check(!vm.poll_transition(0, event_ready) && !vm.poll_transition(999999, event_ready),
+          "targeted poll invalid lease -> false");
+    // Full sweep still works alongside the targeted path.
+    events[109] = true;
+    check(vm.begin_load(slot2, 109) && vm.poll_transitions(event_ready) == 1 &&
+              vm.residency(slot2) == ResidencyState::Ready,
+          "full poll_transitions path unchanged");
 
     // --- Stats: state counts + no leak on shutdown ---
     check(vm.mark_dirty(page, false) && vm.release(page), "release KV page");

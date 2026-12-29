@@ -542,6 +542,11 @@ bool EngineRuntime::initW4Infra(std::string * err) {
         ec.down_types_by_layer = options_.expert_down_types_by_layer;
         ec.slots_per_layer = plan_.expert_slots_per_layer;
         ec.assignment_capacity_tokens = std::max(64, plan_.layout.max_positions);
+        // Trunk MoE walks multiple layer ids per forward, so the per-forward
+        // forward-wrap detector is reliable: collapse the global broker sweep
+        // to once per forward (per-slot LOADING completion is targeted via
+        // pollLease() and no longer needs the legacy 40 sweeps/forward).
+        ec.poll_dedup_global = ec.layer_ids.size() > 1;
         experts_ = std::make_unique<ExpertCache>(ec, copy_backend_, &manager_);
 
         PredictorConfig pc;

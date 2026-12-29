@@ -126,6 +126,13 @@ public:
     bool begin_spill(uint64_t lease_id, uint64_t dma_event);  // Ready -> Spilling -> Ready (clears dirty)
     [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     size_t poll_transitions(const std::function<bool(uint64_t)> & event_ready);
+    // Targeted variant: complete only this lease's pending migration ticket
+    // if its bound event is ready (or the lease has no event).  O(log N)
+    // instead of the full-ledger scan in poll_transitions(); used on the
+    // per-slot expert load completion hot path.  Returns true when a pending
+    // transition was completed.
+    bool poll_transition(uint64_t lease_id,
+                         const std::function<bool(uint64_t)> & event_ready);
     // Speculative (draft verify / COW) generation management.
     [[deprecated("legacy VramManager compatibility API; authority is NexusDB vram-engine")]]
     uint64_t commit_speculative(uint64_t lease_id);                     // keep lease, clear dirty, new generation
