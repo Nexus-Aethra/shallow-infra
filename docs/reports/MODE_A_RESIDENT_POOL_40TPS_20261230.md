@@ -20,6 +20,7 @@
 | 6（同上） | token [120,300) | 22.150 | 22.123 | 22.534 | **45.15** | 99.0 | 179 | 0 |
 
   6 轮独立全新进程输出文本尾部逐字一致（`...ited Kingdom, not France. Therefore`），全部达到并稳定超出 **40 TPS** 目标（最低 44.97 TPS，超目标 +12.4%）。此前调参窗口中亦观察到 64–74 TPS 的短时峰值（对应 mclk 处于 1000 MHz 高带宽档的窗口），本报告不以短时峰值为交付依据，以 6 轮纯默认可复现均值为依据。
+- **首轮审核修复后复测**（纯默认、不设任何 `SI_W5_MODE_A*`，3 个全新进程稳态 `[120,300)` 单进程均值）：**45.15 / 45.21 / 45.72 TPS**（22.151 / 22.120 / 21.873 ms），`evictions=179` 三次完全一致，输出尾部均为 `' of the United Kingdom, not France. Therefore'`。首轮审查 B1/B2 与 N1–N6 全部整改；`run_w1_tests.sh`（ALL GREEN）、`run_w2_tests.sh`（PASSED）、`run_w3_tests.sh`（PASSED）、`run_w7_sync_pipeline.sh`（ALL GREEN）及 W4 CPU 单测 7/7 PASS 均实测通过。
 - **对照精确模式**（`SI_W5_MODE_A=0`）：跨进程稳态斜率 27.60–33.87 ms/token（约 **29.5–36.2 TPS**），`evictions=5832`。模式 A 相对精确路由提速约 **1.25–1.5×**。
 
 ## 2. 为什么之前「算的时候搬」还是慢（瓶颈定位）
@@ -51,6 +52,8 @@
 | 开关 | 默认 | 说明 |
 |---|---|---|
 | `SI_W5_MODE_A` | `1`（开） | `=0` 使用原精确 W4 全专家路由（`mode_a_warmup=16` 后才进入模式 A） |
+
+> 回滚口径说明：`SI_W5_MODE_A=0` 只回退路由结构，不回退默认开启的 `SI_FAST_TOPK`/`SI_FAST_NORM`/`SI_Q8_FAST_GEMV`/`SI_W5_MOE_OVERLAP_SHARED`。若要与旧 kernel 做严格对照，需同时设 `SI_FAST_TOPK=0 SI_FAST_NORM=0 SI_Q8_FAST_GEMV=0 SI_W5_MOE_OVERLAP_SHARED=0`（新 kernel 与旧 kernel 仅 ULP 级浮点归约差）。另外 `run_w5_tests.sh --max-tokens 16` 的 16 token 恰好等于 `mode_a_warmup=16`（第 16 token 仍走 legacy warmup），因此 `check_w5_stats.py` 默认门禁覆盖的是 legacy 路径；Mode A 专属指标在 `runtime.expert_cache.mode_a_*`（含 `mode_a_h2d_loads`、`mode_a_evictions`），不写入 legacy `prefetch_loads` 漏斗。
 | `SI_W5_MODE_A_ALPHA` | `0.08` | EMA 平滑系数 |
 | `SI_W5_MODE_A_BETA` | `4.0` | 淘汰新候选所需的分数倍率（迟滞保护） |
 | `SI_W5_MODE_A_LOADS` | `2` | 每层每步最大新准入专家数 |

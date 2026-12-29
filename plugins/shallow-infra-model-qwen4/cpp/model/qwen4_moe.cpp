@@ -268,7 +268,7 @@ namespace si {
                 std::chrono::steady_clock::now() - tp).count();
         ++chain->counters().w3_vec_ops;
 
-        tp = std::chrono::steady_clock::now();
+        auto tp_sh0 = std::chrono::steady_clock::now();
         float * sh_tmp = chain->resident(kSlotMoeSharedOvOut, (size_t)hidden);
         if (!sh_tmp || !gpu_fill_zero_f32(gpu, sh_tmp, hidden))
             throw std::runtime_error("Mode A shared overlap buffer init failed");
@@ -301,13 +301,12 @@ namespace si {
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tp).count();
 
-        tp = std::chrono::steady_clock::now();
         if (!gpu_residual_add_f32(gpu, routed_dev, routed_dev, sh_tmp,
                                   static_cast<int>(hidden)))
             throw std::runtime_error("Mode A shared combine failed");
         perf_moe_shared_ms +=
             std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - tp).count();
+                std::chrono::steady_clock::now() - tp_sh0).count();
         if (!defer_end_step) cache->endStep();
         if (out_dev) {
             *out_dev = routed_dev;

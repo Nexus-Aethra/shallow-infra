@@ -55,10 +55,15 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
     if (!p || cfg_.num_experts <= 0) return false;
     if (!modeAEnabled()) return false;
 
-    auto ta0 = std::chrono::steady_clock::now();
+    static const bool ma_prof = std::getenv("SI_PERF_BREAKDOWN") != nullptr;
+    auto ts_now = [&]() {
+        return ma_prof ? std::chrono::steady_clock::now()
+                       : std::chrono::steady_clock::time_point{};
+    };
+    auto ta0 = ts_now();
     // 1) Non-blocking completion scan for prefetch H2Ds (Loading -> Ready).
     pollPoolSlots(*p);
-    auto ta1 = std::chrono::steady_clock::now();
+    auto ta1 = ts_now();
 
     ModeAState & m = p->ma;
     const size_t prob_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(float);
@@ -71,7 +76,11 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
         m.res_flag.assign(static_cast<size_t>(cfg_.num_experts), 0);
         m.plan_sink.layer = layer;
         void * base = nullptr;
-        const size_t alloc_bytes = static_cast<size_t>(ModeAState::kRingSlots) * prob_bytes;
+        const size_t raw_bytes = static_cast<size_t>(ModeAState::kRingSlots) * prob_bytes;
+        // Round registration length up to whole 4096B pages so small non-multiple
+        // expert counts (e.g. 128 experts -> 2048B) never share a heap page with
+        // unrelated allocations across hostRegister/hostUnregister boundaries.
+        const size_t alloc_bytes = (raw_bytes + 4095u) & ~static_cast<size_t>(4095u);
         if (posix_memalign(&base, 4096, alloc_bytes) == 0 && base != nullptr) {
             std::memset(base, 0, alloc_bytes);
             const int hr = be_->hostRegister(base, alloc_bytes);
@@ -111,7 +120,7 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
         m.ring_seq[best] = 0;
     }
 
-    auto ta2 = std::chrono::steady_clock::now();
+    auto ta2 = ts_now();
     // 3) Enqueue a non-blocking D2H of router probs on the COMPUTE stream
     //    itself: stream order after the router kernel makes cross-stream
     //    computeMarker/eventWaitCopy unnecessary, and avoids stalling on the
@@ -142,7 +151,7 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
         }
     }
 
-    auto ta3 = std::chrono::steady_clock::now();
+    auto ta3 = ts_now();
     // 4) Bounded EMA-guided admissions into Free or low-score Ready slots.
     if (m.ema_seeded && m.loads_per_layer > 0) {
         std::fill(m.res_flag.begin(), m.res_flag.end(), uint8_t(0));
@@ -211,15 +220,15 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
             s.pins = 0;
             p->resident[bc] = slot;
             m.res_flag[static_cast<size_t>(bc)] = 1;
-            ++p->stats.prefetch_loads;
-            auto ti0 = std::chrono::steady_clock::now();
+            // Mode A admissions are reported via mode_a_h2d_loads, not legacy prefetch funnel.
+            auto ti0 = ts_now();
             issueExpertLoad(*p, bc, slot, /*demand=*/false, m.plan_sink);
-            m.ms_issue += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
+            if (ma_prof) m.ms_issue += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
             ++m.h2d_loads;
         }
     }
 
-    auto ta4 = std::chrono::steady_clock::now();
+    auto ta4 = ts_now();
     // 5) Publish ONLY Ready slots into map_host.  Loading/Free slots map to -1
     //    so compute_stream never needs to wait on an in-flight expert H2D.
     std::fill(p->map_host.begin(), p->map_host.end(), -1);
@@ -231,12 +240,14 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
             ++ready_n;
         }
     }
-    auto ta5 = std::chrono::steady_clock::now();
-    m.ms_poll += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
-    m.ms_harv += std::chrono::duration<double, std::milli>(ta2 - ta1).count();
-    m.ms_d2h += std::chrono::duration<double, std::milli>(ta3 - ta2).count();
-    m.ms_adm += std::chrono::duration<double, std::milli>(ta4 - ta3).count();
-    m.ms_map += std::chrono::duration<double, std::milli>(ta5 - ta4).count();
+    auto ta5 = ts_now();
+    if (ma_prof) {
+        m.ms_poll += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
+        m.ms_harv += std::chrono::duration<double, std::milli>(ta2 - ta1).count();
+        m.ms_d2h += std::chrono::duration<double, std::milli>(ta3 - ta2).count();
+        m.ms_adm += std::chrono::duration<double, std::milli>(ta4 - ta3).count();
+        m.ms_map += std::chrono::duration<double, std::milli>(ta5 - ta4).count();
+    }
     ++m.steps;
     m.ready_sum += ready_n;
     if (ready_count_out) *ready_count_out = ready_n;

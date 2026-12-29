@@ -63,18 +63,13 @@ struct GpuHandle {
     // map keeps live-lease accounting (events_live); pooled handles are parked
     // here between leases and are NOT counted live.
     std::vector<void *> event_pool;
-    // Hip handles that were used as a stream-wait dependency in EITHER
-    // direction (compute stream waited on a copy event, or copy stream waited
-    // on a compute marker).  Such an event is never recycled: a pending stream
-    // wait may still reference the handle and re-recording it could race the
-    // wait.  It is destroyed on release (runtime defers destruction until the
-    // stream is done).  Events that were only recorded and host-synced/queried
-    // (the batched D2H download events) are safe to pool once complete.
-    // Exception: the persistent copy_fence_ev below is recorded once per batch
-    // and then re-recorded on the next batch.  This is safe because
-    // hipStreamWaitEvent captures the event state at enqueue time, and every
-    // batch waits until all its worker stream-waits have been enqueued before
-    // returning (gpu_h2d_async_batch waits for submission of every job).
+    // W7-01 event pool contract: a released handle is pooled into event_pool
+    // ONLY if it has no stream_waited reference AND event_query()==1; otherwise
+    // it is destroyed via hipEventDestroy (runtime defers until stream use
+    // completes).  acquire_event_handle never calls eventSync on the host.
+    // hipStreamWaitEvent captures event state at enqueue time, and
+    // copy_fence_ev is re-recorded per batch only after all batch jobs have
+    // been submitted by workers (batch.cv submission barrier).
     std::unordered_set<void *> stream_waited;
     uint64_t events_created_total = 0;
     uint64_t events_reused_total = 0;
@@ -124,7 +119,8 @@ struct GpuHandle {
 };
 
 void * acquire_event_handle(GpuHandle * h);
-void pr_wait_recorded(GpuHandle * h, void * hip_ev);
+// Returns false if a worker H2D failed before recording the event (fail-closed).
+bool pr_wait_recorded(GpuHandle * h, void * hip_ev);
 std::atomic<int> * pr_state_slot(GpuHandle * h, void * ev, bool create);
 
 }  // namespace si

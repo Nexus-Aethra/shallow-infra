@@ -404,39 +404,31 @@ std::atomic<int> * pr_state_slot(GpuHandle * h, void * ev, bool create) {
     return nullptr;
 }
 
+bool pr_wait_recorded(GpuHandle * h, void * hip_ev) {
+    if (!h || !hip_ev) return false;
+    auto * st = pr_state_slot(h, hip_ev, false);
+    if (!st) return true;  // ordinary event not managed by worker state table
+    int v = st->load(std::memory_order_acquire);
+    while (v == 1 || v == 2) {
+        std::this_thread::yield();
+        v = st->load(std::memory_order_acquire);
+    }
+    return v != 3;  // 3 = worker copy failed before event record
+}
+
 void * acquire_event_handle(GpuHandle * h) {
     if (!h) return nullptr;
     {
+        // Worker events released while still pending (pr_state 1->2) are
+        // destroyed lazily here after the worker has finished touching them.
         std::lock_guard<std::mutex> lk(h->pr_mtx);
-        if (!h->pr_recycled.empty()) {
-            for (void * ev : h->pr_recycled) h->ev_deferred.push_back(ev);
-            h->pr_recycled.clear();
-        }
-    }
-    for (size_t i = 0; i < h->ev_deferred.size();) {
-        void * ev = h->ev_deferred[i];
-        if (si_hip_gfx906_event_query(ev) == 1) {
-            h->event_pool.push_back(ev);
-            h->ev_deferred[i] = h->ev_deferred.back();
-            h->ev_deferred.pop_back();
-        } else ++i;
-    }
-    while (h->ev_deferred.size() > 128) {
-        (void)si_hip_gfx906_event_destroy(h->ev_deferred.front());
-        h->ev_deferred.erase(h->ev_deferred.begin());
+        for (void * ev : h->pr_recycled) (void)si_hip_gfx906_event_destroy(ev);
+        h->pr_recycled.clear();
     }
     void * ev = nullptr;
     if (!h->event_pool.empty()) {
         ev = h->event_pool.back();
         h->event_pool.pop_back();
-        ++h->events_reused_total;
-    } else if (!h->ev_deferred.empty()) {
-        // Recycle an already-released handle after a bounded eventSync rather
-        // than creating unbounded hipEvent objects (each hipEvent reserves
-        // 128KB from the w4_control arena in the gfx906 runtime shim).
-        ev = h->ev_deferred.front();
-        h->ev_deferred.erase(h->ev_deferred.begin());
-        (void)si_hip_gfx906_event_sync(ev);
         ++h->events_reused_total;
     } else {
         if (si_hip_gfx906_event_create(&ev, 0) != 0) return nullptr;
@@ -520,7 +512,7 @@ bool gpu_event_wait_compute(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    pr_wait_recorded(h, it->second);
+    if (!pr_wait_recorded(h, it->second)) return false;
     if (si_hip_gfx906_stream_wait_event(h->compute_stream, it->second) != 0)
         return false;
     h->stream_waited.insert(it->second);
@@ -531,7 +523,7 @@ bool gpu_event_wait_copy(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0 || !h->copy_stream) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    pr_wait_recorded(h, it->second);
+    if (!pr_wait_recorded(h, it->second)) return false;
     if (si_hip_gfx906_stream_wait_event(h->copy_stream, it->second) != 0)
         return false;
     // A copy-stream wait (e.g. downloadSync ordering the D2H after a compute
@@ -556,7 +548,7 @@ bool gpu_event_sync(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
     if (it == h->events.end()) return false;
-    pr_wait_recorded(h, it->second);
+    if (!pr_wait_recorded(h, it->second)) return false;
     note_host_sync(h);
     return si_hip_gfx906_event_sync(it->second) == 0;
 }
@@ -573,11 +565,19 @@ void gpu_event_release(GpuHandle * h, uint64_t ev) {
         while (cur == 1) {
             if (st->compare_exchange_weak(cur, 2, std::memory_order_acq_rel)) return;
         }
-        if (cur == 2) return;  // already handled by worker recycle path
+        if (cur == 2) return;
         st->store(0, std::memory_order_release);
     }
-    h->stream_waited.erase(hip_ev);
-    h->ev_deferred.push_back(hip_ev);
+    // W7-01 contract: recycle only completed handles that no stream wait
+    // references; stream-waited or still-pending handles are destroyed
+    // (runtime defers destruction until GPU stream use completes) and never
+    // block the host with eventSync.
+    const bool was_stream_waited = h->stream_waited.erase(hip_ev) > 0;
+    if (!was_stream_waited && si_hip_gfx906_event_query(hip_ev) == 1) {
+        h->event_pool.push_back(hip_ev);
+    } else {
+        (void)si_hip_gfx906_event_destroy(hip_ev);
+    }
 }
 
 // W7-01: reason + pool telemetry (definitions require the complete GpuHandle).

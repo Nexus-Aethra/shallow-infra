@@ -51,48 +51,7 @@ void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
     }
 }
 
-void ensure_stage_slabs(GpuHandle * h, size_t max_bytes) {
-    if (!h || h->stage_tried) return;
-    h->stage_tried = true;
-    const size_t slab_b = std::max<size_t>(max_bytes, 512 * 1024);
-    for (int i = 0; i < 96; ++i) {
-        void * p = nullptr;
-        void * ev = nullptr;
-        if (si_hip_gfx906_mem_host_alloc(&p, slab_b, 1) != 0 || !p) break;
-        if (si_hip_gfx906_event_create(&ev, 0) != 0 || !ev) {
-            (void)si_hip_gfx906_mem_host_free(p, slab_b);
-            break;
-        }
-        GpuHandle::StageSlab sl{p, ev};
-        h->stage_slabs.push_back(sl);
-        h->stage_bytes = slab_b;
-    }
-}
-
-int pick_stage_slab(GpuHandle * h, size_t nbytes) {
-    if (!h || h->stage_slabs.empty() || nbytes > h->stage_bytes) return -1;
-    const int n = static_cast<int>(h->stage_slabs.size());
-    for (int k = 0; k < n; ++k) {
-        const int idx = static_cast<int>((h->stage_cursor + k) % n);
-        void * ev = h->stage_slabs[idx].ev;
-        if (!ev || si_hip_gfx906_event_query(ev) == 1) {
-            h->stage_cursor = (idx + 1) % n;
-            return idx;
-        }
-    }
-    return -1;
-}
-
 }  // namespace
-
-void pr_wait_recorded(GpuHandle * h, void * hip_ev) {
-    if (!h || !hip_ev) return;
-    auto * st = pr_state_slot(h, hip_ev, false);
-    if (!st) return;
-    while (st->load(std::memory_order_acquire) == 1 || st->load(std::memory_order_acquire) == 2)
-        std::this_thread::yield();
-}
-
 
 void ensure_copy_workers(GpuHandle * h) {
     if (h->copy_pool_init) return;
@@ -154,55 +113,11 @@ bool gpu_h2d_async_batch(GpuHandle * h, int count, void * const * dst_dev,
         si_hip_gfx906_event_record(h->copy_fence_ev, h->copy_stream) != 0)
         return sequential();
 
-    static const bool nb_enabled = [] {
-        const char * e = std::getenv("SI_H2D_NONBLOCK_BATCH");
-        return e && e[0] == '1';
-    }();
-    if (nb_enabled) {
-        size_t max_b = 0;
-        for (int i = 0; i < count; ++i) if (nbytes[i] > max_b) max_b = nbytes[i];
-        ensure_stage_slabs(h, max_b);
-        void * evs[8] = {};
-        uint64_t ids[8] = {};
-        for (int i = 0; i < count; ++i) {
-            void * ev = acquire_event_handle(h);
-            if (!ev) {
-                for (int j = 0; j < i; ++j) gpu_event_release(h, ids[j]);
-                return sequential();
-            }
-            evs[i] = ev;
-            ids[i] = h->next_event++;
-            h->events.emplace(ids[i], ev);
-        }
-        h->stats.events_live = h->events.size();
-        for (int i = 0; i < count; ++i)
-            if (auto * st = pr_state_slot(h, evs[i], true)) st->store(1, std::memory_order_release);
-        CopyJob jobs[8];
-        for (int i = 0; i < count; ++i) {
-            jobs[i] = CopyJob{};
-            jobs[i].dst = dst_dev[i];
-            jobs[i].src = src_host[i];
-            jobs[i].nbytes = nbytes[i];
-            jobs[i].ev = evs[i];
-            jobs[i].idx = i;
-            jobs[i].batch = nullptr;
-            const int si_idx = pick_stage_slab(h, nbytes[i]);
-            jobs[i].stage_idx = si_idx;
-            jobs[i].stage_dst = si_idx >= 0 ? h->stage_slabs[si_idx].pin : nullptr;
-        }
-        {
-            std::lock_guard<std::mutex> lk(h->copy_mtx);
-            for (int i = 0; i < count; ++i) h->copy_queue.push_back(jobs[i]);
-        }
-        h->copy_cv.notify_all();
-        for (int i = 0; i < count; ++i) {
-            out_events[i] = ids[i];
-            h->stats.h2d_bytes += nbytes[i];
-            ++h->stats.copy_ops;
-        }
-        return true;
-    }
-
+    // Note: an experimental non-blocking-submission branch (SI_H2D_NONBLOCK_BATCH)
+    // was removed: returning before workers enqueued hipStreamWaitEvent allowed
+    // the next batch to re-record copy_fence_ev prematurely, and staging slab
+    // reuse raced slow workers.  The batch barrier below waits ONLY for host-side
+    // job submission (never H2D completion), keeping copy_fence_ev ordering exact.
     CopyBatch batch;
     batch.pending = count;
     uint64_t ids[8] = {};

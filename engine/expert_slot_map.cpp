@@ -76,6 +76,7 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
             }
         }
     }
+    p->sm_cur_idx = -1;  // legacy double-buffer upload becomes authoritative
     const int target = 1 - p->map_active;
     if (p->map_event[target] != 0) {
         if (!be_->eventReady(p->map_event[target])) {
