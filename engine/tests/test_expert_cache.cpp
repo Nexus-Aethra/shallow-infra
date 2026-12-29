@@ -385,6 +385,32 @@ void gpu_smoke() {
                 backend->name(), mi.total_bytes, mi.total_bytes / 1073741824.0,
                 mi.free_bytes, mi.free_bytes / 1073741824.0);
 
+    // Regression (D-036): a non-expert tensor pointer can start inside a
+    // hipHostRegister page envelope and extend past its high boundary.  The
+    // C ABI H2D helper must transparently fall back instead of failing with
+    // hipErrorInvalidValue, and copy the exact bytes.
+    {
+        constexpr size_t kPage = 4096;
+        constexpr size_t kReg = 64 * kPage;
+        void * hbuf = std::aligned_alloc(kPage, kReg + 2 * kPage);
+        W4_CHECK(hbuf != nullptr);
+        std::memset(hbuf, 0x5A, kReg + 2 * kPage);
+        for (size_t i = 0; i < 8192; ++i)
+            static_cast<uint8_t *>(hbuf)[kReg - 100 + i] = static_cast<uint8_t>(i * 131u + 7u);
+        W4_CHECK_EQ(si_hip_gfx906_mem_host_register(hbuf, kReg), 0);
+        const uint8_t * cross_src = static_cast<const uint8_t *>(hbuf) + (kReg - 100);
+        void * dbuf = nullptr;
+        W4_CHECK_EQ(si_hip_gfx906_mem_alloc(&dbuf, 8192), 0);
+        W4_CHECK_EQ(si_hip_gfx906_mem_h2d(dbuf, cross_src, 8192, nullptr), 0);
+        uint8_t back[8192];
+        W4_CHECK_EQ(si_hip_gfx906_mem_d2h(back, dbuf, 8192, nullptr), 0);
+        W4_CHECK(std::memcmp(back, cross_src, 8192) == 0);
+        si_hip_gfx906_mem_host_unregister(hbuf);
+        si_hip_gfx906_mem_free(dbuf, 8192);
+        std::free(hbuf);
+        std::printf("W4_GPU_SMOKE: partial-SVM cross-boundary H2D OK\n");
+    }
+
     ModelSpec spec;
     std::string serr;
     if (!w4test::loadSpec("../configs", "tiny-synth.json", spec, serr)) {
