@@ -194,8 +194,10 @@ int main() {
     test_ties_and_floor(h, ck);
     test_combine(h, ck, 3, 3, 192);
     test_combine(h, ck, 2, 8, 256);
+    test_combine(h, ck, 2, 3, 520);  // hidden > 256 must loop, not truncate
     test_shared(h, ck, 4, 192);
     test_shared(h, ck, 3, 256);
+    test_shared(h, ck, 2, 520);
     benchmark_router(h);
 
     // Current W1 scaffold only implements m=1 quantized gpu_matmul.  This call

@@ -181,3 +181,25 @@
   `PLUGIN_PATH_HARNESS_PASS ids=16 compute_ops=13900 w4_expert_plans=800
   predictor_compared=6080 predictor_hits=3469 predictor_prefetch_loads=2016
   qsa_queries=200 cpu_matvec_calls=0`。
+
+## D-017 Backend MoE shared-expert 与 weighted-combine 自动化算子（2026-12-29）
+
+- 新增 `gfx906_automation_ops_moe_shared.cpp`，通过 `BackendOpRegistry` 封装
+  `gfx906_moe_ops_abi.h` 中剩余三个 MoE 入口：
+  - `moe.shared_gate`：`x [tokens,hidden]` + `gate_inp [hidden]` → `shared_gate [tokens]`
+  - `moe.shared_scale_add`：`out` + `shared_down` + `shared_gate` → `out`
+  - `moe.weighted_combine`：`out` + `expert_down [tokens,top_k,hidden]` +
+    `weights [tokens,top_k]` → `out`，`initialize` 仅接受 0/1
+- prepare 阶段校验维度、乘法溢出与各张量最小字节数，launch 只将绑定指针/属性异步提交到
+  `BackendRunRequest.stream`；不分配显存、不引入 host sync。
+- `moe.shared_scale_add` / `moe.weighted_combine` prepare 强制输入 `out` 与输出
+  `out` 指向同一 device buffer（in-place alias）；`gfx906_moe_ops_kernels.cpp` 的
+  weighted combine kernel 改为按 `hidden` 跨步循环，修复 hidden > 256 时只算前 256 列
+  的静默截断 bug。`engine/tests/test_gpu_moe.cpp` 增加 hidden=520 的 combine/shared 回归。
+- `test_gfx906_automation` 扩展 fixture 至 17 个 op，覆盖三个新算子属性透传与
+  missing attr / 输出过小 / initialize 非法 / 非 aliased out 等 fail-closed 负向断言。
+- `build_hip_gfx906.sh` 增加 `-I"$REPO/engine"`，使 helper 库 wildcard 编译
+  `gfx906_automation*.cpp` 时能解析 `backend_automation.hpp`。
+- 验证：CPU plain + ASan/UBSan `test_gfx906_automation` 通过；wpp hipcc 全量插件
+  构建与 helper 库构建通过；MI50 真机 `test_gpu_moe` 通过
+  （`checks=49 failures=0`，含 hidden=520 用例）。

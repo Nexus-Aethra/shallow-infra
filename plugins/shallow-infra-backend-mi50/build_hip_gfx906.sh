@@ -23,7 +23,7 @@ if [[ ${#SRCS[@]} -eq 0 ]]; then
   echo "no cpp/gfx906_*.cpp sources found under $ROOT" >&2
   exit 1
 fi
-"$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 -I"$ROOT/cpp" -I"$REPO/memory/include" \
+"$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 -I"$ROOT/cpp" -I"$REPO/memory/include" -I"$REPO/engine" \
   -o "$OUT_DIR/libshallow_infra_hip_gfx906.so" \
   "${SRCS[@]}"
 ls -lh "$OUT_DIR/libshallow_infra_hip_gfx906.so"

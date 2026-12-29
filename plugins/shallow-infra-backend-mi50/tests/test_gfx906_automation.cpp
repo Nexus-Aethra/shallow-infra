@@ -22,6 +22,7 @@ void check(bool ok, const char * msg) {
 struct Calls {
     int add = 0, rmsnorm = 0, argmax = 0, qgemv = 0, qgemm = 0, fgemm = 0;
     int softmax = 0, topk = 0, grouped = 0;
+    int shared_gate = 0, shared_scale_add = 0, weighted_combine = 0;
     int swiglu = 0, hc_mix = 0, qsa_attn = 0, gdn_norm = 0, ple_gate = 0;
     int qsa_append = 0, qsa_pre = 0;
     void * last_stream = nullptr;
@@ -32,6 +33,9 @@ struct Calls {
     SiGfxMoeGroupedArgs last_grouped{};
     int64_t last_softmax_tokens = 0, last_softmax_experts = 0;
     int last_topk_k = 0;
+    int last_sg_tokens = 0, last_sg_hidden = 0;
+    int last_sc_tokens = 0, last_sc_hidden = 0;
+    int last_wc_tokens = 0, last_wc_topk = 0, last_wc_hidden = 0, last_wc_init = -1;
     int return_code = 0;
 } g_calls;
 
@@ -76,6 +80,25 @@ int si_hip_gfx906_moe_topk_renorm_f32(void * stream, const float *, int32_t *, f
 int si_hip_gfx906_moe_grouped_on_stream(void * stream, const SiGfxMoeGroupedArgs * args) {
     g_calls.grouped++; g_calls.last_stream = stream;
     if (args) g_calls.last_grouped = *args;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_moe_shared_gate_f32(void * stream, const float *, const float *, float *,
+                                      int tokens, int hidden) {
+    g_calls.shared_gate++; g_calls.last_stream = stream;
+    g_calls.last_sg_tokens = tokens; g_calls.last_sg_hidden = hidden;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_moe_shared_scale_add_f32(void * stream, float *, const float *, const float *,
+                                           int tokens, int hidden) {
+    g_calls.shared_scale_add++; g_calls.last_stream = stream;
+    g_calls.last_sc_tokens = tokens; g_calls.last_sc_hidden = hidden;
+    return g_calls.return_code;
+}
+int si_hip_gfx906_moe_weighted_combine_f32(void * stream, float *, const float *, const float *,
+                                           int tokens, int top_k, int hidden, int initialize) {
+    g_calls.weighted_combine++; g_calls.last_stream = stream;
+    g_calls.last_wc_tokens = tokens; g_calls.last_wc_topk = top_k;
+    g_calls.last_wc_hidden = hidden; g_calls.last_wc_init = initialize;
     return g_calls.return_code;
 }
 int si_hip_gfx906_vec_swiglu_f32(void * stream, const float *, const float *, float *, int) {
@@ -160,6 +183,7 @@ struct Fixture {
     std::vector<uint8_t> tokexp = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> tokw = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> moe_out = std::vector<uint8_t>(256, 0);
+    std::vector<uint8_t> shared_gate = std::vector<uint8_t>(64, 0);
     std::vector<uint8_t> ws = std::vector<uint8_t>(128, 0);
     std::vector<uint8_t> arena = std::vector<uint8_t>(256, 0);
     std::vector<uint8_t> qbuf = std::vector<uint8_t>(512, 0);
@@ -203,6 +227,7 @@ struct Fixture {
         addRegion("tokexp", tokexp);
         addRegion("tokw", tokw);
         addRegion("moe_out", moe_out);
+        addRegion("shared_gate", shared_gate);
         addRegion("q", qbuf);
         addRegion("kpool", kpool);
         addRegion("vpool", vpool);
@@ -241,6 +266,7 @@ struct Fixture {
         addTensor("tokexp", "non_expert:tokexp", 8);
         addTensor("tokw", "non_expert:tokw", 8);
         addTensor("moe_out", "non_expert:moe_out", 128);
+        addTensor("shared_gate", "non_expert:shared_gate", 64);
         addTensor("scratch", "workspace", 64);
         addTensor("arena", "expert:0", 16);
         addTensor("q", "non_expert:q", 64);
@@ -277,6 +303,13 @@ struct Fixture {
                {"top_k", "2"}, {"n_slots", "2"}, {"n_experts", "4"},
                {"hidden", "32"}, {"ff", "32"}, {"slot_stride_gate_up", "1088"},
                {"slot_stride_down", "1088"}, {"scratch_bytes", "64"}});
+        addOp("sharedgate", "moe.shared_gate", {"x", "w"}, {"shared_gate"},
+              {{"tokens", "1"}, {"hidden", "4"}});
+        addOp("sharedscale", "moe.shared_scale_add", {"moe_out", "down", "shared_gate"},
+              {"moe_out"}, {{"tokens", "1"}, {"hidden", "4"}});
+        addOp("weighted", "moe.weighted_combine", {"moe_out", "down", "weights"},
+              {"moe_out"},
+              {{"tokens", "1"}, {"top_k", "2"}, {"hidden", "4"}, {"initialize", "1"}});
         addOp("add", "vec.add", {"x", "y"}, {"y"}, {{"n", "8"}});
         addOp("swiglu", "vec.swiglu", {"x", "y"}, {"y"}, {{"n", "8"}});
         addOp("hcmix", "hc.mix", {"x", "y"}, {"y"}, {{"hc", "2"}, {"hidden", "4"}});
@@ -313,7 +346,7 @@ void testAutomationFlow() {
     std::string err;
     check(plugin.generateScript(f.view, f.plan, nullptr, 0, &script, &err),
           "MI50 generateScript succeeds");
-    check(script != nullptr && plugin.opCount(script) == 14, "fourteen MI50 ops compiled");
+    check(script != nullptr && plugin.opCount(script) == 17, "seventeen MI50 ops compiled");
     BackendRunRequest req;
     req.stream = reinterpret_cast<void *>(0xabc);
     req.expected_generation = 11;
@@ -335,6 +368,13 @@ void testAutomationFlow() {
               g_calls.last_grouped.ff == 32 && g_calls.last_grouped.scratch != nullptr &&
               g_calls.last_grouped.scratch_bytes == 64,
           "moe.grouped args assembled");
+    check(g_calls.shared_gate == 1 && g_calls.last_sg_tokens == 1 &&
+              g_calls.last_sg_hidden == 4, "moe.shared_gate launched with attrs");
+    check(g_calls.shared_scale_add == 1 && g_calls.last_sc_tokens == 1 &&
+              g_calls.last_sc_hidden == 4, "moe.shared_scale_add launched with attrs");
+    check(g_calls.weighted_combine == 1 && g_calls.last_wc_tokens == 1 &&
+              g_calls.last_wc_topk == 2 && g_calls.last_wc_hidden == 4 &&
+              g_calls.last_wc_init == 1, "moe.weighted_combine launched with attrs");
     check(g_calls.add == 1, "vec.add launched");
     check(g_calls.swiglu == 1 && g_calls.hc_mix == 1 && g_calls.qsa_attn == 1 &&
               g_calls.gdn_norm == 1 && g_calls.ple_gate == 1 &&
@@ -412,6 +452,36 @@ void testErrors() {
         if (op.op == "vec.rmsnorm") op.attrs["eps"] = "0";
     }
     expectReject(bad, "vec.rmsnorm eps == 0 rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.shared_gate") op.attrs.erase("hidden");
+    }
+    expectReject(bad, "moe.shared_gate missing hidden rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.shared_scale_add") op.attrs["hidden"] = "999";
+    }
+    expectReject(bad, "moe.shared_scale_add too-small out rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.weighted_combine") op.attrs["initialize"] = "2";
+    }
+    expectReject(bad, "moe.weighted_combine invalid initialize rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.shared_scale_add") op.inputs[0] = "y";
+    }
+    expectReject(bad, "moe.shared_scale_add non-aliased out rejected");
+
+    bad = f.plan;
+    for (auto & op : bad.operations) {
+        if (op.op == "moe.weighted_combine") op.inputs[0] = "y";
+    }
+    expectReject(bad, "moe.weighted_combine non-aliased out rejected");
 
     resetCalls();
     g_calls.return_code = -7;
