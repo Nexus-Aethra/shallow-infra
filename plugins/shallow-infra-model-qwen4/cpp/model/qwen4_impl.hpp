@@ -661,7 +661,8 @@ float * run_w4_routed_experts (
 
 std::vector<float> moe_forward (const LayerW & L, int il,
                                       const float * x_override = nullptr,
-                                      float ** out_dev = nullptr) ;
+                                      float ** out_dev = nullptr,
+                                      bool defer_end_step = false) ;
 
 
 const std::vector<float> & forward (int token_id) ;

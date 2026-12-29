@@ -14,8 +14,6 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         const char * da = std::getenv("SI_W7_DEVICE_ACT");
         const bool requested = !(da && da[0] == '0');
         if (!requested) return false;
-        if (runtime_->experts() && runtime_->experts()->asyncDemandLoads())
-            return false;
         return true;
     }
 
@@ -61,9 +59,11 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         if (chain) chain->pipe().beginToken(0);
         // W7-01 Stage-3 P2: device-resident HC activation chain.  Default on;
         // SI_W7_DEVICE_ACT=0 restores the byte-for-byte legacy host path.
-        // Debug dumps require host activations and force legacy; async-demand
-        // expert finalization (drainDemandLoads) also requires the legacy
-        // compute-drained endStep sequence, so it disables dev_act fail-closed.
+        // Debug dumps require host activations and force legacy.  In dev_act
+        // the expert-cache endStep is deferred from per-layer moe_forward to
+        // the token boundary after the head compute-drained downloadSync, so
+        // async demand-load finalization never releases copy events while the
+        // device compute stream may still be waiting on them.
         bool dev_act = device_activation_enabled();
         std::vector<float> emb((size_t)cfg.hidden);
         dequantize_row(tok_embd->row_ptr((uint64_t)token_id), tok_embd->type,
@@ -133,7 +133,8 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             tp = std::chrono::steady_clock::now();
             float * ffn_dev = nullptr;
             if (dev_act) {
-                block = moe_forward(L, il, cur_dev, &ffn_dev);
+                block = moe_forward(L, il, cur_dev, &ffn_dev,
+                                    /*defer_end_step=*/true);
                 hc_combine_device(nullptr, ffn_dev);
             } else {
                 block = moe_forward(L, il);
@@ -177,6 +178,10 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             if (!chain->downloadSync(reqs.data(), (int)reqs.size(), GPU_SYNC_TOKEN_BOUNDARY))
                 throw std::runtime_error("W7 device head boundary failed");
             qsa_token_boundary_finish(pos, qb);
+            // The compute stream is now drained through the head: finalize the
+            // deferred expert-cache step (async demand drain + ledger flip) once
+            // per token.  Copy events may be released safely only here.
+            if (runtime_->experts()) runtime_->experts()->endStep();
             chain->pipe().endToken();
             ++chain->counters().w3_vec_ops;  // head HC mix launch parity with legacy
             trunk_res_hist.push_back(res);

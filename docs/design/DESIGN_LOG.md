@@ -481,3 +481,39 @@
     device_activation=true，host_boundaries 1507→1457（-2×25），
     host_syncs 8085→8035，d2h 66,271,288→57,260,088（-9,011,200），
     tentative_rollbacks=30 正确，无回滚失败。
+
+## D-029（2026-12-29）：dev_act 支持异步 demand 专家加载，endStep 推迟到 token 边界
+
+- 问题：D-025 为规避 `SI_W5_EXPERT_ASYNC_DEMAND=1` 下 `endStep()->drainDemandLoads()`
+  在 compute 尚未 drain 时释放 copy event（compute stream 仍可能持有 eventWaitCompute
+  依赖）而把 dev_act 整体回退 legacy；同时 `moe_forward` 在 dev_act 下每层都调用
+  `ExpertCache::endStep()`，既不是真正的 token 边界，又使异步 demand finalize 与
+  设备 compute 抢跑。结果是默认仍走同步 demand：1489 次 demand load、4467 次阻塞
+  eventSync、437ms 等待/20 token。
+- 修复：
+  - `moe_forward` 增加 `defer_end_step` 参数；dev_act 的 `qwen4_forward` 传 true，
+    W4 路径不再在每层 MoE launch 后立刻 `endStep()`，而是在 head 的 TOKEN boundary
+    `downloadSync`（compute 已 drain）并完成 QSA err/stats 校验后调用一次
+    `runtime_->experts()->endStep()`，使 async-demand 的 copy event 只在 compute
+    确实完成后释放/翻转 lease，并保留每层 slot 在 token 内不可被同层 replan 的语义。
+  - `device_activation_enabled()` 移除 `asyncDemandLoads()` 的 fail-closed 回退；
+    `SI_W5_EXPERT_ASYNC_DEMAND=1` 与默认 dev_act 可组合；legacy/opt-out 路径的
+    `moe_forward` 仍在每层 launch 后立即 endStep，行为不变。
+- 验证（wpp）：
+  - 插件栈重建（含 model plugin）及 helper/engine binary RC=0。
+  - 默认（非 async）：PASS ids/text 逐字一致，dev=true，bounds=820，reasons
+    [502,800,20,0,4467,0,0,0]，host_syncs=5789，d2h=21396960，442.33ms/token。
+  - `SI_W5_EXPERT_ASYNC_DEMAND=1`（默认 dev_act）：PASS ids/text 逐字一致，
+    dev=true，bounds=820，reasons [502,800,20,0,0,0,0,0]，host_syncs=1322
+    （-4467 blocking syncs），async demand_loads=1489 / blocking_loads=0 /
+    async_finalized=1489，b_line demand_blocking_syncs=0，batch_poll_calls=20
+    （每 token 一次边界 finalize），d2h=21396960，419.13ms/token
+    （同次默认 442.33ms，约 -5.2%）。
+  - `SI_W5_EXPERT_ASYNC_DEMAND=1 SI_W7_DEVICE_ACT=0`：PASS ids 一致，
+    dev=false，bounds=5660，reasons [502,5640,20,0,0,0,0,0]，host_syncs=6162，
+    async_finalized=1489，460.72ms/token。
+  - MTP GPU smoke（async+dev_act）：PASS，MTP ids/text 与基线逐字一致，
+    drafts_accepted=7/10，dev=true，bounds=1457，reasons
+    [1766,1432,25,0,0,0,0,0]，host_syncs=3223，d2h=57260088，
+    tentative_begins=100 / rollbacks=30 正确，total_ms=8360.2，
+    async_loads=1512 / blocking=0 / finalized=1512。
