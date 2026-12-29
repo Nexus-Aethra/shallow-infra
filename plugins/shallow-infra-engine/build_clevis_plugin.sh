@@ -30,6 +30,11 @@ else
 fi
 
 ENGINE_CORE_DIR="${ENGINE_CORE_DIR:-$REPO/build/engine}"
+if [[ "$ENGINE_CORE_DIR" != /* ]]; then
+  ENGINE_CORE_DIR="$(pwd)/$ENGINE_CORE_DIR"
+fi
+mkdir -p "$ENGINE_CORE_DIR"
+ENGINE_CORE_DIR="$(cd "$ENGINE_CORE_DIR" && pwd)"
 bash "$REPO/engine/ensure_engine_core.sh" "$ENGINE_CORE_DIR"
 needs_rebuild() {
   local target="$1"
@@ -56,6 +61,7 @@ if needs_rebuild "$BACKEND_SO" \
     "$REPO/plugins/shallow-infra-backend-mi50/cpp" \
     "$REPO/plugins/shallow-infra-backend-mi50/generated/cpp" \
     "$REPO/plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh" \
+    "$REPO/plugins/shallow-infra-backend-mi50/plugin.clevis" \
     "$REPO/plugins/common/cpp" "$REPO/memory/include"; then
   bash "$REPO/plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh" "$BACKEND_DIR" >/dev/null
 fi
@@ -63,8 +69,8 @@ MODEL_DIR="$REPO/plugins/shallow-infra-model-qwen4"
 MODEL_SO="$MODEL_DIR/build/clevis-plugin/libclevis_shallow_infra_model_qwen4.so"
 if needs_rebuild "$MODEL_SO" \
     "$MODEL_DIR/cpp" "$MODEL_DIR/generated/cpp" "$MODEL_DIR/build_clevis_plugin.sh" \
-    "$REPO/engine" "$REPO/memory/include" "$REPO/plugins/shallow-infra-backend-mi50/cpp" \
-    "$REPO/plugins/common/cpp"; then
+    "$MODEL_DIR/plugin.clevis" "$REPO/engine" "$REPO/memory/include" \
+    "$REPO/plugins/shallow-infra-backend-mi50/cpp" "$REPO/plugins/common/cpp"; then
   bash "$MODEL_DIR/build_clevis_plugin.sh" >/dev/null
 fi
 mkdir -p "$REPO/build/plugins"

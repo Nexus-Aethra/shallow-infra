@@ -59,9 +59,19 @@ echo "OK: fence, TestScratch and legacy-header isolation guards"
 
 echo "== [build] memory + helper + engine =="
 bash "$ROOT/memory/build_memory.sh" "$ROOT/build/memory" >/dev/null
-if [[ ! -f "$HELPER" ]] || \
-   find "$PLUGIN_DIR/cpp" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) \
-     -newer "$HELPER" -print -quit | grep -q .; then
+needs_helper_rebuild() {
+  [[ ! -f "$HELPER" ]] && return 0
+  find "$PLUGIN_DIR/cpp" -type f \
+       \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.cuh' \) \
+       -newer "$HELPER" -print -quit | grep -q . && return 0
+  [[ "$PLUGIN_DIR/build_hip_gfx906.sh" -nt "$HELPER" ]] && return 0
+  find "$ROOT/memory/include" -type f \( -name '*.h' -o -name '*.hpp' \) \
+       -newer "$HELPER" -print -quit | grep -q . && return 0
+  find "$ENGINE_DIR" -maxdepth 1 -type f \( -name '*.h' -o -name '*.hpp' \) \
+       -newer "$HELPER" -print -quit | grep -q . && return 0
+  return 1
+}
+if needs_helper_rebuild; then
   bash "$PLUGIN_DIR/build_hip_gfx906.sh" "$HELPER_DIR"
 fi
 bash "$ENGINE_DIR/build_engine.sh" 2>&1 | tee "$LOG_DIR/engine_build.log"

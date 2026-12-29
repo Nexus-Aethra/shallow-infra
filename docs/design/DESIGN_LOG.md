@@ -315,10 +315,12 @@
   - `ensure_engine_core.sh` 将 `OUT_DIR` 绝对化；只扫描实际 core 输入（engine 顶层源码/头、
     memory、backend cpp），排除 tests/main.cpp 与 `.sh`；补 `build_engine_core.sh` 自身时间戳。
   - `build_engine_core.sh` 与 engine 插件构建脚本增加 mtime 新鲜度检查：backend/model
-    `.so` 任一依赖源码/头/生成头/构建脚本更新则重建；engine 插件构建把 stale 检查后的
-    model `.so` 复制到 `build/plugins/`。
+    `.so` 任一依赖源码/头/生成头/构建脚本/`plugin.clevis` 更新则重建；engine 插件构建把
+    stale 检查后的 model `.so` 复制到 `build/plugins/`；`ENGINE_CORE_DIR`/`OUT_DIR`
+    在脚本内绝对化后再用于 `-L`/rpath 与输出路径。
   - `run_w5_tests.sh` 改为直接编译 `vram_manager.cpp` + `nexusdb_adapter.cpp` 并链接
-    `build/memory/libshallow_infra_memory.so`；helper 缺失或源码更新时重建。
+    `build/memory/libshallow_infra_memory.so`；helper 缺失或其依赖（backend cpp 含 `.cuh`、
+    build 脚本、memory 头、engine 顶层头）更新时重建。
   - `build_engine.sh` 的 helper 符号校验改为先捕获 `nm` 输出再用 here-string `grep -qx`，
     避免 `set -o pipefail` 下 `grep -q` 提前关闭管道触发上游 SIGPIPE 导致误报缺符号。
 - 验证（wpp）：

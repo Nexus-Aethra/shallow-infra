@@ -9,12 +9,15 @@
 # Model implementations (Qwen4) are NOT compiled here; they live in
 # plugins/shallow-infra-model-qwen4 and link this core.
 set -euo pipefail
+ORIG_PWD="$(pwd)"
 cd "$(dirname "$0")"
 ENG_DIR="$(pwd)"
 WT_ROOT="$(cd .. && pwd)"
 OBJ="$WT_ROOT/build/obj/engine-core"
 OUT_DIR="${1:-$WT_ROOT/build/engine}"
+[[ "$OUT_DIR" = /* ]] || OUT_DIR="$ORIG_PWD/$OUT_DIR"
 mkdir -p "$OBJ" "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 if [[ -f /home/wpp/shallow-infra-p0/env.sh ]]; then
   # shellcheck disable=SC1091
   source /home/wpp/shallow-infra-p0/env.sh
@@ -29,6 +32,7 @@ else
   for scan_path in "$WT_ROOT/plugins/shallow-infra-backend-mi50/cpp" \
                    "$WT_ROOT/plugins/shallow-infra-backend-mi50/generated/cpp" \
                    "$WT_ROOT/plugins/shallow-infra-backend-mi50/build_clevis_plugin.sh" \
+                   "$WT_ROOT/plugins/shallow-infra-backend-mi50/plugin.clevis" \
                    "$WT_ROOT/plugins/common/cpp" "$WT_ROOT/memory/include"; do
     [[ -e "$scan_path" ]] || continue
     if [[ -d "$scan_path" ]]; then
