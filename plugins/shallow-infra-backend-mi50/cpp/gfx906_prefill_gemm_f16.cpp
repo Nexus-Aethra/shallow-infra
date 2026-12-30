@@ -112,10 +112,10 @@ __device__ __forceinline__ void f16_stage_load(
     }
 }
 
-template <class C>
+template <class C, bool EXACT>
 __device__ __forceinline__ void f16_stage_store(
-    __half * __restrict__ As, __half2 * __restrict__ Bs, int tid,
-    const F16StageRegs & s) {
+    __half * __restrict__ As, __half2 * __restrict__ Bs,
+    float * __restrict__ Ds, int tid, const F16StageRegs & s) {
     #pragma unroll
     for (int u = 0; u < 2; ++u) {
         const int p = tid + u * C::THREADS;
@@ -129,6 +129,7 @@ __device__ __forceinline__ void f16_stage_store(
     }
     const float d = q8_scale_bits(s.hb);
     if constexpr (C::BN == 128) {
+        if constexpr (EXACT) Ds[tid] = d;
         const uint32_t qv[8] = {s.q[0].x, s.q[0].y, s.q[0].z, s.q[0].w,
                                 s.q[1].x, s.q[1].y, s.q[1].z, s.q[1].w};
         #pragma unroll
@@ -139,13 +140,18 @@ __device__ __forceinline__ void f16_stage_store(
                 static_cast<int8_t>((w >> sft) & 0xFFu));
             const int b1 = static_cast<int>(
                 static_cast<int8_t>((w >> (sft + 8)) & 0xFFu));
-            Bs[j * C::kBNS + tid] =
-                __floats2half2_rn(d * static_cast<float>(b0),
-                                  d * static_cast<float>(b1));
+            const float w0 = EXACT ? static_cast<float>(b0)
+                                   : d * static_cast<float>(b0);
+            const float w1 = EXACT ? static_cast<float>(b1)
+                                   : d * static_cast<float>(b1);
+            Bs[j * C::kBNS + tid] = __floats2half2_rn(w0, w1);
         }
     } else {
         const int rl = tid >> 1;
         const int half = tid & 1;
+        if constexpr (EXACT) {
+            if (half == 0) Ds[rl] = d;
+        }
         const uint32_t qv[4] = {s.q[0].x, s.q[0].y, s.q[0].z, s.q[0].w};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -155,17 +161,49 @@ __device__ __forceinline__ void f16_stage_store(
                 static_cast<int8_t>((w >> sft) & 0xFFu));
             const int b1 = static_cast<int>(
                 static_cast<int8_t>((w >> (sft + 8)) & 0xFFu));
-            Bs[(half * 8 + j) * C::kBNS + rl] =
-                __floats2half2_rn(d * static_cast<float>(b0),
-                                  d * static_cast<float>(b1));
+            const float w0 = EXACT ? static_cast<float>(b0)
+                                   : d * static_cast<float>(b0);
+            const float w1 = EXACT ? static_cast<float>(b1)
+                                   : d * static_cast<float>(b1);
+            Bs[(half * 8 + j) * C::kBNS + rl] = __floats2half2_rn(w0, w1);
         }
     }
 }
 
-template <class C>
+template <class C, bool EXACT>
 __device__ __forceinline__ void f16_compute(
     float acc[4][C::TC], const __half * __restrict__ As,
-    const __half2 * __restrict__ Bs, int c_tx, int c_ty) {
+    const __half2 * __restrict__ Bs, const float * __restrict__ Ds,
+    int c_tx, int c_ty) {
+    if constexpr (!EXACT) {
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            __half2 a[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int tok = c_ty + i * C::TY;
+                __builtin_memcpy(&a[i], &As[tok * C::kASH + j * 2], 4);
+            }
+            __half2 b[C::TC];
+            #pragma unroll
+            for (int g = 0; g < C::TC; ++g) {
+                const int row = c_tx + g * C::TX;
+                b[g] = Bs[j * C::kBNS + row];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int g = 0; g < C::TC; ++g)
+                    acc[i][g] = fdot2_acc(a[i], b[g], acc[i][g]);
+            }
+        }
+        return;
+    }
+    // Exact-int8 path: weights are staged as exact int8 values in half; the
+    // 32-element block dot product accumulates in FP32 and is then scaled by
+    // the row's FP32 block scale (one Q8_0 block == BK == 32) before being
+    // folded into the main accumulator.
+    float loc[4][C::TC];
     #pragma unroll
     for (int j = 0; j < 16; ++j) {
         __half2 a[4];
@@ -180,13 +218,28 @@ __device__ __forceinline__ void f16_compute(
             const int row = c_tx + g * C::TX;
             b[g] = Bs[j * C::kBNS + row];
         }
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        if (j == 0) {
             #pragma unroll
-            for (int g = 0; g < C::TC; ++g)
-                acc[i][g] = fdot2_acc(a[i], b[g], acc[i][g]);
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int g = 0; g < C::TC; ++g)
+                    loc[i][g] = fdot2_acc(a[i], b[g], 0.0f);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int g = 0; g < C::TC; ++g)
+                    loc[i][g] = fdot2_acc(a[i], b[g], loc[i][g]);
         }
     }
+    float d[C::TC];
+    #pragma unroll
+    for (int g = 0; g < C::TC; ++g) d[g] = Ds[c_tx + g * C::TX];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int g = 0; g < C::TC; ++g)
+            acc[i][g] = fmaf(d[g], loc[i][g], acc[i][g]);
 }
 
 template <class C>
@@ -206,7 +259,7 @@ __device__ __forceinline__ void f16_store_out(
     }
 }
 
-template <class C>
+template <class C, bool EXACT>
 __global__ __launch_bounds__(C::THREADS, C::MINB) void prefill_q8_f16_kernel(
     const uint8_t * __restrict__ wb, size_t row_bytes,
     const float * __restrict__ x, float * __restrict__ y,
@@ -214,6 +267,7 @@ __global__ __launch_bounds__(C::THREADS, C::MINB) void prefill_q8_f16_kernel(
     int rows, int cols, int m, int k_per_split, int n_split) {
     __shared__ __align__(16) __half As[C::BM * C::kASH];
     __shared__ __align__(16) __half2 Bs[16 * C::kBNS];
+    __shared__ __align__(16) float Ds[EXACT ? C::BN : 1];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int split = static_cast<int>(blockIdx.y);
@@ -236,7 +290,7 @@ __global__ __launch_bounds__(C::THREADS, C::MINB) void prefill_q8_f16_kernel(
         F16StageRegs regs;
         f16_stage_load<C>(wb, row_bytes, x, rows, m, cols, row0, tok0, k_start,
                           full_row, full_tok, tid, regs);
-        f16_stage_store<C>(As, Bs, tid, regs);
+        f16_stage_store<C, EXACT>(As, Bs, Ds, tid, regs);
         __syncthreads();
         for (int k0 = k_start; k0 < k_end; k0 += 32) {
             const int kn = k0 + 32;
@@ -244,10 +298,10 @@ __global__ __launch_bounds__(C::THREADS, C::MINB) void prefill_q8_f16_kernel(
             if (more)
                 f16_stage_load<C>(wb, row_bytes, x, rows, m, cols, row0, tok0,
                                   kn, full_row, full_tok, tid, regs);
-            f16_compute<C>(acc, As, Bs, c_tx, c_ty);
+            f16_compute<C, EXACT>(acc, As, Bs, Ds, c_tx, c_ty);
             if (more) {
                 __syncthreads();
-                f16_stage_store<C>(As, Bs, tid, regs);
+                f16_stage_store<C, EXACT>(As, Bs, Ds, tid, regs);
                 __syncthreads();
             }
         }
@@ -321,7 +375,7 @@ SplitPick choose_split(int rows, int cols, int m, float * ws,
     return {reff, kps};
 }
 
-template <class C>
+template <class C, bool EXACT>
 int launch_f16(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                const float * x, float * y, float * ws, size_t ws_floats,
                int rows, int cols, int m) {
@@ -331,7 +385,7 @@ int launch_f16(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
     const dim3 grid(static_cast<unsigned>((rows + C::BN - 1) / C::BN),
                     static_cast<unsigned>(reff),
                     static_cast<unsigned>((m + C::BM - 1) / C::BM));
-    prefill_q8_f16_kernel<C><<<grid, C::THREADS, 0, stream>>>(
+    prefill_q8_f16_kernel<C, EXACT><<<grid, C::THREADS, 0, stream>>>(
         wb, row_bytes, x, y, ws, rows, cols, m, kps, reff);
     if (reff > 1) {
         const size_t total = static_cast<size_t>(m) * rows;
@@ -343,12 +397,10 @@ int launch_f16(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
     return lerr == hipSuccess ? 0 : -1000 - static_cast<int>(lerr);
 }
 
-}  // namespace
-
-extern "C" int si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
-    void * stream_handle, const void * w_dev, const float * x_dev,
-    float * y_dev, float * ws_dev, size_t ws_floats, int rows, int cols,
-    int m, size_t row_bytes) {
+int dispatch_f16(bool exact, void * stream_handle, const void * w_dev,
+                 const float * x_dev, float * y_dev, float * ws_dev,
+                 size_t ws_floats, int rows, int cols, int m,
+                 size_t row_bytes) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!stream_handle || !w_dev || !x_dev || !y_dev) return -1001;
     if (rows <= 0 || cols <= 0 || m <= 1 || (cols & 31) != 0) return -1003;
@@ -362,9 +414,35 @@ extern "C" int si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
         const char * e = std::getenv("SI_PREFILL_Q8_F16_BN128");
         return e && e[0] == '1';
     }();
+    if (exact) {
+        if (bn128)
+            return launch_f16<CfgBN128, true>(stream, wb, row_bytes, x_dev,
+                                              y_dev, ws_dev, ws_floats, rows,
+                                              cols, m);
+        return launch_f16<CfgBN64, true>(stream, wb, row_bytes, x_dev, y_dev,
+                                         ws_dev, ws_floats, rows, cols, m);
+    }
     if (bn128)
-        return launch_f16<CfgBN128>(stream, wb, row_bytes, x_dev, y_dev, ws_dev,
-                                    ws_floats, rows, cols, m);
-    return launch_f16<CfgBN64>(stream, wb, row_bytes, x_dev, y_dev, ws_dev,
-                               ws_floats, rows, cols, m);
+        return launch_f16<CfgBN128, false>(stream, wb, row_bytes, x_dev, y_dev,
+                                           ws_dev, ws_floats, rows, cols, m);
+    return launch_f16<CfgBN64, false>(stream, wb, row_bytes, x_dev, y_dev,
+                                      ws_dev, ws_floats, rows, cols, m);
+}
+
+}  // namespace
+
+extern "C" int si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
+    void * stream_handle, const void * w_dev, const float * x_dev,
+    float * y_dev, float * ws_dev, size_t ws_floats, int rows, int cols,
+    int m, size_t row_bytes) {
+    return dispatch_f16(false, stream_handle, w_dev, x_dev, y_dev, ws_dev,
+                        ws_floats, rows, cols, m, row_bytes);
+}
+
+extern "C" int si_hip_gfx906_prefill_q8_gemm_f16i_on_stream(
+    void * stream_handle, const void * w_dev, const float * x_dev,
+    float * y_dev, float * ws_dev, size_t ws_floats, int rows, int cols,
+    int m, size_t row_bytes) {
+    return dispatch_f16(true, stream_handle, w_dev, x_dev, y_dev, ws_dev,
+                        ws_floats, rows, cols, m, row_bytes);
 }

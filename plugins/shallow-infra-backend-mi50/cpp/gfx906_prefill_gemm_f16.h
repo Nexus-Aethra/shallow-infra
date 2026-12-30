@@ -19,6 +19,16 @@ int si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
     float * ws_dev, size_t ws_floats, int rows, int cols, int m,
     size_t row_bytes);
 
+// Exact-int8-weight variant: weights are staged in LDS as exact int8->half
+// values and each 32-element Q8_0 block dot product is accumulated in FP32,
+// then multiplied by the row/block FP32 scale before entering the main
+// accumulator.  This removes the weight rounding error of the plain f16
+// kernel; only the activation FP16 rounding remains.
+int si_hip_gfx906_prefill_q8_gemm_f16i_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    float * ws_dev, size_t ws_floats, int rows, int cols, int m,
+    size_t row_bytes);
+
 #ifdef __cplusplus
 }
 #endif
