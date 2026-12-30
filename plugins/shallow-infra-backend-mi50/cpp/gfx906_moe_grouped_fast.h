@@ -15,6 +15,7 @@
 
 #include "gfx906_moe_grouped_abi.h"
 #include "gfx906_moe_grouped_helpers.h"
+#include "gfx906_moe_grouped_v3.h"
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -504,16 +505,40 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
             : (static_cast<size_t>(a.ff) + a.ff / 16) * sizeof(float);
         if (gu_lds > kMaxLds || d_lds > kMaxLds) return false;
 
+        // V3 barrier-free kernels (opt-out via SI_MOE_V3_GEMV=0 -> exact V2 path).
+
+
         constexpr int kRowsPerBlock = kWarpsPerBlock * 4;  // RPW = 4 rows per warp
         const int n_assign = a.n_tokens * a.top_k;
         const dim3 gu_grid(static_cast<unsigned>((a.ff + kRowsPerBlock - 1) / kRowsPerBlock),
                            static_cast<unsigned>(n_assign));
-        moe_gu_v2_kernel<KindGu, 4><<<gu_grid, kThreads, gu_lds, stream>>>(
-            static_cast<const uint8_t *>(a.gate_slots),
-            static_cast<const uint8_t *>(a.up_slots),
-            a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch),
-            a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
-            a.slot_stride_gate_up, rb_gu);
+        const bool use_v3 = siw1_v3::v3_env_enabled();
+        if (use_v3) {
+            siw1_v3::moe_gu_v3_kernel<KindGu><<<gu_grid, kThreads, gu_lds, stream>>>(
+                static_cast<const uint8_t *>(a.gate_slots),
+                static_cast<const uint8_t *>(a.up_slots),
+                a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch),
+                a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
+                a.slot_stride_gate_up, rb_gu);
+        } else {
+            moe_gu_v2_kernel<KindGu, 4><<<gu_grid, kThreads, gu_lds, stream>>>(
+                static_cast<const uint8_t *>(a.gate_slots),
+                static_cast<const uint8_t *>(a.up_slots),
+                a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch),
+                a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
+                a.slot_stride_gate_up, rb_gu);
+        }
+        if (use_v3 && KindDown == 2) {
+            constexpr int kRowsQ5V3 = kWarpsPerBlock * 8;  // RPW = 8 rows per warp
+            const dim3 dq5_grid(static_cast<unsigned>((a.hidden + kRowsQ5V3 - 1) / kRowsQ5V3),
+                                static_cast<unsigned>(n_assign));
+            siw1_v3::moe_down_q5_v3_kernel<<<dq5_grid, kThreads, d_lds, stream>>>(
+                static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts,
+                a.token_weights, static_cast<const float *>(a.scratch), a.out,
+                a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
+                a.slot_stride_down, rb_d);
+            return true;
+        }
 
         if constexpr (KindDown == 3) {
             if (use_q6k_pair) {
