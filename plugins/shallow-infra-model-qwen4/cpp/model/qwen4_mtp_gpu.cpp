@@ -132,10 +132,9 @@ bool MtpGpuState::init(std::string * err) {
     max_pos = layout.max_positions > 0 ? layout.max_positions : 64;
     page_tokens = ma.page_tokens > 0 ? ma.page_tokens : rt->spec().attention.page_tokens;
     if (page_tokens <= 0) page_tokens = 16;  // kernel page default, not model geometry
-    const int kv_dtype = ma.kv_dtype >= 0 ? ma.kv_dtype : rt->spec().attention.kv_dtype;
-    if (kv_dtype != 0)
-        return fail("MTP W2 path currently supports f32 KV only (kv_dtype=" +
-                    std::to_string(kv_dtype) + ")");
+    // MTP draft owns a private KV PageManager that stays f32 regardless of
+    // the trunk KV dtype (kv_dtype=1 for trunk FP16 KV pools).
+    const int kv_dtype = 0;
 
     const int max_logical = (max_pos + page_tokens - 1) / page_tokens;
     cap_cells = max_logical * page_tokens;
@@ -296,7 +295,7 @@ void MtpGpuState::release() {
     if (g && qd.ready) {
         void * qs[] = {qd.q, qd.k, qd.v, qd.idx_k, qd.idx_q, qd.attn_out, qd.raw_cache,
                        qd.scores, qd.sel_pools, qd.pools_count, qd.cells, qd.cells_count,
-                       qd.stats, qd.err};
+                       qd.stats, qd.err, qd.part_scratch};
         for (void * p : qs)
             if (p) gpu_free(g, p, 0);
         qd = Qwen4Engine::Impl::QsaDeviceState{};

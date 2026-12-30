@@ -315,6 +315,8 @@ bool qsa_dump_on () const ;
         void * cells_count = nullptr;
         void * stats = nullptr;
         void * err = nullptr;
+        void * part_scratch = nullptr;
+        size_t part_scratch_bytes = 0;
         bool ready = false;
     };
 
