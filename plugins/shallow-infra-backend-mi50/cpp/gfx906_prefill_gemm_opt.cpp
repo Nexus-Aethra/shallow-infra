@@ -10,6 +10,7 @@
 // __builtin_memcpy (never unaligned pointer casts).  Static LDS = 13 KiB/block.
 
 #include "gfx906_prefill_gemm_opt.h"
+#include "gfx906_prefill_gemm_tile.h"
 
 #include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -217,6 +219,15 @@ __global__ void prefill_gemm_reduce_ws_kernel(
 int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                     const float * x, float * y, float * ws, size_t ws_floats,
                     int rows, int cols, int m, bool allow_splitk) {
+    static const bool use_tile = [] {
+        const char * e = std::getenv("SI_PREFILL_Q8_OLD");
+        return !(e && e[0] == '1');
+    }();
+    if (use_tile)
+        return si_hip_gfx906_prefill_q8_gemm_tile_on_stream(
+            reinterpret_cast<void *>(stream), wb, x, y,
+            allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
+            rows, cols, m, row_bytes);
     int n_split = 1;
     if (allow_splitk && cols >= 512) {
         const int bb = (rows + kBN - 1) / kBN;
