@@ -70,7 +70,6 @@ struct PinnedHostBuf {
     }
 };
 
-
 }  // namespace
 
 bool Qwen4Engine::Impl::ensure_prefill_prob_state() {
@@ -516,20 +515,23 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         FILE * f = std::fopen(path, "wb");
         if (f) { std::fwrite(host.data(), sizeof(float), n, f); std::fclose(f); }
     };
-
     static const int prof_n = [] {
         const char * e = std::getenv("SI_PREFILL_PROFILE");
         return e ? std::max(0, std::atoi(e)) : 0;
     }();
+    static const int prof_start = [] {
+        const char * e = std::getenv("SI_PREFILL_PROFILE_START");
+        return e ? std::max(0, std::atoi(e)) : 1;
+    }();
     PrefillProf prof(prof_n > 0);
     prof.bind(gpu);
-    int cur_pos = warm;
+    int cur_pos = warm;  // chunk loop = aligned prefill grid from warm
     while (cur_pos + 1 < end_batch) {
         const int m = std::min(chunk_cap, end_batch - cur_pos);
         if (m <= 1) break;
         const int position = cur_pos;
-        prof.active = prof.on && prefill_batch_chunks >= 1 &&
-                      prefill_batch_chunks < (uint64_t)(1 + prof_n);
+        prof.active = prof.on && prefill_batch_chunks >= (uint64_t)prof_start &&
+                      prefill_batch_chunks < (uint64_t)(prof_start + prof_n);
 
         // Token embeddings -> [M][hidden] -> expanded HC [M][hc][hidden].
         PrefillProf::Scope p_embed(prof, 0);
