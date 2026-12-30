@@ -89,7 +89,19 @@ namespace si {
             (unsigned long long)(gpu ? gpu_event_pool_reused(gpu) : 0),
             (unsigned long long)(gpu ? gpu_event_pool_free(gpu) : 0),
             reason_buf);
-        return std::string(buf);
+        std::string out(buf);
+        if (!out.empty() && out.back() == '}') {
+            char extra[256];
+            std::snprintf(extra, sizeof(extra),
+                          ",\"prefill_total_ms\":%.3f,\"prefill_batch_tokens\":%llu,"
+                          "\"prefill_batch_chunks\":%llu}",
+                          prefill_total_ms,
+                          (unsigned long long)prefill_batch_tokens,
+                          (unsigned long long)prefill_batch_chunks);
+            out.pop_back();
+            out += extra;
+        }
+        return out;
     }
 
     std::string Qwen4Engine::Impl::expert_stats_json() const {

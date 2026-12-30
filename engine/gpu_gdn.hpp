@@ -85,6 +85,16 @@ bool gpu_gdn_chunk_f32(GpuHandle * h,
                         float * delta_out, float * gated,
                         int tokens, const GdnDims & d);
 
+bool gpu_gdn_prefill_chunk_f32(GpuHandle * h,
+                               const float * qkvz, int qkvz_stride,
+                               const float * ba, int ba_stride,
+                               const float * dt_bias, const float * ssm_a,
+                               const float * conv_w, const float * ssm_norm,
+                               float * state, float * conv_hist,
+                               float * beta, float * decay, float * conv_out,
+                               float * delta_out, float * gated,
+                               int tokens, const GdnDims & d);
+
 // Full projection + step/chunk wrapper.  All x/qkv/ba/ssm weights are device
 // pointers.  The frozen gpu_matmul currently supports only m=1 quantized types;
 // F32/BF16 and m>1 return false and are tracked as W1 dependencies.

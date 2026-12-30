@@ -260,8 +260,19 @@ extern "C" int si_model_qwen4_generate(
     const auto t0 = std::chrono::steady_clock::now();
     ctx->engine->reset();
     const std::vector<float> * last_logits = nullptr;
-    for (int i = 0; i < n_prompt; ++i)
+    std::vector<int> prompt(prompt_ids, prompt_ids + n_prompt);
+    const int prefill_done = ctx->engine->prefill_batch(prompt);
+    for (int i = prefill_done; i < n_prompt; ++i)
       last_logits = &ctx->engine->forward(prompt_ids[i]);
+    if (const char * ldump = std::getenv("SI_PREFILL_LOGITS_DUMP")) {
+      if (ldump[0] && last_logits && !last_logits->empty()) {
+        FILE * lf = std::fopen(ldump, "wb");
+        if (lf) {
+          std::fwrite(last_logits->data(), sizeof(float), last_logits->size(), lf);
+          std::fclose(lf);
+        }
+      }
+    }
     int count = 0;
     const int eos = ctx->tok->eos_id();
     for (int step = 0; step < max_tokens; ++step) {

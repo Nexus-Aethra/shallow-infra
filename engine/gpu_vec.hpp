@@ -77,6 +77,27 @@ bool gpu_hc_mix_from_gate_f32(GpuHandle * h, const float * xn,
 bool gpu_hc_combine_f32(GpuHandle * h, float * res, const float * block,
                         const float * inject, const HcDims & dims);
 
+// Batch-prefill multi-token HC helpers (x/m rows of shape [m][...]).
+// All asynchronous on gpu_compute_stream(h), no host sync.
+bool gpu_prefill_hc_norm_batch_f32(GpuHandle * h, const float * res,
+                                   const float * norm_w, float * xn,
+                                   int m, int hc, int hidden, float eps);
+bool gpu_prefill_hc_prepare_batch_f32(GpuHandle * h, const float * li,
+                                      float * lo, float * inject, int m,
+                                      int low_rank, int hc,
+                                      bool has_down_inject);
+bool gpu_prefill_hc_mix_batch_f32(GpuHandle * h, const float * xn,
+                                  const float * gate, float * mixed,
+                                  int m, int hc, int hidden);
+bool gpu_prefill_hc_combine_batch_f32(GpuHandle * h, float * res,
+                                      const float * block,
+                                      const float * inject,
+                                      int m, int hc, int hidden);
+bool gpu_prefill_mean_rows_f32(GpuHandle * h, const float * src, float * dst,
+                              int m, int n);
+bool gpu_prefill_expand_hc_f32(GpuHandle * h, const float * emb, float * res,
+                              int m, int hidden, int hc);
+
 // Full HC mix with matmuls issued through the frozen gpu_matmul interface.
 //
 // down_inject_weight: [L+C][C*D] if has_down_inject, otherwise head_down is
@@ -95,4 +116,14 @@ bool gpu_hc_mix_f32(GpuHandle * h,
                     float * xn, float * li, float * lo, float * gate,
                     float * inject, float * mixed, const HcDims & dims);
 
+
+// Batch-prefill Q8_0 weight-reuse GEMM (m > 1).  Optional caller workspace ws
+// enables deterministic split-K on narrow-row shapes without extra host sync.
+// Falls back or returns false cleanly on unsupported shape/type.
+bool gpu_prefill_gemm_q8(GpuHandle * h, const void * w_dev, const float * x,
+                         float * y, float * ws, size_t ws_floats,
+                         int rows, int cols, int m);
+
 }  // namespace si
+
+namespace si { bool gpu_h2d_on_compute_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t bytes); }

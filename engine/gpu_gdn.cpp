@@ -134,6 +134,24 @@ bool gpu_gdn_step_f32(GpuHandle * h,
     return gpu_gdn_gated_rmsnorm_f32(h, delta_out, qkvz + z_off, ssm_norm, gated, d);
 }
 
+bool gpu_gdn_prefill_chunk_f32(GpuHandle * h,
+                               const float * qkvz, int qkvz_stride,
+                               const float * ba, int ba_stride,
+                               const float * dt_bias, const float * ssm_a,
+                               const float * conv_w, const float * ssm_norm,
+                               float * state, float * conv_hist,
+                               float * beta, float * decay, float * conv_out,
+                               float * delta_out, float * gated,
+                               int tokens, const GdnDims & d) {
+    if (!h || tokens <= 0 || qkvz_stride < gdn_qkvz_width(d) ||
+        ba_stride < 2 * d.n_v_heads) return false;
+    return rc_ok(si_hip_gfx906_gdn_prefill_chunk_f32(
+        gpu_compute_stream(h), qkvz, qkvz_stride, ba, ba_stride, dt_bias,
+        ssm_a, conv_w, ssm_norm, state, conv_hist, beta, decay, conv_out,
+        delta_out, gated, tokens, d.n_v_heads, d.n_k_heads, d.qk_dim, d.v_dim,
+        d.conv_k, gdn_conv_channels(d), d.eps, d.attn_scale));
+}
+
 bool gpu_gdn_chunk_f32(GpuHandle * h,
                         const float * qkvz, int qkvz_stride,
                         const float * ba, int ba_stride,

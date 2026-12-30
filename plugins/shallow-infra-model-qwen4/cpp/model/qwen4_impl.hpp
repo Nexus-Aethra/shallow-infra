@@ -253,6 +253,9 @@ int gdn_conv_channels () const ;
 
 int ple_hist_len () const ;
 
+int prefill_batch_run (const std::vector<int> & prompt_ids, int n_prompt) ;
+
+
     bool dump_enabled = false;
 
     std::string dump_dir;
@@ -328,6 +331,9 @@ bool qsa_dump_on () const ;
 
     void * moe_out_dev = nullptr;
     uint64_t moe_mode_a_seq = 0;
+    double prefill_total_ms = 0.0;
+    uint64_t prefill_batch_tokens = 0;
+    uint64_t prefill_batch_chunks = 0;
 
     bool w4_sources_configured = false;
 

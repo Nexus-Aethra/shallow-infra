@@ -48,6 +48,16 @@ int si_hip_gfx906_gdn_gated_rmsnorm_f32(
     void * stream, const float * delta, const float * z, const float * norm_w,
     float * y, int n_v_heads, int v_dim, float eps, int w_row_stride);
 
+
+int si_hip_gfx906_gdn_prefill_chunk_f32(
+    void * stream, const float * qkvz, int qkvz_stride,
+    const float * ba, int ba_stride, const float * dt_bias, const float * ssm_a,
+    const float * conv_w, const float * ssm_norm, float * state,
+    float * conv_hist, float * beta, float * decay, float * conv_out,
+    float * delta_out, float * gated, int T, int n_v_heads, int n_k_heads,
+    int qk_dim, int v_dim, int conv_k, int channels, float eps,
+    float attn_scale);
+
 #ifdef __cplusplus
 }
 #endif

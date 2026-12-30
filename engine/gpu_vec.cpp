@@ -1,7 +1,10 @@
+#include "gfx906_memory_abi.h"
 #include "gpu_vec.hpp"
+#include <cstdlib>
 
 #include "gfx906_vec_abi.h"
 #include "gfx906_hc_abi.h"
+#include "gfx906_prefill_gemm_opt.h"
 
 namespace si {
 
@@ -122,4 +125,76 @@ bool gpu_hc_mix_f32(GpuHandle * h,
     return gpu_hc_mix_from_gate_f32(h, xn, gate, mixed, dims);
 }
 
+bool gpu_prefill_hc_norm_batch_f32(GpuHandle * h, const float * res,
+                                   const float * norm_w, float * xn,
+                                   int m, int hc, int hidden, float eps) {
+    if (!h || !res || !norm_w || !xn || m <= 0 || hc <= 0 || hidden <= 0) return false;
+    return ok(si_hip_gfx906_prefill_hc_norm_batch_f32(
+        gpu_compute_stream(h), res, norm_w, xn, m, hc, hidden, eps));
+}
+
+bool gpu_prefill_hc_prepare_batch_f32(GpuHandle * h, const float * li,
+                                      float * lo, float * inject, int m,
+                                      int low_rank, int hc,
+                                      bool has_down_inject) {
+    if (!h || !li || !lo || m <= 0 || low_rank <= 0 || hc <= 0) return false;
+    return ok(si_hip_gfx906_prefill_hc_prepare_batch_f32(
+        gpu_compute_stream(h), li, lo, inject, m, low_rank, hc,
+        1.0f / static_cast<float>(hc), has_down_inject ? 1 : 0));
+}
+
+bool gpu_prefill_hc_mix_batch_f32(GpuHandle * h, const float * xn,
+                                  const float * gate, float * mixed,
+                                  int m, int hc, int hidden) {
+    if (!h || !xn || !gate || !mixed || m <= 0 || hc <= 0 || hidden <= 0) return false;
+    return ok(si_hip_gfx906_prefill_hc_mix_batch_f32(
+        gpu_compute_stream(h), xn, gate, mixed, m, hc, hidden));
+}
+
+bool gpu_prefill_hc_combine_batch_f32(GpuHandle * h, float * res,
+                                      const float * block,
+                                      const float * inject,
+                                      int m, int hc, int hidden) {
+    if (!h || !res || !block || !inject || m <= 0 || hc <= 0 || hidden <= 0) return false;
+    return ok(si_hip_gfx906_prefill_hc_combine_batch_f32(
+        gpu_compute_stream(h), res, block, inject, m, hc, hidden));
+}
+
+bool gpu_prefill_mean_rows_f32(GpuHandle * h, const float * src, float * dst,
+                              int m, int n) {
+    if (!h || !src || !dst || m <= 0 || n <= 0) return false;
+    return ok(si_hip_gfx906_prefill_mean_rows_f32(
+        gpu_compute_stream(h), src, dst, m, n));
+}
+
+bool gpu_prefill_expand_hc_f32(GpuHandle * h, const float * emb, float * res,
+                              int m, int hidden, int hc) {
+    if (!h || !emb || !res || m <= 0 || hidden <= 0 || hc <= 0) return false;
+    return ok(si_hip_gfx906_prefill_expand_hc_f32(
+        gpu_compute_stream(h), emb, res, m, hidden, hc));
+}
+
+
+bool gpu_prefill_gemm_q8(GpuHandle * h, const void * w_dev, const float * x,
+                         float * y, float * ws, size_t ws_floats,
+                         int rows, int cols, int m) {
+    if (!h || !w_dev || !x || !y || m <= 1) return false;
+    static const bool gemm_on = [] {
+        const char * e = std::getenv("SI_PREFILL_GEMM");
+        return !(e && e[0] == '0');
+    }();
+    if (!gemm_on)
+        return gpu_matmul(h, w_dev, 8, rows, cols, m, x, y);
+    return ok(si_hip_gfx906_prefill_gemm_ws_on_stream(
+        gpu_compute_stream(h), w_dev, x, y, ws, ws_floats, rows, cols, m,
+        static_cast<size_t>(cols / 32) * 34));
+}
+
+}  // namespace si
+
+namespace si {
+bool gpu_h2d_on_compute_async(GpuHandle * h, void * dst_dev, const void * src_host, size_t bytes) {
+    if (!h || !dst_dev || !src_host || bytes == 0) return false;
+    return si_hip_gfx906_mem_h2d(dst_dev, src_host, bytes, gpu_compute_stream(h)) == 0;
+}
 }  // namespace si

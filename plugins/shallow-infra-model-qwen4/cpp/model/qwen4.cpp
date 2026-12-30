@@ -16,6 +16,10 @@ void Qwen4Engine::reset() { impl_->reset_state(); }
 
 const std::vector<float> & Qwen4Engine::forward(int token_id) { return impl_->forward(token_id); }
 
+int Qwen4Engine::prefill_batch(const std::vector<int> & prompt_ids) {
+    return impl_->prefill_batch_run(prompt_ids, static_cast<int>(prompt_ids.size()));
+}
+
 std::vector<int> Qwen4Engine::generate_greedy_mtp(const std::vector<int> & prompt_ids,
                                                   int max_tokens, int draft_d,
                                                   MtpStats * stats) {

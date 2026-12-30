@@ -87,6 +87,11 @@ public:
     void reset();
     // Process one token at the next sequence position and return its full logits.
     const std::vector<float> & forward(int token_id);
+    // Batch-prefill Phase 1: process as many leading prompt tokens as possible
+    // in M>1 chunks and return the index of the first unprocessed token (0 on
+    // fallback).  Caller continues normal forward() from that index so the
+    // final prompt logits and token boundary run the canonical path.
+    int prefill_batch(const std::vector<int> & prompt_ids);
     int seq_len() const;
 
     // Greedy speculative decoding with the blk.<n_layer> MTP head (blk.40 on

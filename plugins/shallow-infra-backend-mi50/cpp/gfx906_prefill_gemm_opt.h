@@ -1,0 +1,55 @@
+// Shallow Infra gfx906 — batch-prefill Q8_0 tiled GEMM and batched HC helpers.
+// All entry points are asynchronous on the caller's stream and device-only.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Tiled Q8_0 GEMM (S=1, no workspace) for m > 1:
+//   y[m][rows] = x[m][cols] * dequant(W[rows][cols])^T
+// Only w_type=8 (34B per 32 cols) and cols%32==0 are supported.
+// Returns 0 on success, -1003 when unsupported (caller falls back to legacy).
+int si_hip_gfx906_prefill_gemm_opt_on_stream(
+    void * stream, int w_type,
+    const void * w_dev, const float * x_dev, float * y_dev,
+    int rows, int cols, int m, size_t row_bytes);
+
+// Q8_0 GEMM with runtime-chosen deterministic split-K for narrow-row shapes.
+// Uses ws_dev [S*m*rows] floats (no atomics/memset) and a reduce kernel when
+// split-K is profitable; otherwise writes y_dev directly. Falls back to S=1 if
+// the supplied workspace is too small. ws_dev may be null for S=1 shapes.
+int si_hip_gfx906_prefill_gemm_ws_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    float * ws_dev, size_t ws_floats,
+    int rows, int cols, int m, size_t row_bytes);
+
+int si_hip_gfx906_prefill_hc_norm_batch_f32(
+    void * stream, const float * res, const float * norm_w, float * xn,
+    int m, int hc, int hidden, float eps);
+
+int si_hip_gfx906_prefill_hc_prepare_batch_f32(
+    void * stream, const float * li, float * lo, float * inject,
+    int m, int low_rank, int hc, float inv_hc, int has_inject);
+
+int si_hip_gfx906_prefill_hc_mix_batch_f32(
+    void * stream, const float * xn, const float * gate, float * mixed,
+    int m, int hc, int hidden);
+
+int si_hip_gfx906_prefill_hc_combine_batch_f32(
+    void * stream, float * res, const float * block, const float * inject,
+    int m, int hc, int hidden);
+
+int si_hip_gfx906_prefill_mean_rows_f32(
+    void * stream, const float * src, float * dst, int m, int n);
+
+int si_hip_gfx906_prefill_expand_hc_f32(
+    void * stream, const float * emb, float * res, int m, int hidden, int hc);
+
+#ifdef __cplusplus
+}
+int si_hip_gfx906_event_elapsed_ms(void * start_ev, void * end_ev, float * ms_out);
+#endif
