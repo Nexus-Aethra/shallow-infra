@@ -267,6 +267,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     est_bytes += M * (size_t)(max_qkvz_rows + max_ba_rows + 2 * gdn_gw + gdn_ch + 4 * gdims.n_v_heads) * 4;
     est_bytes += M * (size_t)(q_row + 2 * kv_dim + idim + inh * idim + nq * hd) * 4;
     est_bytes += M * (max_qsa_cells_stride + 2 * max_qsa_cap_pools) * 4 + M * (size_t)n_exp * 4 * 2;
+    if (ple_table)
+        est_bytes += M * (size_t)(4 * hc_dim + hidden + hc + cfg.ple_heads * cfg.ple_head_dim) * 4;
     size_t free_b = 0, tot_b = 0;
     if (si_hip_gfx906_device_meminfo(&free_b, &tot_b) != 0 ||
         free_b < est_bytes + (size_t)256 * 1024 * 1024)
@@ -354,6 +356,12 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     const bool has_ple = cfg.ple_layer >= 0 && cfg.ple_layer < cfg.n_layer &&
                          ple_table && ple_dim > 0 && !ple_multipliers.empty();
     float *b_ple = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)ple_dim * 4)) : nullptr;
+    float *b_ple_key = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)hc_dim * 4)) : nullptr;
+    float *b_ple_val = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)hidden * 4)) : nullptr;
+    float *b_ple_qn = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)hc_dim * 4)) : nullptr;
+    float *b_ple_gt = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)hc_dim * 4)) : nullptr;
+    float *b_ple_xn = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)hc_dim * 4)) : nullptr;
+    float *b_ple_gv = has_ple ? static_cast<float *>(sc.alloc(M * (size_t)hc * 4)) : nullptr;
 
     float *b_qkvz = static_cast<float *>(sc.alloc(M * max_qkvz_rows * 4));
     float *b_ba = static_cast<float *>(sc.alloc(M * max_ba_rows * 4));
@@ -376,7 +384,6 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     int32_t *q_ccnt = max_qsa_cells_stride ? static_cast<int32_t *>(sc.alloc(M * 4)) : nullptr;
 
     std::vector<float> h_emb(M * (size_t)hidden);
-    std::vector<float> h_ple(has_ple ? M * (size_t)ple_dim : 0);
     const size_t ws_cap_floats = ws_floats;
 
     auto gemm_q8 = [&](const Tensor * w, const float * x, float * y, int m) {
@@ -400,12 +407,51 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         if (!ok) throw std::runtime_error("prefill batch HC mix failed");
     };
 
+    // Pinned host ring for PLE embeddings.  Each slot's async H2D is tracked by
+    // an event; the slot is only rewritten once that copy has completed.  The
+    // copy is enqueued on the compute stream, so device visibility is ordered
+    // by stream FIFO without draining prior compute work (the old
+    // gpu_h2d_sync drained the whole stream every chunk).
+    struct PleRing {
+        float * pin = nullptr;
+        size_t cap = 0;
+        int slot = 0;
+        uint64_t ev[4] = {0, 0, 0, 0};
+        GpuHandle * gpu = nullptr;
+        ~PleRing() {
+            if (!gpu) return;
+            (void)gpu_compute_sync(gpu);
+            for (uint64_t & e : ev) if (e) gpu_event_release(gpu, e);
+        }
+    };
+    PleRing ple_ring;
+    PinnedHostBuf ple_pin;
+    if (has_ple) {
+        ple_ring.gpu = gpu;
+        ple_ring.cap = M * (size_t)ple_dim;
+        ple_pin.gpu = gpu;
+        ple_pin.bytes = ((size_t)4 * ple_ring.cap * sizeof(float) + 4095u) & ~size_t(4095u);
+        if (posix_memalign(&ple_pin.p, 4096, ple_pin.bytes) != 0)
+            throw std::runtime_error("prefill batch PLE pin alloc failed");
+        ple_pin.reg = (gpu_host_register(ple_pin.p, ple_pin.bytes) == 0);
+        ple_ring.pin = static_cast<float *>(ple_pin.p);
+    }
+
     auto do_ple = [&](int pos0, int m) {
         // Host hash ngram embeddings for positions [pos0, pos0+m) replicating
         // compute_ple_emb using prompt_ids as exact context.
         const int n_grams = cfg.ple_ngram;
         const int row_elems = cfg.ple_head_dim;
         const int per_gram = cfg.ple_heads / (cfg.ple_ngram - 1);
+        const int slot = ple_ring.slot;
+        uint64_t & slot_ev = ple_ring.ev[slot];
+        if (slot_ev) {
+            if (!gpu_event_ready(gpu, slot_ev) && !gpu_event_sync(gpu, slot_ev))
+                throw std::runtime_error("prefill batch PLE host fence failed");
+            gpu_event_release(gpu, slot_ev);
+            slot_ev = 0;
+        }
+        float * h_ple = ple_ring.pin + (size_t)slot * ple_ring.cap;
         std::vector<int> ctx((size_t)n_grams, cfg.ple_eos_id);
         for (int i = 0; i < m; ++i) {
             const int g = pos0 + i;
@@ -417,7 +463,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 if (prev == cfg.ple_eos_id) { ctx[s] = cfg.ple_eos_id; cut = true; }
                 else ctx[s] = prev;
             }
-            float * dst = h_ple.data() + (size_t)i * ple_dim;
+            float * dst = h_ple + (size_t)i * ple_dim;
             for (int n = 2; n <= n_grams; ++n) {
                 uint64_t mixed = (uint64_t)(int64_t)ctx[0] * ple_multipliers[0];
                 for (int j = 1; j < n; ++j)
@@ -432,39 +478,30 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 }
             }
         }
-        if (!gpu_h2d_sync(gpu, b_ple, h_ple.data(), (size_t)m * (size_t)ple_dim * sizeof(float)))
-            throw std::runtime_error("prefill batch PLE H2D failed");
+        slot_ev = gpu_h2d_async_on(gpu, b_ple, h_ple,
+                                   (size_t)m * (size_t)ple_dim * sizeof(float),
+                                   gpu_compute_stream(gpu));
+        if (!slot_ev) throw std::runtime_error("prefill batch PLE H2D failed");
+        ple_ring.slot = (slot + 1) & 3;
 
         void * hist = sessions->pleHistoryDev(sid);
         const size_t hc_bytes = (size_t)hc_dim * sizeof(float);
-        float * key = chain->resident(kSlotPleKey, (size_t)hc_dim);
-        float * value = chain->resident(kSlotPleValue, (size_t)hidden);
-        float * qnorm = chain->resident(kSlotPleQnorm, (size_t)hc_dim);
-        float * gated = chain->resident(kSlotPleGated, (size_t)hc_dim);
-        float * xnorm = chain->resident(kSlotPleXnorm, (size_t)hc_dim);
-        float * conv_out = chain->resident(kSlotPleConvOut, (size_t)hc_dim);
-        float * gate_vals = chain->resident(kSlotPleGateVals, (size_t)hc);
         const float * nk = static_cast<const float *>(chain->constant(ple_norm_key, hc_bytes));
         const float * nq_w = static_cast<const float *>(chain->constant(ple_norm_query, hc_bytes));
         const float * nc = static_cast<const float *>(chain->constant(ple_norm_conv, hc_bytes));
         const float * conv_w = static_cast<const float *>(
             chain->constant(ple_conv_w.data(), ple_conv_w.size() * sizeof(float)));
-        if (!hist || !key || !value || !qnorm || !gated || !xnorm || !conv_out ||
-            !gate_vals || !nk || !nq_w || !nc || !conv_w)
+        if (!hist || !nk || !nq_w || !nc || !conv_w)
             throw std::runtime_error("prefill batch PLE constants missing");
         const PleDims pd{hc, hidden, ple_dim, cfg.ple_conv_k, n_grams, cfg.rms_eps};
-        for (int i = 0; i < m; ++i) {
-            const Tensor & kw = *ple_key;
-            const Tensor & vw = *ple_value;
-            if (!gpu_ple_apply_f32(
-                    gpu, b_ple + (size_t)i * ple_dim,
-                    device_tensor(kw), static_cast<int>(kw.type),
-                    device_tensor(vw), static_cast<int>(vw.type),
-                    nk, nq_w, nc, conv_w, static_cast<float *>(hist),
-                    b_res + (size_t)i * hc_dim, key, value, qnorm, gated, xnorm,
-                    conv_out, gate_vals, pd))
-                throw std::runtime_error("prefill batch PLE apply failed");
-        }
+        const Tensor & kw = *ple_key;
+        const Tensor & vw = *ple_value;
+        if (!gpu_ple_apply_batch_f32(
+                gpu, b_ple, device_tensor(kw), static_cast<int>(kw.type),
+                device_tensor(vw), static_cast<int>(vw.type), nk, nq_w, nc,
+                conv_w, static_cast<float *>(hist), b_res, b_ple_key, b_ple_val,
+                b_ple_qn, b_ple_gt, b_ple_xn, b_ple_gv, m, pd))
+            throw std::runtime_error("prefill batch PLE apply failed");
         ++chain->counters().w3_vec_ops;
     };
 
