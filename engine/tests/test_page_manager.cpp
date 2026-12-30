@@ -229,6 +229,120 @@ void test_prefetch_miss_when_no_cold_tier() {
     for (const auto & op : ops) W4_CHECK(op.kind == PageCopyKind::MISS);
 }
 
+
+// Test backend wrapper that can gate eventReady and counts host-blocking eventSync.
+class GateCountBackend final : public ICopyBackend {
+public:
+    explicit GateCountBackend(std::unique_ptr<ICopyBackend> inner)
+        : inner_(std::move(inner)) {}
+    void setGated(bool g) { gated_ = g; }
+    const char * name() const override { return inner_->name(); }
+    void * alloc(size_t n) override { return inner_->alloc(n); }
+    void * allocZero(size_t n) override { return inner_->allocZero(n); }
+    void free_buf(void * p, size_t n) override { inner_->free_buf(p, n); }
+    uint64_t h2dAsync(void * d, const void * s, size_t n) override { return inner_->h2dAsync(d, s, n); }
+    uint64_t d2hAsync(void * d, const void * s, size_t n) override { return inner_->d2hAsync(d, s, n); }
+    uint64_t d2dAsync(void * d, const void * s, size_t n) override { return inner_->d2dAsync(d, s, n); }
+    bool eventReady(uint64_t e) override { return gated_ ? false : inner_->eventReady(e); }
+    bool eventSync(uint64_t e) override { ++sync_calls; return inner_->eventSync(e); }
+    void eventRelease(uint64_t e) override { inner_->eventRelease(e); }
+    bool eventWaitCompute(uint64_t e) override { ++wait_compute_calls; return inner_->eventWaitCompute(e); }
+    bool eventWaitCopy(uint64_t e) override { return inner_->eventWaitCopy(e); }
+    bool copySync() override { return inner_->copySync(); }
+    bool computeSync() override { return inner_->computeSync(); }
+    uint64_t computeMarker() override { return inner_->computeMarker(); }
+    void * computeStream() override { return inner_->computeStream(); }
+    void * copyStream() override { return inner_->copyStream(); }
+    uint64_t bytesLive() const override { return inner_->bytesLive(); }
+    uint64_t h2dBytes() const override { return inner_->h2dBytes(); }
+    uint64_t d2hBytes() const override { return inner_->d2hBytes(); }
+    uint64_t copyOps() const override { return inner_->copyOps(); }
+    int sync_calls = 0;
+    int wait_compute_calls = 0;
+private:
+    std::unique_ptr<ICopyBackend> inner_;
+    bool gated_ = false;
+};
+
+void test_block_table_only_dirty() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    PageManager pm(makeCfg(8, 16), be);
+    pm.createTable(0);
+    // makeCfg sets page_tokens=8 (2nd arg is host_cold_pages).
+    W4_CHECK(pm.appendTokens(0, 4) == 1); // page 0 partially filled -> dirty
+    const uint64_t e1 = pm.flushBlockTableAsync(0, true);
+    W4_CHECK(e1 != 0);
+    W4_CHECK(pm.pollBlockTable(0));
+    const int32_t * d1 = pm.blockTableDevice(0);
+    W4_CHECK(d1 != nullptr);
+
+    // Still inside page 0 (tokens 4..6 -> 7 total < 8): mapping unchanged.
+    W4_CHECK(pm.appendTokens(0, 7) == 1);
+    const uint64_t e2 = pm.flushBlockTableAsync(0, /*only_dirty=*/true);
+    W4_CHECK_EQ(e2, uint64_t(0)); // skipped upload
+    W4_CHECK(pm.blockTableDevice(0) == d1); // same buffer still active
+
+    // Default call (only_dirty=false) keeps legacy always-upload contract.
+    const uint64_t e_legacy = pm.flushBlockTableAsync(0);
+    W4_CHECK(e_legacy != 0);
+    W4_CHECK(pm.pollBlockTable(0));
+
+    // Crossing into logical page 1 dirties the table again.
+    W4_CHECK(pm.appendTokens(0, 9) == 2); // 9th token enters logical page 1
+    const uint64_t e3 = pm.flushBlockTableAsync(0, true);
+    W4_CHECK(e3 != 0);
+    W4_CHECK(pm.pollBlockTable(0));
+    const auto & bt = pm.blockTableHost(0);
+    W4_CHECK(bt[0] >= 0 && bt[1] >= 0 && bt[0] != bt[1]);
+}
+
+void test_drain_copies_on_compute_stream_nonblocking() {
+    auto gate = std::make_unique<GateCountBackend>(make_mock_copy_backend());
+    GateCountBackend * g = gate.get();
+    std::shared_ptr<ICopyBackend> be(std::move(gate));
+    PageManager pm(makeCfg(4, 8), be);
+    pm.createTable(0);
+    W4_CHECK(pm.ensureTokens(0, 32) == 4);
+    // Grow one extra page to evict page 0 into host cold tier, then drain.
+    W4_CHECK(pm.ensureTokens(0, 40) == 5);
+    pm.waitCopies();
+    // Remove page 0 from residency so prefetchPlan sees a cold page.
+    // Evict until page 0 is cold (or reuse any logical page that is currently cold).
+    int cold_lp = -1;
+    for (int lp = 0; lp < 5; ++lp) {
+        if (pm.physicalPage(0, lp) < 0) { cold_lp = lp; break; }
+    }
+    if (cold_lp < 0) {
+        // Force page 0 cold by growing with pool pressure after shrinking via truncate? Use touch LRU order: touch pages 1..4 then allocate.
+        pm.touch(0, 0); // make page 0 least recently touched
+        W4_CHECK(pm.ensureTokens(0, 40) == 5);
+        pm.truncate(0, 40); // no-op ensures truncate path safe
+        W4_CHECK(pm.ensureTokens(0, 48) == 6);
+        pm.waitCopies();
+        for (int lp = 0; lp < 6; ++lp) {
+            if (pm.physicalPage(0, lp) < 0) { cold_lp = lp; break; }
+        }
+    }
+    W4_CHECK(cold_lp >= 0);
+    auto ops = pm.prefetchPlan(0, std::vector<int>{cold_lp});
+    W4_CHECK(!ops.empty() && ops[0].kind == PageCopyKind::H2D);
+    ops = pm.applyCopies(ops);
+    W4_CHECK(!ops.empty());
+
+    g->setGated(true); // simulate device DMA still in flight
+    const int sync_before = g->sync_calls;
+    const int wc_before = g->wait_compute_calls;
+    W4_CHECK(pm.drainCopiesOnComputeStream()); // must not throw / must not block host
+    W4_CHECK_EQ(g->sync_calls, sync_before); // zero host eventSync calls
+    W4_CHECK(g->wait_compute_calls > wc_before); // compute-stream wait enqueued for Loading page
+    W4_CHECK(!pm.pollCopies()); // copy still Loading while gated
+
+    g->setGated(false);
+    W4_CHECK(pm.drainCopiesOnComputeStream()); // completes and advances Loading -> Active
+    W4_CHECK(pm.pollCopies());
+    W4_CHECK(pm.physicalPage(0, cold_lp) >= 0);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -238,5 +352,7 @@ int main(int argc, char ** argv) {
     test_evict_prefetch_roundtrip();
     test_cow_rollback_and_commit();
     test_prefetch_miss_when_no_cold_tier();
+    test_block_table_only_dirty();
+    test_drain_copies_on_compute_stream_nonblocking();
     return w4test::finish("test_page_manager");
 }

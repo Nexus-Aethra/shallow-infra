@@ -463,10 +463,11 @@ void PageManager::syncBlockTableHost(PageTable & t) {
         t.bt_host[i] = (i < static_cast<int>(t.phys.size())) ? t.phys[i] : kInvalidPage;
 }
 
-uint64_t PageManager::flushBlockTableAsync(int session_id) {
+uint64_t PageManager::flushBlockTableAsync(int session_id, bool only_dirty) {
     PageTable * t = requireTable(session_id);
     if (!t) return 0;
     syncBlockTableHost(*t);
+    if (only_dirty && !t->bt_dirty) return 0;
     static const bool bt_ring_enabled = [] {
         const char * e = std::getenv("SI_W5_BT_COMPUTE_RING");
         return e && e[0] == '1';
@@ -730,6 +731,19 @@ bool PageManager::pollCopies() {
         }
     }
     return all_ready;
+}
+
+bool PageManager::drainCopiesOnComputeStream() {
+    bool ok = true;
+    for (int p = 0; p < cfg_.active_pool_pages; ++p) {
+        PhysPage & pp = phys_[p];
+        if (pp.state != PhysState::Loading || pp.event == 0) continue;
+        if (!be_->eventWaitCompute(pp.event)) ok = false;
+    }
+    // Non-blocking state-machine progress (hipEventQuery level); pages still in
+    // flight stay Loading and are already fenced on the compute stream above.
+    pollCopies();
+    return ok;
 }
 
 bool PageManager::waitCopies() {

@@ -353,6 +353,14 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
 
     if (options_.kv_pages_per_layer <= 0) {
         options_.kv_pages_per_layer = std::max(2, 2 * plan_.layout.max_logical_pages);
+        // Optional env override for per-layer KV physical pages.
+        const char * env_kv_pages = std::getenv("SI_KV_PAGES_PER_LAYER");
+        if (env_kv_pages != nullptr) {
+            char * end = nullptr;
+            const long n = std::strtol(env_kv_pages, &end, 10);
+            if (end != env_kv_pages && *end == '\0' && n > 0)
+                options_.kv_pages_per_layer = static_cast<int>(n);
+        }
     }
     // Expert slot count: 0 keeps the VramPlanBuilder automatic budget
     // (min(remaining * 45%, 8 GiB) spread over all MoE layers).  The previous
