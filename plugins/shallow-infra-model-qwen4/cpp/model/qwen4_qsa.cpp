@@ -131,11 +131,12 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         ad.output_gate = true;
         QsaDeviceState & qd = qsa_dev[(size_t)L.qsa_idx];
         // raw_cache only needs the recent kpool blocks for pooling; keep a
-        // small ring (256 rows rounded to a kpool multiple) when it is
-        // smaller than the context-sized legacy buffer.
+        // small ring (512 rows rounded to a kpool multiple, enough for a
+        // 256-token prefill chunk plus kpool in a single indexer call) when
+        // it is smaller than the context-sized legacy buffer.
         int ring_rows = 0;
-        if (kp > 0 && kp <= 256) {
-            const int rr = (256 / kp) * kp;
+        if (kp > 0 && kp <= 512) {
+            const int rr = (512 / kp) * kp;
             if (rr >= kp && rr < cap_cells) ring_rows = rr;
         }
         ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd, ring_rows);
