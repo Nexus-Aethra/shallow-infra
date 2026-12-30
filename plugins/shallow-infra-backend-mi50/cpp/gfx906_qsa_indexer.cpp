@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 using namespace qsa_dev;
 
@@ -164,7 +165,7 @@ __device__ __forceinline__ int warp_exclusive_prefix(int v, int lane) {
 // 5) Per-query top-k (radix select on order-preserving float bits) + ordered
 //    compaction + cell expansion + stats.  One block per query.
 // ---------------------------------------------------------------------------
-__global__ void idx_select_kernel(const float * __restrict__ q,
+__device__ void idx_select_ref_body(const float * __restrict__ q,
                                   const float * __restrict__ pools,
                                   float * __restrict__ scores,
                                   int32_t * __restrict__ sel_pools,
@@ -368,6 +369,266 @@ __global__ void idx_select_kernel(const float * __restrict__ q,
     }
 }
 
+__global__ void idx_select_kernel(const float * __restrict__ q,
+                                  const float * __restrict__ pools,
+                                  float * __restrict__ scores,
+                                  int32_t * __restrict__ sel_pools,
+                                  int32_t * __restrict__ pools_count,
+                                  int32_t * __restrict__ cells,
+                                  int32_t * __restrict__ cells_count,
+                                  int64_t * __restrict__ stats,
+                                  int pos0, int n_heads, int idx_dim, int kpool,
+                                  int top_k_cells, int n_pool_stride,
+                                  int pools_stride, int cells_stride,
+                                  int dense_mode, float scale,
+                                  int32_t * __restrict__ err_code) {
+    idx_select_ref_body(q, pools, scores, sel_pools, pools_count, cells,
+                        cells_count, stats, pos0, n_heads, idx_dim, kpool,
+                        top_k_cells, n_pool_stride, pools_stride, cells_stride,
+                        dense_mode, scale, err_code);
+}
+
+// ---------------------------------------------------------------------------
+// 5b) Batched prefill fast path (M > 1): LDS-tiled score reuse across
+//     BQ=8 queries x BN=256 pools, and radix select with parallel 256-bin
+//     prefix scans.  Selection semantics match the reference path.
+// ---------------------------------------------------------------------------
+__global__ void idx_score_tiled_opt_kernel(const float * __restrict__ q,
+                                           const float * __restrict__ pools,
+                                           float * __restrict__ scores,
+                                           int64_t * __restrict__ stats,
+                                           int M, int pos0, int n_heads,
+                                           int idx_dim, int kpool,
+                                           int max_n_pool, int n_pool_stride,
+                                           float scale) {
+    // One pool per lane (BN=256 pools/block), BQ=32 queries per block.
+    // Transposed LDS s_kt[d][p] gives conflict-free lane reads and broadcasts
+    // q across pools without any cross-lane shuffles.
+    constexpr int BQ = 32;
+    __shared__ float s_kt[32][257];
+    __shared__ __align__(16) float s_q[32][BQ];
+    __shared__ int s_cnt[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int m0 = static_cast<int>(blockIdx.y) * BQ;
+    const int p = static_cast<int>(blockIdx.x) * 256 + tid;
+    float sc[BQ];
+#pragma unroll
+    for (int i = 0; i < BQ; ++i) sc[i] = 0.0f;
+
+    for (int h = 0; h < n_heads; ++h) {
+        float acc[BQ];
+#pragma unroll
+        for (int i = 0; i < BQ; ++i) acc[i] = 0.0f;
+        for (int d0 = 0; d0 < idx_dim; d0 += 32) {
+            for (int idx = tid; idx < 32 * BQ; idx += 256) {
+                const int dl = idx / BQ, ql = idx % BQ;
+                const int m = m0 + ql, d = d0 + dl;
+                s_q[dl][ql] = (m < M && d < idx_dim)
+                    ? q[(static_cast<size_t>(m) * n_heads + h) * idx_dim + d] : 0.0f;
+            }
+            for (int idx = tid; idx < 256 * 32; idx += 256) {
+                const int pl = idx >> 5, dl = idx & 31;
+                const int pg = p - tid + pl, d = d0 + dl;
+                s_kt[dl][pl] = (pg < max_n_pool && d < idx_dim)
+                    ? pools[static_cast<size_t>(pg) * idx_dim + d] : 0.0f;
+            }
+            __syncthreads();
+#pragma unroll 8
+            for (int dl = 0; dl < 32; ++dl) {
+                const float kv = s_kt[dl][tid];
+#pragma unroll
+                for (int g = 0; g < BQ; g += 4) {
+                    const float4 qv = *reinterpret_cast<const float4 *>(&s_q[dl][g]);
+                    acc[g + 0] += qv.x * kv;
+                    acc[g + 1] += qv.y * kv;
+                    acc[g + 2] += qv.z * kv;
+                    acc[g + 3] += qv.w * kv;
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < BQ; ++i) sc[i] += fmaxf(acc[i], 0.0f);
+    }
+
+    int wrote = 0;
+#pragma unroll
+    for (int i = 0; i < BQ; ++i) {
+        const int m = m0 + i;
+        const int np_m = (m < M) ? ((pos0 + m + 1) / kpool) : 0;
+        if (p < np_m) {
+            scores[static_cast<size_t>(m) * n_pool_stride + p] = sc[i] * scale;
+            wrote++;
+        }
+    }
+    s_cnt[tid] = wrote;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0 && stats && s_cnt[0] > 0) {
+        atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]),
+                  static_cast<unsigned long long>(s_cnt[0]));
+    }
+}
+
+__global__ void idx_select_fast_opt_kernel(
+    const float * __restrict__ q, const float * __restrict__ pools,
+    float * __restrict__ scores, int32_t * __restrict__ sel_pools,
+    int32_t * __restrict__ pools_count, int32_t * __restrict__ cells,
+    int32_t * __restrict__ cells_count, int64_t * __restrict__ stats,
+    int pos0, int n_heads, int idx_dim, int kpool, int top_k_cells,
+    int n_pool_stride, int pools_stride, int cells_stride, int dense_mode,
+    float scale, int32_t * __restrict__ err_code) {
+    (void)q; (void)pools; (void)n_heads; (void)idx_dim; (void)scale;
+    // Padded per-half-warp histogram copies cut shared-atomic contention when
+    // scores concentrate in a few radix bins (pass 0 on non-negative scores).
+    constexpr int kHistGroups = 16;
+    constexpr int kHistStride = 257;
+    __shared__ int hist[kHistGroups][kHistStride];
+    __shared__ int scan[256], wtot[kWarps], woff[kWarps];
+    __shared__ int s_prefix, s_rank, s_eq_before, s_sel_base, s_eq_snap, s_sel_snap;
+    const int m = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & (kWarp - 1), wid = tid >> 6;
+    const int n_cells = pos0 + m + 1, n_pool = n_cells / kpool;
+    const int keep = min(n_pool, top_k_cells / kpool);
+    const bool dense = (dense_mode != 0) || (n_cells <= top_k_cells);
+    const int tail_start = n_pool * kpool;
+    const int tail = n_cells - tail_start;
+    const int total_cells = keep * kpool + tail;
+    int32_t * sel = sel_pools + static_cast<size_t>(m) * pools_stride;
+    int32_t * out = cells + static_cast<size_t>(m) * cells_stride;
+
+    if ((dense ? n_cells : total_cells) > cells_stride) {
+        if (tid == 0 && err_code) *err_code = SI_QSA_ERR_CAP;
+        return;
+    }
+    if (dense || n_pool == 0 || keep == 0) {
+        const int first = (dense || n_pool == 0) ? 0 : tail_start;
+        const int cnt = (dense || n_pool == 0) ? n_cells : tail;
+        for (int j = tid; j < cnt; j += kBlock) out[j] = first + j;
+        if (tid == 0) {
+            pools_count[m] = 0; cells_count[m] = cnt;
+            if (stats) {
+                atomicAdd(reinterpret_cast<unsigned long long *>(&stats[0]), 1ULL);
+                atomicAdd(reinterpret_cast<unsigned long long *>(&stats[2]), (unsigned long long)cnt);
+            }
+        }
+        return;
+    }
+    if (keep > pools_stride) {
+        if (tid == 0 && err_code) *err_code = SI_QSA_ERR_CAP;
+        return;
+    }
+
+    // ---- radix select: exact keep-th largest score key ----
+    const float * sm = scores + static_cast<size_t>(m) * n_pool_stride;
+    uint32_t prefix = 0;
+    int rank = keep;
+    if (tid == 0) { s_prefix = 0; s_rank = keep; }
+    __syncthreads();
+    const int hgrp = tid >> 4;  // 16 groups of 16 lanes
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int i = tid; i < kHistGroups * kHistStride; i += kBlock)
+            hist[i / kHistStride][i % kHistStride] = 0;
+        __syncthreads();
+        for (int p = tid; p < n_pool; p += kBlock) {
+            const uint32_t key = f32_to_ordered(sm[p]);
+            if (pass == 0 || (key >> (shift + 8)) == prefix)
+                atomicAdd(&hist[hgrp][(key >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        int bin_cnt = 0;
+#pragma unroll
+        for (int g = 0; g < kHistGroups; ++g) bin_cnt += hist[g][tid];
+        scan[tid] = bin_cnt;
+        __syncthreads();
+        for (int off = 1; off < kBlock; off <<= 1) {
+            const int v = tid >= off ? scan[tid - off] : 0;
+            __syncthreads();
+            scan[tid] += v;
+            __syncthreads();
+        }
+        const int pass_rank = rank;
+        const int pass_total = scan[kBlock - 1];
+        const int before = pass_total - scan[tid];
+        if (bin_cnt > 0 && before < pass_rank && pass_rank <= before + bin_cnt) {
+            s_prefix = static_cast<int>((prefix << 8) | static_cast<uint32_t>(tid));
+            s_rank = pass_rank - before;
+        }
+        __syncthreads();
+        prefix = static_cast<uint32_t>(s_prefix);
+        rank = s_rank;
+        __syncthreads();
+    }
+    const uint32_t cut = prefix;
+    const int need_eq = rank;
+
+    // ---- ordered compaction: greater-than cut first, then first need_eq
+    //      equal-cutoff pools by ascending pool index ----
+    if (tid == 0) { s_eq_before = 0; s_sel_base = 0; }
+    __syncthreads();
+    for (int base = 0; base < n_pool; base += kBlock) {
+        if (tid == 0) { s_eq_snap = s_eq_before; s_sel_snap = s_sel_base; }
+        __syncthreads();
+        const int p = base + tid;
+        uint32_t key = 0;
+        bool gt = false, eq = false;
+        if (p < n_pool) {
+            key = f32_to_ordered(sm[p]);
+            gt = key > cut;
+            eq = key == cut;
+        }
+        const int eq_flag = eq ? 1 : 0;
+        int ex = warp_exclusive_prefix(eq_flag, lane);
+        if (lane == kWarp - 1) wtot[wid] = ex + eq_flag;
+        __syncthreads();
+        if (wid == 0 && lane < kWarps) {
+            int off = 0;
+            for (int w = 0; w < kWarps; ++w) { woff[w] = off; off += wtot[w]; }
+            wtot[0] = off;
+        }
+        __syncthreads();
+        ex += woff[wid];
+        const int eq_total = wtot[0];
+        const bool selected = gt || (eq && (s_eq_snap + ex) < need_eq);
+        const int sel_flag = selected ? 1 : 0;
+        __syncthreads();  // all reads of woff/wtot done before reuse
+        int sx = warp_exclusive_prefix(sel_flag, lane);
+        if (lane == kWarp - 1) wtot[wid] = sx + sel_flag;
+        __syncthreads();
+        if (wid == 0 && lane < kWarps) {
+            int off = 0;
+            for (int w = 0; w < kWarps; ++w) { woff[w] = off; off += wtot[w]; }
+            wtot[0] = off;
+        }
+        __syncthreads();
+        sx += woff[wid];
+        const int sel_total = wtot[0];
+        if (selected) sel[s_sel_snap + sx] = p;
+        __syncthreads();
+        if (tid == 0) { s_eq_before += eq_total; s_sel_base += sel_total; }
+        __syncthreads();
+    }
+
+    // ---- expand selected pools (+ tail) into sorted unique cells ----
+    for (int j = tid; j < total_cells; j += kBlock) {
+        out[j] = j < keep * kpool ? sel[j / kpool] * kpool + j % kpool
+                                  : tail_start + j - keep * kpool;
+    }
+    if (tid == 0) {
+        pools_count[m] = keep;
+        cells_count[m] = total_cells;
+        if (stats) {
+            atomicAdd(reinterpret_cast<unsigned long long *>(&stats[0]), 1ULL);
+            atomicAdd(reinterpret_cast<unsigned long long *>(&stats[2]),
+                      static_cast<unsigned long long>(total_cells));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6) Dense cell lists 0..n_cells_m-1 (indexer off / within budget fast path).
 // ---------------------------------------------------------------------------
@@ -517,17 +778,47 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     if (cells_stride < need_cells) return SI_QSA_ERR_CAP;
 
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    dim3 score_grid(n_pool_stride, M);
-    idx_score_kernel<<<score_grid, kWarp, 0, s>>>(
-        q, pools, scores_out, stats_dev, pos0, n_heads, idx_dim, kpool,
-        n_pool_stride, scale);
+    // Grid over actual max pools, not capacity stride: p >= n_pool returns early.
+    const int max_n_pool_actual = (pos0 + M) / kpool;
+    const char * opt_env = std::getenv("SI_QSA_IDX_OPT");
+    const bool opt_enabled = !(opt_env && opt_env[0] == '0');
+    const char * tiled_env = std::getenv("SI_QSA_IDX_TILED");
+    const bool tiled_enabled = !(tiled_env && tiled_env[0] == '0');
+    const bool use_opt = opt_enabled && M > 1 && !all_dense &&
+                         max_n_pool_actual > 0 &&
+                         max_n_pool_actual <= 98304 && top_pools <= 2048;
+    // The LDS-tiled score kernel has only ceil(M/8)*ceil(n_pool/256) blocks
+    // and wins once the pool prefix is long enough (>= ~8K cells); shorter
+    // prefixes run faster on the grid-trimmed warp-per-pool kernel.
+    const bool use_tiled_score = use_opt && tiled_enabled && M >= 16 &&
+                                 max_n_pool_actual >= 2048;
+
+    if (use_tiled_score) {
+        dim3 score_grid((max_n_pool_actual + 255) / 256, (M + 31) / 32);
+        idx_score_tiled_opt_kernel<<<score_grid, kBlock, 0, s>>>(
+            q, pools, scores_out, stats_dev, M, pos0, n_heads, idx_dim, kpool,
+            max_n_pool_actual, n_pool_stride, scale);
+    } else {
+        dim3 score_grid(std::max(1, max_n_pool_actual), M);
+        idx_score_kernel<<<score_grid, kWarp, 0, s>>>(
+            q, pools, scores_out, stats_dev, pos0, n_heads, idx_dim, kpool,
+            n_pool_stride, scale);
+    }
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
 
-    idx_select_kernel<<<M, kBlock, 0, s>>>(
-        q, pools, scores_out, sel_pools_out, pools_count_out, cells_out,
-        cells_count_out, stats_dev, pos0, n_heads, idx_dim, kpool, top_k_cells,
-        n_pool_stride, pools_stride, cells_stride, dense_mode, scale, err_code_dev);
+    if (use_opt) {
+        idx_select_fast_opt_kernel<<<M, kBlock, 0, s>>>(
+            q, pools, scores_out, sel_pools_out, pools_count_out, cells_out,
+            cells_count_out, stats_dev, pos0, n_heads, idx_dim, kpool,
+            top_k_cells, n_pool_stride, pools_stride, cells_stride, dense_mode,
+            scale, err_code_dev);
+    } else {
+        idx_select_kernel<<<M, kBlock, 0, s>>>(
+            q, pools, scores_out, sel_pools_out, pools_count_out, cells_out,
+            cells_count_out, stats_dev, pos0, n_heads, idx_dim, kpool, top_k_cells,
+            n_pool_stride, pools_stride, cells_stride, dense_mode, scale, err_code_dev);
+    }
     err = hipGetLastError();
     return err == hipSuccess ? SI_QSA_OK : SI_QSA_ERR_LAUNCH - static_cast<int>(err);
 }

@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 constexpr int kFastBlock = 256;       // 4 waves of 64 lanes
@@ -231,6 +232,180 @@ __global__ void __launch_bounds__(kFastBlock) qsa_attn_split_kernel(
     }
 }
 
+// Prefill (M > 1) GQA-grouped kernel: one block handles `H` query heads that
+// share the same kv_head, so each visible cell's K/V is loaded once and reused
+// across the H heads.  Per-(m,h) cell traversal, online-softmax ordering and
+// merge order match qsa_attn_split_kernel (num_splits == 1) exactly.
+template <typename T, int DPL, int H>
+__global__ void __launch_bounds__(kFastBlock) qsa_attn_prefill_group_kernel(
+    const float * __restrict__ q,
+    const T * __restrict__ k_pool,
+    const T * __restrict__ v_pool,
+    const int32_t * __restrict__ block_table,
+    const int32_t * __restrict__ cells,
+    const int32_t * __restrict__ cells_count,
+    float * __restrict__ out,
+    int32_t * __restrict__ err_code,
+    int M, int pos0, int n_heads, int n_kv_heads, int hd,
+    int page_tokens, int page_shift, int n_phys_pages, int n_logical_pages,
+    int page_stride_elems, int cells_stride, int dense, int has_gate,
+    float scale) {
+    constexpr int HD = DPL * 64;
+    __shared__ float sm_acc[H][kFastWarps][DPL][64];
+    __shared__ float sm_m[H][kFastWarps];
+    __shared__ float sm_l[H][kFastWarps];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 63;
+    const int wid = tid >> 6;
+
+    const int group = n_heads / n_kv_heads;
+    const int ngroups = group / H;
+    const int bid = static_cast<int>(blockIdx.x);
+    const int hg = bid % ngroups;
+    const int t1 = bid / ngroups;
+    const int kvh = t1 % n_kv_heads;
+    const int m = t1 / n_kv_heads;
+    const int h0 = kvh * group + hg * H;
+
+    const int qhs = has_gate ? 2 * hd : hd;
+    const float * qbase = q + static_cast<size_t>(m) * n_heads * qhs +
+                          static_cast<size_t>(h0) * qhs;
+    float qv[H][DPL];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) {
+            qv[hh][k] = qbase[static_cast<size_t>(hh) * qhs + lane * DPL + k];
+        }
+    }
+
+    const int qpos = pos0 + m;
+    int nvis;
+    const int32_t * cm = nullptr;
+    if (dense) {
+        nvis = qpos + 1;
+    } else {
+        nvis = cells_count[m];
+        cm = cells + static_cast<size_t>(m) * cells_stride;
+    }
+
+    const int kv_dim = n_kv_heads * hd;
+    const size_t page_stride = page_stride_elems > 0
+        ? static_cast<size_t>(page_stride_elems)
+        : static_cast<size_t>(page_tokens) * static_cast<size_t>(kv_dim);
+    const int page_mask = page_tokens - 1;
+
+    float m_run[H];
+    float l_run[H];
+    float acc[H][DPL];
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+        m_run[hh] = -INFINITY;
+        l_run[hh] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) acc[hh][k] = 0.0f;
+    }
+
+    for (int idx = wid; idx < nvis; idx += kFastWarps) {
+        const int t = dense ? idx : cm[idx];
+        if (t < 0 || t > qpos) continue;
+        int lp, slot;
+        if (page_shift >= 0) {
+            lp = t >> page_shift;
+            slot = t & page_mask;
+        } else {
+            lp = t / page_tokens;
+            slot = t - lp * page_tokens;
+        }
+        if (lp >= n_logical_pages) {
+            if (tid == 0 && err_code) *err_code = SI_QSA_ATTN_ERR_TABLE;
+            continue;
+        }
+        const int phys = block_table[lp];
+        if (phys < 0 || phys >= n_phys_pages) {
+            if (tid == 0 && err_code) *err_code = SI_QSA_ATTN_ERR_TABLE;
+            continue;
+        }
+        const size_t base_idx = static_cast<size_t>(phys) * page_stride +
+                                static_cast<size_t>(slot) * kv_dim +
+                                static_cast<size_t>(kvh) * hd + lane * DPL;
+        float kv[DPL];
+        load_kv_vec<T, DPL>(k_pool + base_idx, kv);
+        float vv[DPL];
+        load_kv_vec<T, DPL>(v_pool + base_idx, vv);
+#pragma unroll
+        for (int hh = 0; hh < H; ++hh) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int k = 0; k < DPL; ++k) dot += qv[hh][k] * kv[k];
+            dot = warp_sum64(dot);
+            const float sc = dot * scale;
+            float alpha, p;
+            if (sc > m_run[hh]) {
+                alpha = expf(m_run[hh] - sc);
+                p = 1.0f;
+                m_run[hh] = sc;
+            } else {
+                alpha = 1.0f;
+                p = expf(sc - m_run[hh]);
+            }
+            l_run[hh] = l_run[hh] * alpha + p;
+#pragma unroll
+            for (int k = 0; k < DPL; ++k) {
+                acc[hh][k] = acc[hh][k] * alpha + p * vv[k];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int hh = 0; hh < H; ++hh) {
+        if (lane == 0) {
+            sm_m[hh][wid] = m_run[hh];
+            sm_l[hh][wid] = l_run[hh];
+        }
+#pragma unroll
+        for (int k = 0; k < DPL; ++k) sm_acc[hh][wid][k][lane] = acc[hh][k];
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+#pragma unroll
+        for (int hh = 0; hh < H; ++hh) {
+            float mg = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < kFastWarps; ++w) mg = fmaxf(mg, sm_m[hh][w]);
+            float * dst = out + (static_cast<size_t>(m) * n_heads + h0 + hh) * hd +
+                          lane * DPL;
+            if (mg == -INFINITY) {
+#pragma unroll
+                for (int k = 0; k < DPL; ++k) dst[k] = 0.0f;
+                continue;
+            }
+            float lg = 0.0f;
+            float o[DPL];
+#pragma unroll
+            for (int k = 0; k < DPL; ++k) o[k] = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kFastWarps; ++w) {
+                const float beta = expf(sm_m[hh][w] - mg);
+                lg += sm_l[hh][w] * beta;
+#pragma unroll
+                for (int k = 0; k < DPL; ++k) {
+                    o[k] += sm_acc[hh][w][k][lane] * beta;
+                }
+            }
+            const float * qh = qbase + static_cast<size_t>(hh) * qhs;
+#pragma unroll
+            for (int k = 0; k < DPL; ++k) {
+                float val = o[k] / lg;
+                if (has_gate) val *= qsa_dev::sigmoid_stable(qh[hd + lane * DPL + k]);
+                dst[k] = val;
+            }
+        }
+    }
+}
+
 template <int DPL>
 __global__ void __launch_bounds__(64) qsa_reduce_splits_kernel(
     const float * __restrict__ part_out, const float * __restrict__ part_ml,
@@ -283,6 +458,49 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
                       float scale, int num_splits, float * part_out, float * part_ml) {
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     if (!part_out || !part_ml) num_splits = 1;
+
+    // Batched prefill: group H query heads sharing a kv_head in one block so
+    // K/V is loaded once per cell and reused across the GQA group.  Opt-in via
+    // SI_QSA_ATTN_GROUP=2|4|8 (default off: canonical path is the validated
+    // baseline; decode M==1 and split reductions never use the grouped path).
+    const int group = n_heads / n_kv_heads;
+    int gh = 0;
+    if (M > 1 && num_splits == 1 && group >= 2) {
+        int want = 0;
+        const char * e = std::getenv("SI_QSA_ATTN_GROUP");
+        if (e && e[0]) want = std::atoi(e);
+        if ((want == 2 || want == 4 || want == 8) && group % want == 0) gh = want;
+    }
+    if (gh > 0) {
+        int page_shift = -1;
+        if (page_tokens > 0 && (page_tokens & (page_tokens - 1)) == 0) {
+            int sh = 0;
+            while ((1 << sh) < page_tokens) ++sh;
+            page_shift = sh;
+        }
+        const int grid = M * n_heads / gh;
+        if (gh == 2)
+            qsa_attn_prefill_group_kernel<T, DPL, 2><<<grid, kFastBlock, 0, s>>>(
+                q, k_pool, v_pool, block_table, cells, cells_count, out, err_code,
+                M, pos0, n_heads, n_kv_heads, hd, page_tokens, page_shift,
+                n_phys_pages, n_logical_pages, page_stride_elems, cells_stride,
+                dense, has_gate, scale);
+        else if (gh == 4)
+            qsa_attn_prefill_group_kernel<T, DPL, 4><<<grid, kFastBlock, 0, s>>>(
+                q, k_pool, v_pool, block_table, cells, cells_count, out, err_code,
+                M, pos0, n_heads, n_kv_heads, hd, page_tokens, page_shift,
+                n_phys_pages, n_logical_pages, page_stride_elems, cells_stride,
+                dense, has_gate, scale);
+        else
+            qsa_attn_prefill_group_kernel<T, DPL, 8><<<grid, kFastBlock, 0, s>>>(
+                q, k_pool, v_pool, block_table, cells, cells_count, out, err_code,
+                M, pos0, n_heads, n_kv_heads, hd, page_tokens, page_shift,
+                n_phys_pages, n_logical_pages, page_stride_elems, cells_stride,
+                dense, has_gate, scale);
+        const hipError_t err = hipGetLastError();
+        return err == hipSuccess ? SI_QSA_ATTN_OK : SI_QSA_ATTN_ERR_LAUNCH - static_cast<int>(err);
+    }
+
     const int grid = M * n_heads * num_splits;
     qsa_attn_split_kernel<T, DPL><<<grid, kFastBlock, 0, s>>>(
         q, k_pool, v_pool, block_table, cells, cells_count, out, part_out, part_ml,
