@@ -16,6 +16,11 @@ int gpu_qsa_idx_append_pool(GpuHandle * h, const QsaIdxAppendArgs & a) {
     if (a.M <= 0 || a.pos0 < 0 || a.idx_dim <= 0 || a.kpool <= 0) return QSA_ERR_ARG;
     const int rc_rope = qsa_validate_rope(a.rope_dim, a.idx_dim);
     if (rc_rope != QSA_OK) return rc_rope;
+    if (a.raw_rows > 0)
+        return si_hip_gfx906_qsa_idx_append_pool_ring(
+            stream_of(h), a.raw_new, a.raw_cache, a.pools, a.M, a.pos0,
+            a.cap_cells, a.cap_pools, a.idx_dim, a.kpool, a.norm_w,
+            a.rope_dim, a.rope_base, a.eps, a.raw_rows);
     return si_hip_gfx906_qsa_idx_append_pool(
         stream_of(h), a.raw_new, a.raw_cache, a.pools, a.M, a.pos0,
         a.cap_cells, a.cap_pools, a.idx_dim, a.kpool, a.norm_w,
@@ -73,6 +78,7 @@ int gpu_qsa_indexer_forward_projected(GpuHandle * h, const QsaIndexerForwardArgs
     QsaIdxAppendArgs ap;
     ap.raw_new = a.k_proj;
     ap.raw_cache = a.raw_cache;
+    ap.raw_rows = a.raw_rows;
     ap.pools = a.pools;
     ap.M = a.M;
     ap.pos0 = a.pos0;

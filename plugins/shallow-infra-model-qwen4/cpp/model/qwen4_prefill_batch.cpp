@@ -626,6 +626,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                     ia.k_proj = q_ik;
                     ia.q_proj = q_iq;
                     ia.raw_cache = static_cast<float *>(qd.raw_cache);
+                    ia.raw_rows = qd.raw_rows;
                     ia.pools = static_cast<float *>(w4_pools);
                     ia.cap_cells = cap_cells;
                     ia.cap_pools = cap_pools;

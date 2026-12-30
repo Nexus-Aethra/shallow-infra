@@ -44,6 +44,7 @@ struct QsaIdxAppendArgs {
     int rope_dim = 0;
     float rope_base = 0.0f;
     float eps = 1e-6f;
+    int raw_rows = 0;  // >0: ring-buffered raw_cache of raw_rows token rows
 };
 int gpu_qsa_idx_append_pool(GpuHandle * h, const QsaIdxAppendArgs & a);
 
@@ -123,6 +124,7 @@ struct QsaIndexerForwardArgs {
     float * q_prepared = nullptr;   // optional separate output; may alias q_proj
 
     float * raw_cache = nullptr;
+    int raw_rows = 0;  // >0: ring-buffered raw_cache capacity in token rows
     float * pools = nullptr;
     int cap_cells = 0;
     int cap_pools = 0;

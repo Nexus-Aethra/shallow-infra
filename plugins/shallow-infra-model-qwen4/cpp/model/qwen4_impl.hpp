@@ -312,6 +312,7 @@ bool qsa_dump_on () const ;
         void * idx_q = nullptr;
         void * attn_out = nullptr;
         void * raw_cache = nullptr;
+        int raw_rows = 0;  // >0: raw_cache ring capacity in token rows
         void * scores = nullptr;
         void * sel_pools = nullptr;
         void * pools_count = nullptr;
@@ -653,7 +654,8 @@ struct QsaTokenBoundary {
 };
 
 void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
-                                  int idx_dim, int idx_heads, QsaDeviceState & qd) ;
+                                  int idx_dim, int idx_heads, QsaDeviceState & qd,
+                                  int raw_rows = 0) ;
 void qsa_token_boundary_request (std::vector<GpuDownload> & reqs, QsaTokenBoundary & b) ;
 void qsa_token_boundary_finish (int position, const QsaTokenBoundary & b) ;
 

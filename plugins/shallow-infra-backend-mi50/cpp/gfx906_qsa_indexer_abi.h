@@ -65,6 +65,27 @@ int si_hip_gfx906_qsa_idx_append_pool(
     float rope_base,
     float eps);
 
+// Ring-buffered variant: raw_cache holds only raw_rows rows (raw_rows must be
+// a positive multiple of kpool and >= M + kpool).  Rows are written/read modulo
+// raw_rows, so the 8-byte row store never needs a context-sized allocation.
+// Validation of pos0+M <= cap_cells and pools capacity is unchanged.
+int si_hip_gfx906_qsa_idx_append_pool_ring(
+    void * stream,
+    const float * raw_new,
+    float * raw_cache,
+    float * pools,
+    int M,
+    int pos0,
+    int cap_cells,
+    int cap_pools,
+    int idx_dim,
+    int kpool,
+    const float * norm_w,
+    int rope_dim,
+    float rope_base,
+    float eps,
+    int raw_rows);
+
 // ---------------------------------------------------------------------------
 // 2) Prepare idx_q projections: per-head RMSNorm + partial RoPE.
 //

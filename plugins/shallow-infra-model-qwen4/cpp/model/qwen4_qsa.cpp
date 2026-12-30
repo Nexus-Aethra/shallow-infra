@@ -6,7 +6,8 @@ namespace si {
     bool Qwen4Engine::Impl::qsa_dump_on() const { return !qsa_dump_dir.empty() && !qsa_dump_pos.empty(); }
 
 void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int cap_cells, int cap_pools,
-                                  int idx_dim, int idx_heads, QsaDeviceState & qd) {
+                                  int idx_dim, int idx_heads, QsaDeviceState & qd,
+                                  int raw_rows) {
         if (qd.ready) return;
         const auto alloc = [&](size_t bytes) -> void * {
             void * p = gpu_alloc(gpu, bytes);
@@ -22,7 +23,9 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         qd.idx_k = alloc(static_cast<size_t>(idx_dim) * sizeof(float));
         qd.idx_q = alloc(idx_q_bytes);
         qd.attn_out = alloc(static_cast<size_t>(ad.n_heads) * ad.head_dim * sizeof(float));
-        qd.raw_cache = alloc(static_cast<size_t>(cap_cells) * idx_dim * sizeof(float));
+        const int raw_cap = raw_rows > 0 && raw_rows <= cap_cells ? raw_rows : cap_cells;
+        qd.raw_rows = raw_rows > 0 && raw_rows <= cap_cells ? raw_rows : 0;
+        qd.raw_cache = alloc(static_cast<size_t>(raw_cap) * idx_dim * sizeof(float));
         qd.scores = alloc(static_cast<size_t>(cap_pools) * sizeof(float));
         qd.sel_pools = alloc(static_cast<size_t>(cap_pools) * sizeof(int32_t));
         qd.pools_count = alloc(sizeof(int32_t));
@@ -127,7 +130,15 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         ad.rms_eps = cfg.rms_eps;
         ad.output_gate = true;
         QsaDeviceState & qd = qsa_dev[(size_t)L.qsa_idx];
-        ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd);
+        // raw_cache only needs the recent kpool blocks for pooling; keep a
+        // small ring (256 rows rounded to a kpool multiple) when it is
+        // smaller than the context-sized legacy buffer.
+        int ring_rows = 0;
+        if (kp > 0 && kp <= 256) {
+            const int rr = (256 / kp) * kp;
+            if (rr >= kp && rr < cap_cells) ring_rows = rr;
+        }
+        ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd, ring_rows);
 
         // Device-resident projections: the layer activation is uploaded ONCE,
         // and the Q/K/V (plus indexer) projections write straight into the W2
@@ -188,6 +199,7 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
             ia.k_proj = static_cast<const float *>(qd.idx_k);
             ia.q_proj = static_cast<float *>(qd.idx_q);
             ia.raw_cache = static_cast<float *>(qd.raw_cache);
+            ia.raw_rows = qd.raw_rows;
             ia.pools = static_cast<float *>(w4_pools);
             ia.cap_cells = cap_cells;
             ia.cap_pools = cap_pools;

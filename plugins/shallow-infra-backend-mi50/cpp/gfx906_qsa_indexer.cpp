@@ -30,13 +30,15 @@ constexpr int kWarps = kBlock / kWarp;
 // ---------------------------------------------------------------------------
 __global__ void idx_raw_append_kernel(const float * __restrict__ raw_new,
                                       float * __restrict__ raw_cache,
-                                      int M, int pos0, int idx_dim) {
+                                      int M, int pos0, int idx_dim,
+                                      int raw_rows) {
     const size_t total = static_cast<size_t>(M) * idx_dim;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (size_t e = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; e < total; e += stride) {
         const int i = static_cast<int>(e / static_cast<size_t>(idx_dim));
         const int d = static_cast<int>(e % static_cast<size_t>(idx_dim));
-        raw_cache[static_cast<size_t>(pos0 + i) * idx_dim + d] = raw_new[e];
+        const int row = raw_rows > 0 ? ((pos0 + i) % raw_rows) : (pos0 + i);
+        raw_cache[static_cast<size_t>(row) * idx_dim + d] = raw_new[e];
     }
 }
 
@@ -49,7 +51,8 @@ __global__ void idx_pool_blocks_kernel(float * __restrict__ raw_cache,
                                        int b_first, int n_new,
                                        int kpool, int idx_dim,
                                        const float * __restrict__ norm_w,
-                                       int rope_dim, float rope_base, float eps) {
+                                       int rope_dim, float rope_base, float eps,
+                                       int raw_rows) {
     const int local = static_cast<int>(blockIdx.x);
     if (local >= n_new) return;
     const int b = b_first + local;
@@ -58,7 +61,8 @@ __global__ void idx_pool_blocks_kernel(float * __restrict__ raw_cache,
     float * mean = smem;
     float * scratch = smem + idx_dim;
 
-    const float * src = raw_cache + static_cast<size_t>(b) * kpool * idx_dim;
+    const int src_block = raw_rows > 0 ? (b % (raw_rows / kpool)) : b;
+    const float * src = raw_cache + static_cast<size_t>(src_block) * kpool * idx_dim;
     for (int d = static_cast<int>(threadIdx.x); d < idx_dim; d += kBlock) {
         float acc = 0.0f;
         for (int r = 0; r < kpool; ++r) acc += src[static_cast<size_t>(r) * idx_dim + d];
@@ -413,7 +417,7 @@ extern "C" int si_hip_gfx906_qsa_idx_append_pool(
     const size_t elems = static_cast<size_t>(M) * idx_dim;
     int blocks = static_cast<int>((elems + kBlock - 1) / kBlock);
     blocks = std::min(blocks, 4096);
-    idx_raw_append_kernel<<<blocks, kBlock, 0, s>>>(raw_new, raw_cache, M, pos0, idx_dim);
+    idx_raw_append_kernel<<<blocks, kBlock, 0, s>>>(raw_new, raw_cache, M, pos0, idx_dim, 0);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
 
@@ -421,7 +425,47 @@ extern "C" int si_hip_gfx906_qsa_idx_append_pool(
         const size_t smem = static_cast<size_t>(idx_dim + kWarps) * sizeof(float);
         idx_pool_blocks_kernel<<<n_new, kBlock, smem, s>>>(
             raw_cache, pools, b_first, n_new, kpool, idx_dim, norm_w,
-            rope_dim, rope_base, eps);
+            rope_dim, rope_base, eps, 0);
+        err = hipGetLastError();
+        if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
+    }
+    return SI_QSA_OK;
+}
+
+extern "C" int si_hip_gfx906_qsa_idx_append_pool_ring(
+    void * stream, const float * raw_new, float * raw_cache, float * pools,
+    int M, int pos0, int cap_cells, int cap_pools, int idx_dim, int kpool,
+    const float * norm_w, int rope_dim, float rope_base, float eps,
+    int raw_rows) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!raw_new || !raw_cache || !pools || M <= 0 || pos0 < 0 || cap_cells <= 0 ||
+        cap_pools <= 0 || idx_dim <= 0 || kpool <= 0 || eps <= 0.0f ||
+        rope_base <= 0.0f)
+        return SI_QSA_ERR_ARG;
+    if (rope_dim < 0 || (rope_dim > 0 && (rope_dim & 1)) || rope_dim > idx_dim)
+        return SI_QSA_ERR_DIM;
+    if (raw_rows <= 0 || (raw_rows % kpool) != 0 || raw_rows < M + kpool)
+        return SI_QSA_ERR_DIM;
+    const int64_t end_cells = static_cast<int64_t>(pos0) + M;
+    if (end_cells > cap_cells) return SI_QSA_ERR_CAP;
+    const int n_pool_total = static_cast<int>(end_cells / kpool);
+    if (n_pool_total > cap_pools) return SI_QSA_ERR_CAP;
+    const int b_first = pos0 / kpool;
+    const int n_new = n_pool_total - b_first;
+
+    hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    const size_t elems = static_cast<size_t>(M) * idx_dim;
+    int blocks = static_cast<int>((elems + kBlock - 1) / kBlock);
+    blocks = std::min(blocks, 4096);
+    idx_raw_append_kernel<<<blocks, kBlock, 0, s>>>(
+        raw_new, raw_cache, M, pos0, idx_dim, raw_rows);
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
+    if (n_new > 0) {
+        const size_t smem = static_cast<size_t>(idx_dim + kWarps) * sizeof(float);
+        idx_pool_blocks_kernel<<<n_new, kBlock, smem, s>>>(
+            raw_cache, pools, b_first, n_new, kpool, idx_dim, norm_w,
+            rope_dim, rope_base, eps, raw_rows);
         err = hipGetLastError();
         if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
     }
