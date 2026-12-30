@@ -394,79 +394,107 @@ __global__ void idx_select_kernel(const float * __restrict__ q,
 //     residency), and radix select with parallel 256-bin prefix scans.
 //     Selection semantics match the reference path.
 // ---------------------------------------------------------------------------
-__global__ void idx_score_tiled_opt_kernel(const float * __restrict__ q,
-                                           const float * __restrict__ pools,
-                                           float * __restrict__ scores,
-                                           int64_t * __restrict__ stats,
-                                           int M, int pos0, int n_heads,
-                                           int idx_dim, int kpool,
-                                           int max_n_pool, int n_pool_stride,
-                                           float scale) {
-    // One pool per thread (BN=128 pools/block), BQ=32 queries per block.
-    // Transposed LDS s_kt[d][p] gives conflict-free lane reads and broadcasts
-    // q across pools without any cross-lane shuffles.  DCH=16 keeps LDS at
-    // ~11KB/block (vs 38KB at BN=256/DCH=32) so several blocks are resident
-    // per CU and hide LDS/global latency; the per-query d order stays
-    // 0..idx_dim-1 so scores are unchanged.
-    constexpr int BQ = 32;
+template <int NH>
+__global__ void __launch_bounds__(128) idx_score_tiled_opt_kernel(
+    const float * __restrict__ q, const float * __restrict__ pools,
+    float * __restrict__ scores, int64_t * __restrict__ stats,
+    int M, int pos0, int n_heads, int idx_dim, int kpool,
+    int max_n_pool, int n_pool_stride, float scale) {
+    // BQ=8 queries x BN=128 pools per block (128 threads, one pool/thread),
+    // DCH=16 dims/tile.  d0 outer, head inner: each pool tile is loaded from
+    // global once per d-chunk and reused across all NH heads; per-head partial
+    // dots live in registers acc[NH][BQ] (no spills) and the ReLU head sum is
+    // formed at the end.  Per-(head,query) dim accumulation runs d=0..idx_dim-1
+    // in ascending order, bitwise matching the previous tiled kernel.
+    (void)n_heads;
+    constexpr int BQ = 8;
     constexpr int BN = 128;
     constexpr int DCH = 16;
     __shared__ float s_kt[DCH][BN + 1];
-    __shared__ __align__(16) float s_q[DCH][BQ];
-    __shared__ int s_cnt[BN];
+    __shared__ __align__(16) float s_q[NH][DCH][BQ];
     const int tid = static_cast<int>(threadIdx.x);
     const int m0 = static_cast<int>(blockIdx.y) * BQ;
-    const int p = static_cast<int>(blockIdx.x) * BN + tid;
-    float sc[BQ];
+    const int p_base = static_cast<int>(blockIdx.x) * BN;
+    const int p = p_base + tid;
+    float acc[NH][BQ];
 #pragma unroll
-    for (int i = 0; i < BQ; ++i) sc[i] = 0.0f;
+    for (int h = 0; h < NH; ++h)
+#pragma unroll
+        for (int g = 0; g < BQ; ++g) acc[h][g] = 0.0f;
 
-    for (int h = 0; h < n_heads; ++h) {
-        float acc[BQ];
+    for (int d0 = 0; d0 < idx_dim; d0 += DCH) {
+        // Pool tile: 128 pools x DCH dims via float4 (4 loads/thread, coalesced).
 #pragma unroll
-        for (int i = 0; i < BQ; ++i) acc[i] = 0.0f;
-        for (int d0 = 0; d0 < idx_dim; d0 += DCH) {
-            for (int idx = tid; idx < DCH * BQ; idx += BN) {
-                const int dl = idx / BQ, ql = idx % BQ;
-                const int m = m0 + ql, d = d0 + dl;
-                s_q[dl][ql] = (m < M && d < idx_dim)
-                    ? q[(static_cast<size_t>(m) * n_heads + h) * idx_dim + d] : 0.0f;
-            }
-            for (int idx = tid; idx < DCH * BN; idx += BN) {
-                const int pl = idx / DCH, dl = idx % DCH;
-                const int pg = p - tid + pl, d = d0 + dl;
-                s_kt[dl][pl] = (pg < max_n_pool && d < idx_dim)
-                    ? pools[static_cast<size_t>(pg) * idx_dim + d] : 0.0f;
-            }
-            __syncthreads();
-#pragma unroll 8
-            for (int dl = 0; dl < DCH; ++dl) {
-                const float kv = s_kt[dl][tid];
-#pragma unroll
-                for (int g = 0; g < BQ; g += 4) {
-                    const float4 qv = *reinterpret_cast<const float4 *>(&s_q[dl][g]);
-                    acc[g + 0] += qv.x * kv;
-                    acc[g + 1] += qv.y * kv;
-                    acc[g + 2] += qv.z * kv;
-                    acc[g + 3] += qv.w * kv;
+        for (int k = 0; k < (BN * DCH) / (BN * 4); ++k) {
+            const int j = tid + k * BN;       // float4 index within the tile
+            const int pl = j >> 2;
+            const int d4 = (j & 3) << 2;
+            const int pg = p_base + pl;
+            const int d = d0 + d4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (pg < max_n_pool) {
+                if (d + 3 < idx_dim) {
+                    v = *reinterpret_cast<const float4 *>(
+                        pools + static_cast<size_t>(pg) * idx_dim + d);
+                } else if (d < idx_dim) {
+                    const float * src = pools + static_cast<size_t>(pg) * idx_dim + d;
+                    v.x = src[0];
+                    if (d + 1 < idx_dim) v.y = src[1];
+                    if (d + 2 < idx_dim) v.z = src[2];
                 }
             }
-            __syncthreads();
+            s_kt[d4 + 0][pl] = v.x;
+            s_kt[d4 + 1][pl] = v.y;
+            s_kt[d4 + 2][pl] = v.z;
+            s_kt[d4 + 3][pl] = v.w;
         }
+        // Query tile for all heads: NH*DCH*BQ floats.
 #pragma unroll
-        for (int i = 0; i < BQ; ++i) sc[i] += fmaxf(acc[i], 0.0f);
+        for (int k = 0; k < (NH * DCH * BQ) / BN; ++k) {
+            const int j = tid + k * BN;
+            const int g = j % BQ;
+            const int rem = j / BQ;
+            const int dl = rem % DCH;
+            const int h = rem / DCH;
+            const int m = m0 + g;
+            const int d = d0 + dl;
+            s_q[h][dl][g] = (m < M && d < idx_dim)
+                ? q[(static_cast<size_t>(m) * n_heads + h) * idx_dim + d] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int dl = 0; dl < DCH; ++dl) {
+            const float kv = s_kt[dl][tid];
+#pragma unroll
+            for (int h = 0; h < NH; ++h) {
+#pragma unroll
+                for (int g = 0; g < BQ; g += 4) {
+                    const float4 qv = *reinterpret_cast<const float4 *>(&s_q[h][dl][g]);
+                    acc[h][g + 0] += qv.x * kv;
+                    acc[h][g + 1] += qv.y * kv;
+                    acc[h][g + 2] += qv.z * kv;
+                    acc[h][g + 3] += qv.w * kv;
+                }
+            }
+        }
+        __syncthreads();
     }
 
     int wrote = 0;
 #pragma unroll
-    for (int i = 0; i < BQ; ++i) {
-        const int m = m0 + i;
+    for (int g = 0; g < BQ; ++g) {
+        const int m = m0 + g;
         const int np_m = (m < M) ? ((pos0 + m + 1) / kpool) : 0;
         if (p < np_m) {
-            scores[static_cast<size_t>(m) * n_pool_stride + p] = sc[i] * scale;
+            float sc = 0.0f;
+#pragma unroll
+            for (int h = 0; h < NH; ++h) sc += fmaxf(acc[h][g], 0.0f);
+            scores[static_cast<size_t>(m) * n_pool_stride + p] = sc * scale;
             wrote++;
         }
     }
+    // Keep stats identical to the reference score kernel (valid pool count).
+    __shared__ int s_cnt[BN];
     s_cnt[tid] = wrote;
     __syncthreads();
     for (int s = BN / 2; s > 0; s >>= 1) {
@@ -796,12 +824,12 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     // The LDS-tiled score kernel (BQ=32, BN=128) wins once the pool prefix is
     // long enough (>= ~8K cells); shorter prefixes run faster on the
     // grid-trimmed warp-per-pool kernel.
-    const bool use_tiled_score = use_opt && tiled_enabled && M >= 16 &&
-                                 max_n_pool_actual >= 2048;
+    const bool use_tiled_score = use_opt && tiled_enabled && n_heads == 4 &&
+                                 M >= 16 && max_n_pool_actual >= 512;
 
     if (use_tiled_score) {
-        dim3 score_grid((max_n_pool_actual + 127) / 128, (M + 31) / 32);
-        idx_score_tiled_opt_kernel<<<score_grid, 128, 0, s>>>(
+        dim3 score_grid((max_n_pool_actual + 127) / 128, (M + 7) / 8);
+        idx_score_tiled_opt_kernel<4><<<score_grid, 128, 0, s>>>(
             q, pools, scores_out, stats_dev, M, pos0, n_heads, idx_dim, kpool,
             max_n_pool_actual, n_pool_stride, scale);
     } else {
