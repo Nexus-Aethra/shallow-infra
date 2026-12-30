@@ -17,6 +17,7 @@
 #include "mi50_card_api.h"
 #include "gfx906_quant_common.h"
 #include "gfx906_matvec_q6k_opt.h"
+#include "gfx906_matvec_q8_opt.h"
 #include "gfx906_memory_abi.h"
 
 #include <hip/hip_runtime.h>
@@ -168,6 +169,9 @@ inline int launch_gemv_on(
                 return !(e && e[0] == '0');
             }();
             if (q8_fast && (cols & 31) == 0) {
+                if (si_q8_matvec_opt::try_launch(stream, wb, x, y, rows, cols, row_bytes)) {
+                    break;
+                }
                 // Pure shape-driven tile selection (no model constants):
                 if (cols <= 512) {
                     launch_q8_variant<8, 8>(stream, blocks, wb, x, y, rows, cols, row_bytes);
