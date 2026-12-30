@@ -497,7 +497,11 @@ bool EngineRuntime::initW4Infra(std::string * err) {
         PageManagerConfig pc;
         pc.page_tokens = ll->attn.page_tokens;
         pc.kv_dim = ll->attn.kv_dim();
-        pc.kv_elem_bytes = ll->attn.kv_dtype == 1 ? 2 : 4;
+        static const bool si_kv_fp16_env = []() {
+            const char * v = std::getenv("SI_KV_FP16");
+            return v && v[0] == '1';
+        }();
+        pc.kv_elem_bytes = (si_kv_fp16_env || ll->attn.kv_dtype == 1) ? 2 : 4;
         pc.max_logical_pages = plan_.layout.max_logical_pages;
         pc.active_pool_pages = plan_.kv_pages_per_layer;
         pc.host_cold_pages = plan_.kv_pages_per_layer;

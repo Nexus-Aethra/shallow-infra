@@ -62,6 +62,7 @@ struct QsaKvAppendArgs {
     // pages pass page_tokens*2*kv_dim with v_pool offset to the V half.
     int page_stride_elems = 0;
     int32_t * err_dev = nullptr;  // optional device int32
+    int kv_elem_bytes = 4;         // 4 = f32 KV pool, 2 = f16 KV pool
 };
 int gpu_qsa_kv_append(GpuHandle * h, const QsaKvAppendArgs & a);
 
@@ -97,6 +98,9 @@ struct QsaAttentionArgs {
     bool dense = false;
     bool has_gate = false;
     float scale = 0.0f;  // 0 -> 1/sqrt(head_dim)
+    int kv_elem_bytes = 4;        // 4 = f32 KV pool, 2 = f16 KV pool
+    void * part_scratch = nullptr; // per-layer split-K scratch (multi-instance safe)
+    size_t part_scratch_bytes = 0;
 };
 int gpu_qsa_attention(GpuHandle * h, const QsaAttentionArgs & a);
 

@@ -313,8 +313,9 @@ W4SplitKvView GpuChainRunner::bindSplitKv(PageManager * pm) const {
     const int page_tokens = cfg.page_tokens;
     if (pages <= 0 || kv_dim <= 0 || page_tokens <= 0) return view;
 
+    const size_t kv_elem_bytes = static_cast<size_t>(cfg.kv_elem_bytes > 0 ? cfg.kv_elem_bytes : 4);
     const size_t region_bytes =
-        static_cast<size_t>(page_tokens) * kv_dim * sizeof(float);
+        static_cast<size_t>(page_tokens) * kv_dim * kv_elem_bytes;
     const size_t page_bytes = 2 * region_bytes;
     const size_t slab_bytes = static_cast<size_t>(pages) * page_bytes;
     auto * base = static_cast<uint8_t *>(pm->poolDevicePtr());

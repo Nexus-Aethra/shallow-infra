@@ -87,7 +87,11 @@ ModelLayout buildModelLayout(const ModelSpec & spec, int max_positions_override,
         if (ls.kind == LayerKind::Attention) {
             L.is_attention = true;
             L.attn = resolved_attention(spec, ls);
-            const int elem = kvElemBytes(L.attn.kv_dtype);
+            static const bool si_kv_fp16_env = []() {
+                const char * v = std::getenv("SI_KV_FP16");
+                return v && v[0] == '1';
+            }();
+            const int elem = si_kv_fp16_env ? 2 : kvElemBytes(L.attn.kv_dtype);
             L.kv_token_bytes = 2 * L.attn.kv_dim() * elem;
             L.kv_page_bytes = static_cast<size_t>(L.attn.page_tokens) *
                               static_cast<size_t>(L.kv_token_bytes);
@@ -143,7 +147,7 @@ ModelLayout buildModelLayout(const ModelSpec & spec, int max_positions_override,
         out.mtp.n_blocks = spec.mtp.n_blocks;
         out.mtp.first_block = spec.mtp.first_block;
         out.mtp.attn = spec.attention;
-        const int elem = kvElemBytes(spec.attention.kv_dtype);
+        const int elem = kvElemBytes(0);  // MTP draft keeps private f32 KV
         const int kv_token_bytes = 2 * spec.attention.kv_dim() * elem;
         out.mtp.kv_page_bytes = static_cast<size_t>(spec.attention.page_tokens) *
                                 static_cast<size_t>(kv_token_bytes);

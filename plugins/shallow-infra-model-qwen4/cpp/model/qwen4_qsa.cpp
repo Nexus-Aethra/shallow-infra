@@ -30,6 +30,9 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         qd.cells_count = alloc(sizeof(int32_t));
         qd.stats = alloc(3 * sizeof(int64_t));
         qd.err = alloc(sizeof(int32_t));
+        qd.part_scratch_bytes = static_cast<size_t>(16) * ad.n_heads *
+                                (ad.head_dim + 4) * sizeof(float);
+        qd.part_scratch = alloc(qd.part_scratch_bytes);
         const int32_t zero_err = 0;
         if (!gpu_h2d_sync(gpu, qd.err, &zero_err, sizeof(int32_t)))
             throw std::runtime_error("QSA err reset failed");
@@ -260,6 +263,7 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         ka.n_logical_pages = max_logical;
         ka.page_stride_elems = view.page_stride_elems;
         ka.err_dev = static_cast<int32_t *>(qd.err);
+        ka.kv_elem_bytes = pm->config().kv_elem_bytes;
         if (gpu_qsa_kv_append(gpu, ka) != QSA_OK)
             throw std::runtime_error("W2 kv_append failed");
         ++chain->counters().w2_kv_append;
@@ -273,6 +277,9 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         aa.cells_count = static_cast<const int32_t *>(qd.cells_count);
         aa.out = static_cast<float *>(qd.attn_out);
         aa.err_dev = static_cast<int32_t *>(qd.err);
+        aa.kv_elem_bytes = pm->config().kv_elem_bytes;
+        aa.part_scratch = qd.part_scratch;
+        aa.part_scratch_bytes = qd.part_scratch_bytes;
         aa.M = 1;
         aa.pos0 = position;
         aa.n_heads = nq;
