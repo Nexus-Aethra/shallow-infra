@@ -16,6 +16,7 @@
 #include "gfx906_gemm_abi.h"
 #include "mi50_card_api.h"
 #include "gfx906_quant_common.h"
+#include "gfx906_matvec_q6k_opt.h"
 #include "gfx906_memory_abi.h"
 
 #include <hip/hip_runtime.h>
@@ -189,7 +190,9 @@ inline int launch_gemv_on(
             qgemv_kernel<2><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
             break;
         case 3:
-            qgemv_kernel<3><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
+            if (!si_q6k_matvec_opt::try_launch(stream, wb, x, y, rows, cols, row_bytes)) {
+                qgemv_kernel<3><<<blocks, kThreads, 0, stream>>>(wb, x, y, rows, cols, row_bytes);
+            }
             break;
         default:
             return -1003;
