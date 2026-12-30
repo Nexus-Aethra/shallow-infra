@@ -82,8 +82,28 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
         }
     }
     uint64_t batch_ev[3] = {0, 0, 0};
-    if (!be_->h2dAsyncBatch(3, batch_dst, batch_src, batch_bytes, batch_ev))
+    // Fast path for page-locked host expert arrays: enqueue the three matrix
+    // DMAs directly on the copy stream from the calling thread.  This skips the
+    // worker-pool submission barrier (~100us/load) while preserving the copy
+    // stream FIFO ordering contract with eviction compute-marker fences.
+    static const bool direct_enabled = [] {
+        const char * e = std::getenv("SI_W5_EXPERT_DIRECT_H2D");
+        return !(e && e[0] == '0');
+    }();
+    const bool direct_pinned =
+        direct_enabled && p.pin_ranges.size() >= 3 && be_->copyStream() != nullptr;
+    if (direct_pinned) {
+        for (int m = 0; m < 3; ++m) {
+            batch_ev[m] = be_->h2dAsyncOnStream(batch_dst[m], batch_src[m],
+                                                batch_bytes[m], be_->copyStream());
+            if (!batch_ev[m]) {
+                for (int j = 0; j < m; ++j) be_->eventRelease(batch_ev[j]);
+                throw std::runtime_error("ExpertCache: H2D expert upload failed");
+            }
+        }
+    } else if (!be_->h2dAsyncBatch(3, batch_dst, batch_src, batch_bytes, batch_ev)) {
         throw std::runtime_error("ExpertCache: H2D expert upload failed");
+    }
     for (int m = 0; m < 3; ++m) {
         const size_t bytes = batch_bytes[m];
         const uint64_t ev = batch_ev[m];
@@ -174,6 +194,7 @@ void ExpertCache::completeSlot(LayerPool & p, ESlot & s) {
 }
 
 size_t ExpertCache::pollPoolSlots(LayerPool & p) {
+    reapPromotedModeA(p);
     size_t completed = 0;
     for (ESlot & s : p.slots) {
         if (s.state != ExpertSlotState::Loading) continue;

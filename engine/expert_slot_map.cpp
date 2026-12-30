@@ -22,7 +22,7 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
     if (!p) return 0;
     static const bool sm_ring_enabled = [] {
         const char * e = std::getenv("SI_W5_SM_COMPUTE_RING");
-        return (e && e[0] == '1');
+        return !(e && e[0] == '0');
     }();
     if (sm_ring_enabled && modeAEnabled()) {
         const size_t raw_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
@@ -183,7 +183,11 @@ uint64_t ExpertCache::flushSlotMapIfUnchanged(int layer) {
         // was previously ordered behind its upload event (or DMA completed).
         return p->map_event[cur];
     }
-    return flushSlotMapAsync(layer);
+    const uint64_t ev = flushSlotMapAsync(layer);
+    // sm_ring uploads enqueue on the compute stream itself: FIFO already orders
+    // later kernels after the upload, so callers need no stream-wait event.
+    if (p->sm_ring_dev && p->sm_cur_idx >= 0) return 0;
+    return ev;
 }
 
 bool ExpertCache::pollSlotMap(int layer) {

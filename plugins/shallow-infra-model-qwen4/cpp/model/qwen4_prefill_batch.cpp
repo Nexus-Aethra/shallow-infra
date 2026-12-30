@@ -2,6 +2,7 @@
 #include "qwen4_prefill_prof.hpp"
 #include "qwen4_prefill_util.hpp"
 #include "qwen4_prefill_moebatch.hpp"
+#include "qwen4_prefill_modea.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -229,9 +230,11 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         return 0;
 
     auto tn = [&]() { return std::chrono::steady_clock::now(); };
-    auto t_start = tn();
+    auto t_start = tn(), hp_t = t_start;
     prefill_total_ms = 0.0;
     for (int i = 0; i < warm; ++i) forward(prompt_ids[(size_t)i]);
+    static const bool hprof = std::getenv("SI_PREFILL_HOST_PROF") != nullptr;
+    double hp_warm = std::chrono::duration<double, std::milli>(tn() - hp_t).count(); hp_t = tn();
 
     std::vector<BtRing> bt_rings;
     BatchScratch sc(gpu);
@@ -268,6 +271,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     moe_batch.init(gpu, sc, n_exp, max_moe_subs);
     MoeRunMergeState moe_merge;
     moe_merge.init(gpu, n_exp, topk, chunk_cap);
+    ModeAProbHost prob_host;
+    prob_host.init(gpu, sc, cfg.n_layer, n_exp, max_moe_subs);
     static const int merge_cfg = [] {
         const char * e = std::getenv("SI_PREFILL_MOE_RUNMERGE");
         return e ? std::atoi(e) : -1;
@@ -428,13 +433,9 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     PrefillProf prof(prof_n > 0);
     prof.bind(gpu);
     cache->setModeAPreEvictHook([&](int il, int victim, int victim_slot) {
-        (void)victim_slot;
-        if (!moe_merge.pending_uses(victim)) return;
-        { PrefillProf::AdjustScope adj(prof, 8, 7);
-          moe_merge_launch(il, moe_merge.pend_start,
-                           moe_merge.pend_end - moe_merge.pend_start); }
-        ++moe_merge.splits;
-        moe_merge.clear_pending();
+        (void)victim; (void)victim_slot;
+        moe_runmerge_evict_hook(prof, gpu, cache, il, moe_merge, b_cur, b_routed,
+                                b_tok_e, b_tok_w, hidden, topk);
     });
     ModeAPreEvictHookGuard moe_hook_guard(cache);
     int cur_pos = warm;  // chunk loop = aligned prefill grid from warm
@@ -740,6 +741,23 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             p_router.end();
             if (!mok) throw std::runtime_error("prefill batch MoE router failed");
 
+            if (prefill_prob_state.empty() ||
+                il >= static_cast<int>(prefill_prob_state.size()) ||
+                !prefill_prob_state[(size_t)il])
+                throw std::runtime_error("prefill batch prob state missing");
+            float * prob_state = prefill_prob_state[(size_t)il];
+            // Fixed 32-token pool windows preserve canonical pool trajectory.
+            const bool moe_batch_windows =
+                (m > pool_step) && max_moe_subs > 1 && moe_batch_opt_in();
+            const bool moe_merge_windows =
+                (m > pool_step) && !moe_batch_windows &&
+                (merge_cfg > 0 || (merge_cfg < 0 && chunk_cap > 32));
+            const bool host_prob_path = chunk_cap > 32;
+            int prob_n_win = 1;
+            if (host_prob_path) {
+                prob_n_win = (m + pool_step - 1) / pool_step;
+                prob_host.prepare(gpu, il, b_probs, m, pool_step, prob_state);
+            }
             // Shared expert GEMMs run on compute stream before/around grouped
             // experts on the same stream (no host blocking).
             PrefillProf::Scope p_sh(prof, 5);
@@ -753,18 +771,6 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 !gpu_moe_shared_gate_f32(gpu, b_cur, gate_inp, b_sh_sg, m, hidden))
                 throw std::runtime_error("prefill batch shared expert failed");
             p_sh.end();
-
-            if (prefill_prob_state.empty() ||
-                il >= static_cast<int>(prefill_prob_state.size()) ||
-                !prefill_prob_state[(size_t)il])
-                throw std::runtime_error("prefill batch prob state missing");
-            float * prob_state = prefill_prob_state[(size_t)il];
-            // Fixed 32-token pool windows preserve canonical pool trajectory.
-            const bool moe_batch_windows =
-                (m > pool_step) && max_moe_subs > 1 && moe_batch_opt_in();
-            const bool moe_merge_windows =
-                (m > pool_step) && !moe_batch_windows &&
-                (merge_cfg > 0 || (merge_cfg < 0 && chunk_cap > 32));
             if (moe_batch_windows) moe_batch.begin_layer();
             if (moe_merge_windows) moe_merge.reset_layer();
             for (int off = 0; off < m; off += pool_step) {
@@ -773,14 +779,21 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 const float * sub_probs = b_probs + (size_t)off * n_exp;
                 int ready_n = 0;
                 { PrefillProf::Scope p_pool(prof, 7);
-                  const float * step_arg = (sub_pos == prefill_warm) ? nullptr : prob_state;
-                  if (!cache->stepModeAPool(il, step_arg, &ready_n))
-                      throw std::runtime_error("prefill batch stepModeAPool failed");
-                  // Enqueued after the D2H of the previous aggregate (stream
-                  // FIFO) so the copied aggregate is the completed window.
-                  if (!gpu_prefill_prob_mean_update_f32(gpu, sub_probs, prob_state,
-                                                        cnt, n_exp, 0))
-                      throw std::runtime_error("prefill batch prob state update failed");
+                  if (host_prob_path) {
+                      const float * agg = prob_host.agg_for(gpu, il, off / pool_step);
+                      if (!cache->stepModeAPoolHost(il, agg, &ready_n))
+                          throw std::runtime_error("prefill batch stepModeAPool failed");
+                  } else {
+                      const float * step_arg =
+                          (sub_pos == prefill_warm) ? nullptr : prob_state;
+                      if (!cache->stepModeAPool(il, step_arg, &ready_n))
+                          throw std::runtime_error("prefill batch stepModeAPool failed");
+                      // Enqueued after the D2H of the previous aggregate (stream
+                      // FIFO) so the copied aggregate is the completed window.
+                      if (!gpu_prefill_prob_mean_update_f32(gpu, sub_probs, prob_state,
+                                                            cnt, n_exp, 0))
+                          throw std::runtime_error("prefill batch prob state update failed");
+                  }
                   const int32_t * map_dev = nullptr;
                   if (moe_batch_windows) {
                       map_dev = moe_batch.prepare_map(gpu, cache, il, off / pool_step);
@@ -800,22 +813,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 if (!moe_batch_windows) {
                     if (moe_merge_windows) {
                         moe_merge.begin_window(off, cnt);
-                        if (off + cnt < m) {
-                            const uint64_t ev = gpu_d2h_async(
-                                gpu, moe_merge.host_tok + (size_t)off * topk,
-                                b_tok_e + (size_t)off * topk,
-                                (size_t)cnt * topk * sizeof(int32_t),
-                                gpu_compute_stream(gpu));
-                            if (!ev)
-                                throw std::runtime_error("prefill batch assignment harvest failed");
-                            // Same boundary fence as canonical; the compute sync
-                            // also completes the tok_e D2H above.
-                            if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
-                                throw std::runtime_error("prefill batch pool fence failed");
-                            cache->waitModeAPrefetch(il);
-                            gpu_event_release(gpu, ev);
-                            moe_merge.harvest_window(off, cnt);
-                        }
+                        modea_promote_loading(cache, il);
                     } else {
                         { PrefillProf::Scope p_moe(prof, 8);
                           GpuMoeGroupedArgs args;
@@ -827,12 +825,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                               throw std::runtime_error("prefill batch moe_grouped failed");
                           p_moe.end(); }
                         ++chain->counters().w4_expert_launches;
-                        if (off + cnt < m) {
-                            // Match the canonical per-token sync completion at each
-                            // 32-token boundary (D2H harvest + expert H2D ready).
-                            if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
-                                throw std::runtime_error("prefill batch pool fence failed");
-                        }
+                        if (host_prob_path || off + cnt < m)
+                            modea_promote_loading(cache, il);
                     }
                 } else if (off + cnt < m) {
                     // Same boundary fence, then harvest/pin this window's
@@ -862,6 +856,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 moe_merge.clear_pending();
             }
 
+            if (host_prob_path) prob_host.finish_layer(gpu, il, prob_n_win);
             debug_rows(gpu, "moe", il, position, b_routed, m, hidden);
             debug_rows(gpu, "shared", il, position, b_sh_d, m, hidden);
             PrefillProf::Scope p_post(prof, 9);
@@ -879,15 +874,23 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         cur_pos += m;
         prefill_batch_tokens += (uint64_t)m;
         ++prefill_batch_chunks;
+        if (hprof) { double dt = std::chrono::duration<double, std::milli>(tn() - hp_t).count(); hp_t = tn();
+            std::fprintf(stderr, "[hp] chunk %llu %.2f ms\n", (unsigned long long)prefill_batch_chunks, dt); }
     }
 
+    // Flush the trailing window aggregate the canonical D2H ring would have
+    // collected on the first post-prefill step so the EMA state matches.
+    if (chunk_cap > 32) {
+        for (int il = 0; il < cfg.n_layer; ++il)
+            cache->applyModeAProbAggregate(il, prob_host.trailing_for(il));
+    }
     // Drain compute once before caller continues canonical single-token forward
     // (which does its own HC state upload / token boundary).
     if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
         throw std::runtime_error("prefill batch final sync failed");
     prefill_total_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_start).count();
-    prof.report();
+    prof.report(); if (hprof) std::fprintf(stderr, "[hp] warm %.2f total %.2f ms\n", hp_warm, prefill_total_ms);
     return cur_pos;
 }
 

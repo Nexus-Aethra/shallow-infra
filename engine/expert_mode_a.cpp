@@ -50,8 +50,38 @@ bool ExpertCache::modeAEnabled() {
     return mode_a_enabled_;
 }
 
+void ExpertCache::applyModeAProbEMA(ModeAState & m, const float * hp) {
+    const size_t n_exp = m.ema.size();
+    const float a = m.alpha;
+    if (!m.ema_seeded) {
+        std::memcpy(m.ema.data(), hp, n_exp * sizeof(float));
+        m.ema_seeded = true;
+        return;
+    }
+    for (size_t e = 0; e < n_exp; ++e)
+        m.ema[e] += a * (hp[e] - m.ema[e]);
+}
+
+void ExpertCache::applyModeAProbAggregate(int layer, const float * host_prob_agg) {
+    if (!host_prob_agg) return;
+    LayerPool * p = pool(layer);
+    if (!p) return;
+    applyModeAProbEMA(p->ma, host_prob_agg);
+}
+
 bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
                                 int * ready_count_out) {
+    return stepModeAPoolImpl(layer, probs_dev, nullptr, ready_count_out);
+}
+
+bool ExpertCache::stepModeAPoolHost(int layer, const float * host_prob_agg,
+                                    int * ready_count_out) {
+    return stepModeAPoolImpl(layer, nullptr, host_prob_agg, ready_count_out);
+}
+
+bool ExpertCache::stepModeAPoolImpl(int layer, const float * probs_dev,
+                                    const float * host_prob_agg,
+                                    int * ready_count_out) {
     LayerPool * p = pool(layer);
     if (!p || cfg_.num_experts <= 0) return false;
     if (!modeAEnabled()) return false;
@@ -98,28 +128,27 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
     // 2) Harvest completed D2H ring entries strictly in FIFO submit order
     //    (all D2H copies share the copy stream, so stream completion is FIFO).
     SiTraceSpan sp_harv("ma_harv", "mode_a");
-    for (int iter = 0; iter < ModeAState::kRingSlots; ++iter) {
-        int best = -1;
-        uint64_t bseq = UINT64_MAX;
-        for (int r = 0; r < ModeAState::kRingSlots; ++r) {
-            if (m.ring_ev[r] != 0 && m.ring_seq[r] < bseq) {
-                bseq = m.ring_seq[r];
-                best = r;
+    if (host_prob_agg != nullptr) {
+        applyModeAProbEMA(m, host_prob_agg);
+    } else {
+        for (int iter = 0; iter < ModeAState::kRingSlots; ++iter) {
+            int best = -1;
+            uint64_t bseq = UINT64_MAX;
+            for (int r = 0; r < ModeAState::kRingSlots; ++r) {
+                if (m.ring_ev[r] != 0 && m.ring_seq[r] < bseq) {
+                    bseq = m.ring_seq[r];
+                    best = r;
+                }
             }
+            if (best < 0 || !be_->eventReady(m.ring_ev[best])) break;
+            const float * hp = reinterpret_cast<const float *>(
+                static_cast<const uint8_t *>(m.d2h_pin) +
+                static_cast<size_t>(best) * prob_bytes);
+            applyModeAProbEMA(m, hp);
+            be_->eventRelease(m.ring_ev[best]);
+            m.ring_ev[best] = 0;
+            m.ring_seq[best] = 0;
         }
-        if (best < 0 || !be_->eventReady(m.ring_ev[best])) break;
-        const float * hp = reinterpret_cast<const float *>(
-            static_cast<const uint8_t *>(m.d2h_pin) +
-            static_cast<size_t>(best) * prob_bytes);
-        const float a = m.alpha;
-        for (int e = 0; e < cfg_.num_experts; ++e) {
-            if (!m.ema_seeded) m.ema[static_cast<size_t>(e)] = hp[e];
-            else m.ema[static_cast<size_t>(e)] += a * (hp[e] - m.ema[static_cast<size_t>(e)]);
-        }
-        m.ema_seeded = true;
-        be_->eventRelease(m.ring_ev[best]);
-        m.ring_ev[best] = 0;
-        m.ring_seq[best] = 0;
     }
     sp_harv.endNow();
 
@@ -205,6 +234,16 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
                 slot = vslot;
                 ESlot & vs = p->slots[static_cast<size_t>(slot)];
                 p->resident.erase(ve);
+                if (!vs.events.empty()) {
+                    // Optimistically promoted slot evicted before its H2D
+                    // event was reaped: fail-closed wait + lease completion
+                    // before the lease is deactivated/reused.
+                    for (uint64_t ev : vs.events)
+                        if (!be_->eventReady(ev) && !be_->eventSync(ev))
+                            throw std::runtime_error(
+                                "ExpertCache ModeA eviction prefetch drain failed");
+                    completeSlotLeases(vs);
+                }
                 for (uint64_t ev : vs.events) be_->eventRelease(ev);
                 vs.events.clear();
                 ++p->stats.evictions;
@@ -275,6 +314,48 @@ void ExpertCache::waitModeAPrefetch(int layer) {
         for (uint64_t ev : s.events) (void)be_->eventSync(ev);
         completeSlot(*p, s);
     }
+}
+
+void ExpertCache::promoteModeALoadingAsync(int layer) {
+    LayerPool * p = pool(layer);
+    if (!p) return;
+    for (int i = 0; i < static_cast<int>(p->slots.size()); ++i) {
+        ESlot & s = p->slots[static_cast<size_t>(i)];
+        if (s.state != ExpertSlotState::Loading || s.demand_async) continue;
+        for (uint64_t ev : s.events) {
+            if (!be_->eventWaitCompute(ev)) {
+                // Fail closed: compute depends on this H2D either way.
+                if (!be_->eventSync(ev))
+                    throw std::runtime_error(
+                        "ExpertCache: optimistic prefetch wait failed at layer " +
+                        std::to_string(p->layer));
+            }
+        }
+        s.state = ExpertSlotState::Ready;
+        p->pending_prom.push_back({i, s.generation});
+    }
+}
+
+void ExpertCache::reapPromotedModeA(LayerPool & p) {
+    if (p.pending_prom.empty()) return;
+    size_t out = 0;
+    for (size_t k = 0; k < p.pending_prom.size(); ++k) {
+        const auto pr = p.pending_prom[k];
+        ESlot & s = p.slots[static_cast<size_t>(pr.first)];
+        if (s.generation != pr.second || s.state != ExpertSlotState::Ready)
+            continue;  // evicted/reloaded: stale entry
+        bool ready = true;
+        for (uint64_t ev : s.events)
+            if (!be_->eventReady(ev)) { ready = false; break; }
+        if (!ready) {
+            p.pending_prom[out++] = pr;
+            continue;
+        }
+        completeSlotLeases(s);
+        for (uint64_t ev : s.events) be_->eventRelease(ev);
+        s.events.clear();
+    }
+    p.pending_prom.resize(out);
 }
 
 void ExpertCache::cleanupModeA(LayerPool & p) {
