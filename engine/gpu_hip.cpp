@@ -225,6 +225,8 @@ void gpu_destroy(GpuHandle * h) {
     h->moe_assign_scratch_cap = 0;
     h->moe_sort_scratch = nullptr;
     h->moe_sort_scratch_cap = 0;
+    h->moe_q_scratch = nullptr;
+    h->moe_q_scratch_cap = 0;
 
     for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
     h->events.clear();
@@ -747,6 +749,53 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     }
     a.scratch = h->moe_scratch;
     a.scratch_bytes = h->moe_scratch_cap;
+
+    // Opt-in V4q sdot4 path: allocate/reuse the int8 activation-quantization
+    // scratch only when SI_MOE_V4Q=1 so the default path is untouched.
+    static const bool moe_v4q = [] {
+        const char * e = std::getenv("SI_MOE_V4Q");
+        return e && e[0] == '1';
+    }();
+    if (moe_v4q && (args.hidden % 16) == 0 && (args.ff % 16) == 0) {
+        auto align256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+        const size_t ntok = static_cast<size_t>(args.n_tokens);
+        const size_t nassign = ntok * static_cast<size_t>(args.top_k);
+        const size_t cols_x = static_cast<size_t>(args.hidden);
+        const size_t cols_h = static_cast<size_t>(args.ff);
+        const size_t bx = ntok * cols_x;
+        const size_t mx = ntok * (cols_x / 16u);
+        const size_t bh = nassign * cols_h;
+        const size_t mh = nassign * (cols_h / 16u);
+        const size_t ox_lo = align256(bx);
+        const size_t ox_s = align256(ox_lo + 2u * bx);
+        const size_t ox_sum = align256(ox_s + mx * sizeof(float));
+        const size_t oh = align256(ox_sum + mx * sizeof(int32_t));
+        const size_t oh_lo = align256(oh + bh);
+        const size_t oh_s = align256(oh_lo + 2u * bh);
+        const size_t oh_sum = align256(oh_s + mh * sizeof(float));
+        const size_t need_q = align256(oh_sum + mh * sizeof(int32_t));
+        if (need_q > h->moe_q_scratch_cap) {
+            if (h->moe_q_scratch) {
+                if (!gpu_compute_sync(h)) return false;
+                gpu_free(h, h->moe_q_scratch, h->moe_q_scratch_cap);
+                h->moe_q_scratch = nullptr;
+                h->moe_q_scratch_cap = 0;
+            }
+            void * qp = gpu_alloc(h, need_q);
+            if (!qp) return false;
+            h->moe_q_scratch = qp;
+            h->moe_q_scratch_cap = need_q;
+        }
+        uint8_t * qb = static_cast<uint8_t *>(h->moe_q_scratch);
+        a.q_x = reinterpret_cast<int8_t *>(qb);
+        a.q_x_lo = reinterpret_cast<int8_t *>(qb + ox_lo);
+        a.q_x_scale = reinterpret_cast<float *>(qb + ox_s);
+        a.q_x_sum = reinterpret_cast<int32_t *>(qb + ox_sum);
+        a.q_h = reinterpret_cast<int8_t *>(qb + oh);
+        a.q_h_lo = reinterpret_cast<int8_t *>(qb + oh_lo);
+        a.q_h_scale = reinterpret_cast<float *>(qb + oh_s);
+        a.q_h_sum = reinterpret_cast<int32_t *>(qb + oh_sum);
+    }
 
     // Deterministic combine (default on): each assignment writes its own
     // weighted down slice, then a fixed-order reduce overwrites out.  Opt out
