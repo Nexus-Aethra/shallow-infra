@@ -295,7 +295,7 @@ void MtpGpuState::release() {
     if (g && qd.ready) {
         void * qs[] = {qd.q, qd.k, qd.v, qd.idx_k, qd.idx_q, qd.attn_out, qd.raw_cache,
                        qd.scores, qd.sel_pools, qd.pools_count, qd.cells, qd.cells_count,
-                       qd.stats, qd.err};
+                       qd.stats, qd.err, qd.part_scratch};
         for (void * p : qs)
             if (p) gpu_free(g, p, 0);
         qd = Qwen4Engine::Impl::QsaDeviceState{};

@@ -32,19 +32,43 @@ __device__ inline float warp_sum64(float v) {
 }
 
 template <typename T, int DPL>
-__device__ inline void load_kv4(const T * __restrict__ base, float * v) {
-    if constexpr (sizeof(T) == 4) {
-        float4 f;
-        __builtin_memcpy(&f, base, sizeof(float4));
-        v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+__device__ inline void load_kv_vec(const T * __restrict__ base, float * v) {
+    if constexpr (DPL == 1) {
+        if constexpr (sizeof(T) == 4) {
+            __builtin_memcpy(&v[0], base, sizeof(float));
+        } else {
+            __half h;
+            __builtin_memcpy(&h, base, sizeof(__half));
+            v[0] = __half2float(h);
+        }
+    } else if constexpr (DPL == 2) {
+        if constexpr (sizeof(T) == 4) {
+            float2 f;
+            __builtin_memcpy(&f, base, sizeof(float2));
+            v[0] = f.x; v[1] = f.y;
+        } else {
+            uint32_t u;
+            __builtin_memcpy(&u, base, sizeof(uint32_t));
+            __half2 h2;
+            __builtin_memcpy(&h2, &u, sizeof(__half2));
+            const float2 f = __half22float2(h2);
+            v[0] = f.x; v[1] = f.y;
+        }
     } else {
-        uint2 u;
-        __builtin_memcpy(&u, base, sizeof(uint2));
-        __half2 h0 = *reinterpret_cast<const __half2 *>(&u.x);
-        __half2 h1 = *reinterpret_cast<const __half2 *>(&u.y);
-        float2 f0 = __half22float2(h0);
-        float2 f1 = __half22float2(h1);
-        v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+        if constexpr (sizeof(T) == 4) {
+            float4 f;
+            __builtin_memcpy(&f, base, sizeof(float4));
+            v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+        } else {
+            uint2 u;
+            __builtin_memcpy(&u, base, sizeof(uint2));
+            __half2 h0, h1;
+            __builtin_memcpy(&h0, &u.x, sizeof(__half2));
+            __builtin_memcpy(&h1, &u.y, sizeof(__half2));
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+        }
     }
 }
 
@@ -84,6 +108,7 @@ __global__ void __launch_bounds__(kFastBlock) qsa_attn_split_kernel(
     const float * qh = q + static_cast<size_t>(m) * n_heads * qhs +
                        static_cast<size_t>(h) * qhs;
     for (int d = tid; d < HD; d += kFastBlock) sq[d] = qh[d];
+    __syncthreads();
 
     const int qpos = pos0 + m;
     int nvis;
@@ -130,7 +155,7 @@ __global__ void __launch_bounds__(kFastBlock) qsa_attn_split_kernel(
                                 static_cast<size_t>(slot) * kv_dim +
                                 static_cast<size_t>(kvh) * hd + lane * DPL;
         float kv[DPL];
-        load_kv4<T, DPL>(k_pool + base_idx, kv);
+        load_kv_vec<T, DPL>(k_pool + base_idx, kv);
         float dot = 0.0f;
 #pragma unroll
         for (int k = 0; k < DPL; ++k) dot += sq[lane * DPL + k] * kv[k];
@@ -143,7 +168,7 @@ __global__ void __launch_bounds__(kFastBlock) qsa_attn_split_kernel(
         l_run = l_run * alpha + p;
 
         float vv[DPL];
-        load_kv4<T, DPL>(v_pool + base_idx, vv);
+        load_kv_vec<T, DPL>(v_pool + base_idx, vv);
 #pragma unroll
         for (int k = 0; k < DPL; ++k) acc[k] = acc[k] * alpha + p * vv[k];
         m_run = m_new;
@@ -290,6 +315,9 @@ static int run_fast(void * stream, const float * q, const T * k_pool, const T * 
     if (!dense && (!cells || !cells_count || cells_stride <= 0)) return SI_QSA_ATTN_ERR_DIM;
     if (dense) cells_stride = 0;
     if (hd != 64 && hd != 128 && hd != 256) return SI_QSA_ATTN_ERR_DIM;
+    const int kv_dim = n_kv_heads * hd;
+    const int pstride = page_stride_elems > 0 ? page_stride_elems : page_tokens * kv_dim;
+    if ((kv_dim % 4) != 0 || (pstride % 4) != 0) return SI_QSA_ATTN_ERR_DIM;
 
     const int nvis_max = dense ? (pos0 + 1) : std::min(pos0 + 1, page_tokens * n_logical_pages);
     int num_splits = 1;

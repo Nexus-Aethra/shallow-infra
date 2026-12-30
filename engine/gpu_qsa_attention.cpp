@@ -104,7 +104,10 @@ int gpu_qsa_attention(GpuHandle * h, const QsaAttentionArgs & a) {
         const char * e = std::getenv("SI_QSA_FAST");
         return e && e[0] == '0';
     }();
-    const bool shape_ok = (a.head_dim == 64 || a.head_dim == 128 || a.head_dim == 256);
+    const int kv_dim = a.n_kv_heads * a.head_dim;
+    const int pstride = a.page_stride_elems > 0 ? a.page_stride_elems : a.page_tokens * kv_dim;
+    const bool shape_ok = (a.head_dim == 64 || a.head_dim == 128 || a.head_dim == 256) &&
+                          (kv_dim % 4 == 0) && (pstride % 4 == 0);
     if (a.kv_elem_bytes == 2) {
         if (!fast_off && shape_ok) {
             return si_hip_gfx906_qsa_attn_fast_fp16(
