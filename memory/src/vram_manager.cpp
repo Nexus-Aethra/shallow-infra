@@ -146,18 +146,21 @@ struct VramManager::Impl {
         initialized = false;
     }
 
-    void retire_locked(LeaseRec & rec, bool has_fence, uint64_t fence_event) {
+    bool retire_locked(LeaseRec & rec, bool has_fence, uint64_t fence_event) {
+        // Allocate the index node BEFORE mutating any lease or pool state so an
+        // OOM failure leaves the lease fully intact (strong exception safety).
+        try { dead_ids.insert(rec.info.id); } catch (...) { return false; }
         Pool & p = pools[rec.info.pool_index];
         rec.live = false;
         rec.has_fence = has_fence;
         rec.fence_event = fence_event;
         rec.has_pending = false;
         pending_ids.erase(rec.info.id);
-        dead_ids.insert(rec.info.id);
         rec.pinned = false;
         rec.info.state = ResidencyState::Evicting;
         p.retired_bytes += rec.info.bytes;
         if (p.live_leases > 0) --p.live_leases;
+        return true;
     }
 
     // Actually free the underlying slot/range once a retired lease is reaped.
@@ -300,6 +303,8 @@ bool VramManager::init(const BudgetPlan & plan, IMemoryBackend * backend, std::s
         impl_->pools.push_back(std::move(p));
     }
     impl_->leases.clear();
+    impl_->pending_ids.clear();
+    impl_->dead_ids.clear();
     impl_->next_lease_id = 1;
     impl_->generation_counter = 0;
     impl_->alloc_calls = 0;
@@ -484,8 +489,8 @@ bool VramManager::release(uint64_t lease_id) {
         --rec.refcount;
         return false;
     }
+    if (!impl_->retire_locked(rec, false, 0)) return false;
     rec.refcount = 0;
-    impl_->retire_locked(rec, false, 0);
     return true;
 }
 
@@ -500,8 +505,8 @@ bool VramManager::release_after(uint64_t lease_id, uint64_t fence_event) {
         --rec.refcount;
         return false;
     }
+    if (!impl_->retire_locked(rec, true, fence_event)) return false;
     rec.refcount = 0;
-    impl_->retire_locked(rec, true, fence_event);
     return true;
 }
 
@@ -613,9 +618,9 @@ bool VramManager::begin_load(uint64_t lease_id, uint64_t dma_event) {
     ResidencyState st = rec.info.state;
     if (st != ResidencyState::Ready && st != ResidencyState::Reserved) return false;
     if (rec.has_pending) return false;
+    try { impl_->pending_ids.insert(rec.info.id); } catch (...) { return false; }
     rec.info.state = ResidencyState::Loading;
     rec.has_pending = true;
-    impl_->pending_ids.insert(rec.info.id);
     rec.pending_event = dma_event;
     rec.pending_target = ResidencyState::Ready;
     return true;
@@ -628,9 +633,9 @@ bool VramManager::begin_spill(uint64_t lease_id, uint64_t dma_event) {
     if (rec.pinned) return false;                                      // PINNED cannot be evicted
     if (rec.info.state != ResidencyState::Ready) return false;         // ACTIVE must be deactivated first
     if (rec.has_pending) return false;
+    try { impl_->pending_ids.insert(rec.info.id); } catch (...) { return false; }
     rec.info.state = ResidencyState::Spilling;
     rec.has_pending = true;
-    impl_->pending_ids.insert(rec.info.id);
     rec.pending_event = dma_event;
     rec.pending_target = ResidencyState::Ready;
     return true;
@@ -639,13 +644,18 @@ bool VramManager::begin_spill(uint64_t lease_id, uint64_t dma_event) {
 size_t VramManager::poll_transitions(const std::function<bool(uint64_t)> & event_ready) {
     if (!impl_->initialized || impl_->pending_ids.empty()) return 0;
     std::vector<uint64_t> done;
-    done.reserve(impl_->pending_ids.size());
-    for (uint64_t id : impl_->pending_ids) {
-        auto it = impl_->leases.find(id);
-        if (it == impl_->leases.end() || !it->second.live || !it->second.has_pending) continue;
-        const LeaseRec & rec = it->second;
-        const bool ready = (!event_ready) || (rec.pending_event == 0) || event_ready(rec.pending_event);
-        if (ready) done.push_back(id);
+    try {
+        done.reserve(impl_->pending_ids.size());
+        for (uint64_t id : impl_->pending_ids) {
+            auto it = impl_->leases.find(id);
+            if (it == impl_->leases.end() || !it->second.live || !it->second.has_pending) continue;
+            const LeaseRec & rec = it->second;
+            const bool ready = (!event_ready) || (rec.pending_event == 0) || event_ready(rec.pending_event);
+            if (ready) done.push_back(id);
+        }
+    } catch (...) {
+        // Preserve non-throwing poll contract: no lease state touched yet.
+        return 0;
     }
     for (uint64_t id : done) {
         auto it = impl_->leases.find(id);
@@ -697,9 +707,9 @@ bool VramManager::rollback_speculative(uint64_t lease_id, uint64_t fence_event) 
     if (it == impl_->leases.end() || !it->second.live) return false;
     LeaseRec & rec = it->second;
     if (rec.pinned || rec.refcount > 1) return false;
+    if (!impl_->retire_locked(rec, fence_event != 0, fence_event)) return false;
     rec.info.dirty = false;           // tentative dirty pages are discarded, never written back
     rec.refcount = 0;
-    impl_->retire_locked(rec, fence_event != 0, fence_event);
     return true;
 }
 
