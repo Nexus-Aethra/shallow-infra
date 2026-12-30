@@ -257,8 +257,12 @@ extern "C" int si_hip_gfx906_qsa_attn_qk_preprocess(
     }
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int rows = M * (n_heads + n_kv_heads);
-    const size_t smem = kWarps * sizeof(float);
-    qk_preprocess_kernel<<<rows, kBlock, smem, s>>>(
+    // One row is only head_dim (<=256) elements; a 256-thread block covers a
+    // row without 3/4 of a 1024-thread block idling and cuts sync cost.
+    constexpr int kPreBlock = 256;
+    constexpr int kPreWarps = kPreBlock / 64;
+    const size_t smem = kPreWarps * sizeof(float);
+    qk_preprocess_kernel<<<rows, kPreBlock, smem, s>>>(
         q, k, q_norm_w, k_norm_w, M, pos0, n_heads, n_kv_heads, head_dim,
         has_gate, rope_dim, rope_base, eps);
     const hipError_t err = hipGetLastError();
