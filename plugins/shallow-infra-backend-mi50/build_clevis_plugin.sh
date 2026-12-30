@@ -17,6 +17,7 @@ if [[ -f "$P0_ENV" ]]; then
   source "$P0_ENV"
 fi
 REPO="$(cd "$ROOT/../.." && pwd)"
+source "$REPO/scripts/parallel_build_lib.sh"
 export HIPCC="${HIPCC:-hipcc}"
 
 CLEVIS_CLI="${CLEVIS_CLI:-}"
@@ -34,7 +35,18 @@ if [[ -n "$CLEVIS_CLI" && -x "$CLEVIS_CLI" ]]; then
 else
   echo "note: no Clevis CLI found; using checked-in generated header" >&2
 fi
-g++ -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
+HIPFLAGS=(-O3 -std=c++17 -fPIC -fvisibility=default --offload-arch=gfx906
+  -I"$ROOT/cpp" -I"$REPO/memory/include" -I"$REPO/engine")
+JOBS="$(si_parallel_jobs)"
+OBJS=("$TMP_OBJ/entry.o")
+CMDS=()
+add_job() {
+  local target="$1"; shift
+  local qcmd
+  printf -v qcmd '%q ' "$@"
+  CMDS+=("$qcmd")
+}
+add_job "$TMP_OBJ/entry.o" g++ -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
   -I"$ROOT/generated/cpp" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
 
 shopt -s nullglob
@@ -42,10 +54,15 @@ SRCS=("$ROOT"/cpp/gfx906_*.cpp)
 if [[ ${#SRCS[@]} -eq 0 ]]; then
   echo "no gfx906 sources found" >&2; exit 1
 fi
-"$HIPCC" -O3 -std=c++17 -fPIC -fvisibility=default --offload-arch=gfx906 \
-  -I"$ROOT/cpp" -I"$REPO/memory/include" -I"$REPO/engine" \
+for src in "${SRCS[@]}"; do
+  obj="$TMP_OBJ/$(basename "${src%.cpp}").o"
+  add_job "$obj" "$HIPCC" "${HIPFLAGS[@]}" -c "$src" -o "$obj"
+  OBJS+=("$obj")
+done
+si_parallel_run "$JOBS" "$TMP_OBJ/logs" CMDS
+"$HIPCC" "${HIPFLAGS[@]}" \
   -shared -o "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" \
-  "$TMP_OBJ/entry.o" "${SRCS[@]}" \
+  "${OBJS[@]}" \
   -Wl,--wrap=hipLaunchKernel -Wl,--wrap=hipMemcpyAsync -Wl,--wrap=hipMemsetAsync
 ls -lh "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so"
 # Gate: backend must not embed memory implementation or create VramManager.

@@ -8,6 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ROOT/../.." && pwd)"
+source "$REPO/scripts/parallel_build_lib.sh"
 OUT_DIR="${1:-$ROOT/build/clevis-plugin}"
 mkdir -p "$OUT_DIR"
 P0_ENV="${SHALLOW_P0_ENV:-/home/wpp/shallow-infra-p0/env.sh}"
@@ -45,14 +46,24 @@ trap 'rm -rf "$TMP_OBJ"' EXIT
 CXXFLAGS=(-O3 -std=c++17 -fPIC -fvisibility=hidden -Wall -Wextra
   -Wno-unused-parameter -I"$ROOT/generated/cpp" -I"$ROOT/cpp"
   -I"$ROOT/cpp/model" -I"$REPO/engine" -I"$MEM_INC" -I"$KERNEL_INC")
-g++ "${CXXFLAGS[@]}" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
-OBJS=("$TMP_OBJ/entry.o")
+JOBS="$(si_parallel_jobs)"
+OBJS=()
+CMDS=()
+add_job() {
+  local target="$1"; shift
+  local qcmd
+  printf -v qcmd '%q ' "$@"
+  CMDS+=("$qcmd")
+}
+add_job "$TMP_OBJ/entry.o" g++ "${CXXFLAGS[@]}" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
+OBJS+=("$TMP_OBJ/entry.o")
 for src in "$ROOT/cpp/model_qwen4.cpp" "$ROOT"/cpp/model/*.cpp; do
   base="$(basename "${src%.cpp}")"
   obj="$TMP_OBJ/${base}.o"
-  g++ "${CXXFLAGS[@]}" -fopenmp -c "$src" -o "$obj"
+  add_job "$obj" g++ "${CXXFLAGS[@]}" -fopenmp -c "$src" -o "$obj"
   OBJS+=("$obj")
 done
+si_parallel_run "$JOBS" "$TMP_OBJ/logs" CMDS
 g++ -shared -O3 -fopenmp -o "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so" \
   "${OBJS[@]}" -Wl,--no-as-needed -L"$ENGINE_CORE_DIR" -lshallow_infra_engine_core \
   -Wl,-rpath,"$ENGINE_CORE_DIR"
