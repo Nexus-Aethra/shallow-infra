@@ -1,6 +1,7 @@
 // W4 PredictorBridge core: SPSC probs ring, async D2H submission, sidecar
 // consumer loop, double-buffered prediction slots and stats.  File/mock
 // sources live in predictor_sources.cpp.
+#include "timeline_trace_c.h"
 #include "predictor_bridge.hpp"
 
 #include "quant.hpp"
@@ -373,8 +374,9 @@ void PredictorBridge::runOnce() {
 }
 
 void PredictorBridge::consumerLoop() {
+    si_timeline_name_thread("CPU expert predictor");
     while (!stop_requested_.load(std::memory_order_acquire)) {
-        runOnce();
+        { SiTraceSpan sp("predictor_step", "predictor"); runOnce(); }
         const int us = cfg_.consumer_poll_us > 0 ? cfg_.consumer_poll_us : 1000;
         std::this_thread::sleep_for(std::chrono::microseconds(us));
     }

@@ -12,6 +12,8 @@
 #include "../../shallow-infra-model-qwen4/cpp/model_qwen4_api.h"
 #include "../../shallow-infra-backend-mi50/cpp/mi50_card_api.h"
 #include "engine_runtime.hpp"
+#include "timeline_trace_c.h"
+#include "gpu.hpp"
 #include "gguf.hpp"
 
 #include <algorithm>
@@ -361,10 +363,77 @@ class EngineHandler final : public clevis::plugin::Plugin {
     if (method == "nexus_map_attach") return json_bytes(nexus_attach_json(text));
     if (method == "nexus_map_detach") return json_bytes(nexus_detach_json());
     if (method == "upload_complete") return json_bytes(upload_complete_json(text));
+    if (method == "timeline_trace") return json_bytes(timeline_trace_json(text));
     throw rpc_fail("NOT_FOUND", "unknown engine method: " + method);
   }
 
  private:
+  std::string timeline_trace_json(const std::string & payload) {
+    auto jbool = [&](const char * key, bool def) -> bool {
+      if (!json_has(payload, key)) return def;
+      return json_bool(payload, key, def);
+    };
+    auto jstr = [&](const char * key, const std::string & def) -> std::string {
+      const std::string needle = std::string("\"") + key + "\"";
+      size_t p = payload.find(needle);
+      if (p == std::string::npos) return def;
+      p = payload.find(':', p + needle.size());
+      if (p == std::string::npos) return def;
+      p = payload.find('"', p + 1);
+      if (p == std::string::npos) return def;
+      std::string out;
+      for (size_t i = p + 1; i < payload.size(); ++i) {
+        char c = payload[i];
+        if (c == '\\' && i + 1 < payload.size()) {
+          char n = payload[++i];
+          if (n == 'n') out.push_back('\n');
+          else out.push_back(n);
+        } else if (c == '"') {
+          return out;
+        } else {
+          out.push_back(c);
+        }
+      }
+      return def;
+    };
+    auto jesc = [](const std::string & in) -> std::string {
+      std::string out;
+      for (char c : in) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+        else if (c == '\n') out += "\\n";
+        else if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+      }
+      return out;
+    };
+    const bool enable = jbool("enable", false);
+    const bool start = jbool("start", false);
+    const std::string path = jstr("path", "/tmp/shallow_infra_timeline.json");
+    if (runtime_ && runtime_->gpu()) {
+      si_timeline_register_stream(gpu_compute_stream(runtime_->gpu()), "GPU compute_stream");
+      si_timeline_register_stream(gpu_copy_stream(runtime_->gpu()), "GPU copy_stream");
+    }
+    int rc = 0;
+    if (!enable && !start) {
+      si_timeline_stop();
+    } else if (start) {
+      const long long tok = std::max(0LL, json_int(payload, "tokens", 12));
+      const int gk = json_int(payload, "gpu_kernels", 1) ? 1 : 0;
+      const int gc = json_int(payload, "gpu_copies", 1) ? 1 : 0;
+      rc = si_timeline_start(path.c_str(), static_cast<int>(tok), gk, gc);
+    } else {
+      const long long spos = std::max(0LL, json_int(payload, "start_pos", 0));
+      const long long tok = std::max(0LL, json_int(payload, "tokens", 12));
+      const int gk = json_int(payload, "gpu_kernels", 1) ? 1 : 0;
+      const int gc = json_int(payload, "gpu_copies", 1) ? 1 : 0;
+      rc = si_timeline_arm(path.c_str(), static_cast<int>(spos),
+                           static_cast<int>(tok), gk, gc);
+    }
+    return std::string("{\"ok\":") + (rc == 0 ? "true" : "false") +
+           ",\"rc\":" + std::to_string(rc) +
+           ",\"enabled\":" + (si_timeline_is_enabled() ? "true" : "false") +
+           ",\"path\":\"" + jesc(path) + "\"}";
+  }
+
   static std::vector<uint8_t> json_bytes(const std::string & s) {
     return std::vector<uint8_t>(s.begin(), s.end());
   }

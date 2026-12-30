@@ -1,3 +1,5 @@
+#include "timeline_trace_c.h"
+#include "gpu.hpp"
 #include "qwen4_impl.hpp"
 
 #include <cstdlib>
@@ -51,6 +53,15 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
 
     const std::vector<float> & Qwen4Engine::Impl::forward(int token_id) {
         const auto t0 = std::chrono::steady_clock::now();
+        static thread_local bool tl_reg = false;
+        if (!tl_reg) {
+            si_timeline_name_thread("CPU forward main");
+            si_timeline_register_stream(gpu_compute_stream(gpu), "GPU compute_stream");
+            si_timeline_register_stream(gpu_copy_stream(gpu), "GPU copy_stream");
+            tl_reg = true;
+        }
+        si_timeline_token_tick(pos);
+        SiTraceSpan tl_tok("forward", "token", pos);
         // QSA now supports long context via block indexer sparse selection;
         // SI_QSA_DENSE=1 forces the full dense cell list (debug/reference).
         begin_token_experts();
@@ -76,11 +87,12 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         }
         if (dev_act) hc_res_upload(res);
         std::vector<float> ple_emb;
-        compute_ple_emb(token_id, ple_emb);
+        { SiTraceSpan sp("preamble_ple", "token"); compute_ple_emb(token_id, ple_emb); }
 
         cur_.resize((size_t)cfg.hidden);
         std::vector<float> inject;
         for (int il = 0; il < cfg.n_layer; ++il) {
+            SiTraceSpan tl_layer("layer", "layer", il);
             const LayerW & L = layers[(size_t)il];
             if (il == cfg.ple_layer) {
                 const auto tp = std::chrono::steady_clock::now();
@@ -97,19 +109,26 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
 
             auto tp = std::chrono::steady_clock::now();
             const float * cur_dev = nullptr;
-            if (dev_act) {
-                cur_dev = hc_mix_launch(res, L.hc_attn, /*res_device=*/true);
-            } else {
-                hc_mix(res, L.hc_attn, inject, "attn", il);
-                cur_ = mixed_;
+            {
+                SiTraceSpan sp("hc_mix", "attn", il);
+                if (dev_act) {
+                    cur_dev = hc_mix_launch(res, L.hc_attn, /*res_device=*/true);
+                } else {
+                    hc_mix(res, L.hc_attn, inject, "attn", il);
+                    cur_ = mixed_;
+                }
             }
             perf_hc_mix_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
             float * block_dev = nullptr;
-            std::vector<float> block = L.recr
-                ? gdn_forward(L, il, cur_dev, dev_act ? &block_dev : nullptr)
-                : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il, cur_dev,
-                              dev_act ? &block_dev : nullptr);
+            std::vector<float> block;
+            {
+                SiTraceSpan sp(L.recr ? "gdn" : "qsa", L.recr ? "gdn" : "qsa", il);
+                block = L.recr
+                    ? gdn_forward(L, il, cur_dev, dev_act ? &block_dev : nullptr)
+                    : qsa_forward(L, qsa_states[(size_t)L.qsa_idx], pos, il, cur_dev,
+                                  dev_act ? &block_dev : nullptr);
+            }
             if (L.recr) perf_gdn_ms += perf_ms(tp);
             else perf_qsa_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
@@ -133,13 +152,16 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             perf_hc_mix_ms += perf_ms(tp);
             tp = std::chrono::steady_clock::now();
             float * ffn_dev = nullptr;
-            if (dev_act) {
-                block = moe_forward(L, il, cur_dev, &ffn_dev,
-                                    /*defer_end_step=*/true);
-                hc_combine_device(nullptr, ffn_dev);
-            } else {
-                block = moe_forward(L, il);
-                hc_combine(res, block, inject);
+            {
+                SiTraceSpan sp("moe_fwd", "moe", il);
+                if (dev_act) {
+                    block = moe_forward(L, il, cur_dev, &ffn_dev,
+                                        /*defer_end_step=*/true);
+                    hc_combine_device(nullptr, ffn_dev);
+                } else {
+                    block = moe_forward(L, il);
+                    hc_combine(res, block, inject);
+                }
             }
             perf_hc_combine_ms += perf_ms(tp);
         }
@@ -162,13 +184,15 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             // lm_head device-to-device.  The single TOKEN-boundary download
             // brings logits home AND refreshes the final wide residual for the
             // MTP trunk_res_hist (folded into the same sync, no extra barrier).
-            const float * mixed_dev = hc_mix_launch(res, head, /*res_device=*/true);
             float * logits_dev = chain->resident(kSlotHeadLogits,
                                                  static_cast<size_t>(output_weight->rows()));
-            const bool ok_mm = mixed_dev && logits_dev &&
+            const float * mixed_dev = nullptr;
+            bool ok_mm = false;
+            { SiTraceSpan sp("head_lm", "head"); mixed_dev = hc_mix_launch(res, head, /*res_device=*/true);
+              ok_mm = mixed_dev && logits_dev &&
                 chain->matvecDev(device_tensor(*output_weight), output_weight->type,
                                   output_weight->rows(), output_weight->ne0(),
-                                  mixed_dev, logits_dev);
+                                  mixed_dev, logits_dev); }
             if (!ok_mm)
                 throw std::runtime_error("W7 device head lm_head matvec failed");
             float * res_dev = chain->resident(kSlotHcRes, res.size());
@@ -221,7 +245,8 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
                     }
                 }
             }
-            bool ok_dl = chain->downloadSync(reqs.data(), (int)reqs.size(), GPU_SYNC_TOKEN_BOUNDARY);
+            bool ok_dl;
+            { SiTraceSpan sp("head_downloadSync", "sync"); ok_dl = chain->downloadSync(reqs.data(), (int)reqs.size(), GPU_SYNC_TOKEN_BOUNDARY); }
             if (ok_dl && !dl_orig_dst.empty()) {
                 for (size_t i = 0; i < reqs.size(); ++i)
                     std::memcpy(dl_orig_dst[i], reqs[i].host, reqs[i].bytes);

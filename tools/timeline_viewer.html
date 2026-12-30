@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Shallow Infra 时间轴观测查看器</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.4 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: #0f141c; color: #dbe4f0; overflow: hidden; }
+  #bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 12px; background: #171e2b; border-bottom: 1px solid #283248; }
+  #bar b { font-size: 14px; color: #f2f6fc; margin-right: 6px; }
+  button, select, input[type=text] { background: #232d40; color: #e7eef8; border: 1px solid #384868; border-radius: 5px; padding: 4px 9px; font-size: 12px; cursor: pointer; }
+  button:hover { background: #2d3a52; }
+  input[type=text] { width: 210px; cursor: text; }
+  label { user-select: none; display: flex; align-items: center; gap: 4px; }
+  #stat { color: #9fb1cc; font-size: 12px; }
+  #wrap { display: flex; position: absolute; top: 45px; bottom: 0; left: 0; right: 0; overflow: hidden; }
+  #leftBox { width: 260px; flex: none; overflow: hidden; border-right: 1px solid #2c3850; background: #141a25; position: relative; }
+  #rightBox { flex: 1; position: relative; overflow: hidden; cursor: grab; }
+  #rightBox.drag { cursor: grabbing; }
+  #leftInner, #rightInner { position: absolute; left: 0; top: 0; }
+  #vScroll { position: absolute; top: 0; bottom: 0; right: 0; width: 12px; opacity: 0; pointer-events: none; }
+  #vbar { position: absolute; right: 2px; top: 0; width: 8px; background: #3a4966; border-radius: 4px; z-index: 5; }
+  #tip { position: fixed; pointer-events: none; display: none; z-index: 99; max-width: 480px; background: rgba(20, 27, 40, 0.96); border: 1px solid #4d6084; border-radius: 6px; padding: 8px 10px; color: #eef4ff; box-shadow: 0 6px 20px rgba(0,0,0,.45); white-space: pre-line; font-size: 12px; }
+  #drop { position: fixed; inset: 0; background: rgba(15,20,28,0.85); display: none; align-items: center; justify-content: center; font-size: 20px; color: #8fd3ff; z-index: 50; border: 3px dashed #4aa3e8; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <b>Shallow Infra Timeline</b>
+  <label class="fileBtn"><button onclick="document.getElementById('fileIn').click()">打开 trace JSON</button></label>
+  <input id="fileIn" type="file" accept=".json" style="display:none">
+  <button id="btnZoomIn">放大</button>
+  <button id="btnZoomOut">缩小</button>
+  <button id="btnFit">适应全图</button>
+  <label>Flow 箭头
+    <select id="flowMode">
+      <option value="hover" selected>仅悬停/选中关联</option>
+      <option value="all">全部显示</option>
+      <option value="off">关闭</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="nestToggle" checked> 嵌套子行</label>
+  <input id="filterIn" type="text" placeholder="过滤/高亮 span 名（如 moe / qsa）">
+  <span id="stat">拖拽 JSON 文件到窗口即可加载</span>
+</div>
+<div id="wrap">
+  <div id="leftBox"><div id="leftInner"><canvas id="leftCanvas"></canvas></div></div>
+  <div id="rightBox"><div id="rightInner"><canvas id="rightCanvas"></canvas></div><div id="vbar"></div></div>
+</div>
+<div id="tip"></div>
+<div id="drop">松开鼠标加载 trace JSON</div>
+
+<script>
+(function() {
+  const leftCanvas = document.getElementById('leftCanvas');
+  const rightCanvas = document.getElementById('rightCanvas');
+  const lctx = leftCanvas.getContext('2d');
+  const rctx = rightCanvas.getContext('2d');
+  const leftBox = document.getElementById('leftBox');
+  const rightBox = document.getElementById('rightBox');
+  const tip = document.getElementById('tip');
+  const vbar = document.getElementById('vbar');
+
+  const PALETTE = {
+    token: '#6c7ae0', layer: '#3d7be0', attn: '#2fa3a8', gdn: '#34a56f', qsa: '#2c9fd8',
+    moe: '#e07f3c', mode_a: '#d99a2b', head: '#9b59d0', sync: '#d94862', cpu: '#5b7ca8',
+    gpu_kernel: '#2bb673', gpu_copy: '#d8b536', gpu_memset: '#7a8799', predictor: '#b45ce0',
+    flow: '#9bb4ff'
+  };
+  const HASH_COLORS = ['#4f8cc9','#52b788','#c084fc','#f59e0b','#fb7185','#38bdf8','#a3e635','#e879f9'];
+  function colorFor(cat) {
+    if (PALETTE[cat]) return PALETTE[cat];
+    let h = 0; for (let i=0;i<(cat||'').length;i++) h = (h*31 + cat.charCodeAt(i))|0;
+    return HASH_COLORS[Math.abs(h) % HASH_COLORS.length];
+  }
+
+  let flowPairsRaw = [];
+  let tracks = [];       // {pid, tid, label, items:[], rows, height, y}
+  let itemsAll = [];     // layout items {ev, track, depth, row, x0, x1, parentName}
+  let flowPairs = [];    // {s: ev, f: ev, sItem, fItem}
+  let minTs = 0, maxTs = 1;
+  let viewStart = 0, viewEnd = 1;
+  let scrollY = 0, totalH = 0;
+  let hoverItem = null, selItem = null;
+  const LABEL_W = 260, PAD_L = 8;
+
+  function loadTrace(raw) {
+    const evs = Array.isArray(raw) ? raw : (raw.traceEvents || []);
+    const procNames = {}, threadNames = {}, tracksMap = new Map(), flowTmp = new Map();
+    let lo = Infinity, hi = -Infinity;
+    for (const e of evs) {
+      if (e.ph === 'M') {
+        if (e.name === 'process_name') procNames[e.pid] = (e.args && e.args.name) || ('pid ' + e.pid);
+        if (e.name === 'thread_name') threadNames[e.pid + ':' + e.tid] = (e.args && e.args.name) || ('tid ' + e.tid);
+        continue;
+      }
+
+      if (e.ph !== 'X') continue;
+      const t = Number(e.ts), d = Math.max(0, Number(e.dur) || 0);
+      if (!isFinite(t)) continue;
+      lo = Math.min(lo, t); hi = Math.max(hi, t + d);
+      const key = e.pid + ':' + e.tid;
+      let tr = tracksMap.get(key);
+      if (!tr) {
+        tr = { pid: e.pid, tid: e.tid, label: (threadNames[key] || (e.pid === 2 ? 'GPU stream ' + e.tid : 'CPU thread ' + e.tid)), evs: [] };
+        tracksMap.set(key, tr);
+      }
+      tr.evs.push(e);
+    }
+    void flowTmp;
+    flowPairsRaw = [];
+    const fs = new Map();
+    for (const e of evs) {
+      if (e.ph === 's') fs.set(e.id, e);
+    }
+    for (const e of evs) {
+      if (e.ph === 'f' && fs.has(e.id)) flowPairsRaw.push({ s: fs.get(e.id), f: e });
+    }
+
+    tracks = Array.from(tracksMap.values()).sort((a,b) => (a.pid - b.pid) || (a.tid - b.tid));
+    itemsAll = [];
+    let y = 0;
+    const ROW_H = 22, GAP = 10, GROUP_GAP = 14;
+    for (const tr of tracks) {
+      const sorted = tr.evs.slice().sort((a,b) => a.ts - b.ts || (b.dur||0) - (a.dur||0));
+      // Nesting depth stack + lane assignment without overlap
+      const lanes = []; // last end time per lane row
+      const stack = [];
+      tr.layout = [];
+      const useNest = document.getElementById('nestToggle').checked;
+      for (const e of sorted) {
+        const s = Number(e.ts), en = s + Math.max(0, Number(e.dur)||0);
+        let depth = 0, parentName = '';
+        if (useNest) {
+          while (stack.length && s >= stack[stack.length - 1].en - 1e-6) stack.pop();
+          depth = stack.length;
+          if (stack.length) parentName = stack[stack.length - 1].ev.name;
+          stack.push({ en, ev: e });
+        }
+        // Find first non-conflicting row at or below containment depth
+        let row = depth;
+        while (row < lanes.length && lanes[row] > s + 1e-6) row++;
+        if (row >= lanes.length) { for (let k=lanes.length;k<=row;k++) lanes.push(en); }
+        lanes[row] = en;
+        // Keep later deeper nested items placed below their parent row
+        const it = { ev: e, track: tr, row, startMs: s / 1000, durMs: (Number(e.dur)||0)/1000, parentName, y0: 0, h: ROW_H - 3 };
+        tr.layout.push(it);
+      }
+      // Compact rows so gaps stay small but ordering preserved
+      const nRows = Math.max(1, lanes.length);
+      tr.y = y;
+      tr.rows = nRows;
+      tr.height = nRows * ROW_H + 20;
+      for (const it of tr.layout) {
+        it.y0 = tr.y + 4 + it.row * ROW_H;
+      }
+      y += tr.height + (tr.pid === 2 && tracks.some(t=>t.pid===1) && tr === tracks.find(t=>t.pid===2) ? GROUP_GAP : 0);
+      itemsAll.push(...tr.layout);
+    }
+    totalH = Math.max(y + 40, 200);
+    minTs = isFinite(lo) ? lo : 0;
+    maxTs = isFinite(hi) && hi > lo ? hi : (lo + 1);
+    // Extend view bounds slightly to include flow starts outside span bounds
+    for (const e of evs) if (e.ph === 's' || e.ph === 'f') { minTs = Math.min(minTs, Number(e.ts)); maxTs = Math.max(maxTs, Number(e.ts)); }
+    fitView();
+
+    // Pre-resolve flow endpoints to representative items on their tracks (binary search).
+    const byKey = new Map();
+    for (const tr of tracks) byKey.set(tr.pid + ':' + tr.tid, tr.layout.slice().sort((a,b)=>a.ev.ts-b.ev.ts));
+    function nearestItem(pid, tid, ts) {
+      const arr = byKey.get(pid + ':' + tid);
+      if (!arr || !arr.length) return null;
+      let lo = 0, hi = arr.length - 1;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid].ev.ts < ts) lo = mid + 1; else hi = mid; }
+      let best = arr[lo];
+      if (lo > 0 && Math.abs(arr[lo-1].ev.ts - ts) < Math.abs(arr[lo].ev.ts - ts)) best = arr[lo - 1];
+      return best;
+    }
+    flowPairs = [];
+    for (const fp of flowPairsRaw) {
+      const it0 = nearestItem(fp.s.pid, fp.s.tid, Number(fp.s.ts));
+      const it1 = nearestItem(fp.f.pid, fp.f.tid, Number(fp.f.ts));
+      if (it0 && it1) flowPairs.push({ it0, it1, ts0: Number(fp.s.ts), ts1: Number(fp.f.ts) });
+    }
+    document.getElementById('stat').textContent =
+      'spans=' + itemsAll.length + ' tracks=' + tracks.length + ' flows=' + flowPairs.length +
+      ' 窗口=' + ((maxTs - minTs)/1000).toFixed(2) + ' ms（滚轮缩放 / 拖拽平移 / 点击选中）';
+    draw();
+  }
+
+
+
+  function fitView() {
+    viewStart = minTs - (maxTs - minTs) * 0.01;
+    viewEnd = maxTs + (maxTs - minTs) * 0.01;
+    scrollY = 0;
+    draw();
+  }
+  function zoomBy(factor) {
+    const mid = (viewStart + viewEnd) / 2;
+    const half = (viewEnd - viewStart) / 2 * factor;
+    viewStart = mid - half; viewEnd = mid + half;
+    draw();
+  }
+
+  function xOf(ts) {
+    const w = rightBox.clientWidth - PAD_L * 2;
+    return PAD_L + (ts - viewStart) / (viewEnd - viewStart) * w;
+  }
+  function tsOf(x) {
+    const w = rightBox.clientWidth - PAD_L * 2;
+    return viewStart + (x - PAD_L) / w * (viewEnd - viewStart);
+  }
+
+  function draw() {
+    const dpr = window.devicePixelRatio || 1;
+    const lw = leftBox.clientWidth, rw = rightBox.clientWidth, vh = rightBox.clientHeight;
+    leftCanvas.width = lw * dpr; leftCanvas.height = vh * dpr;
+    leftCanvas.style.width = lw + 'px'; leftCanvas.style.height = vh + 'px';
+    rightCanvas.width = rw * dpr; rightCanvas.height = vh * dpr;
+    rightCanvas.style.width = rw + 'px'; rightCanvas.style.height = vh + 'px';
+    lctx.setTransform(dpr,0,0,dpr,0,0); rctx.setTransform(dpr,0,0,dpr,0,0);
+    lctx.clearRect(0,0,lw,vh); rctx.clearRect(0,0,rw,vh);
+
+    // Time ruler (top 26px)
+    const topOff = 26 - scrollY * 0; // ruler fixed at top visually below
+    rctx.fillStyle = '#192131'; rctx.fillRect(0, 0, rw, 26);
+    rctx.fillStyle = '#8fa3c4'; rctx.font = '11px sans-serif';
+    const spanUs = viewEnd - viewStart;
+    const stepRaw = spanUs / Math.max(4, rw / 120);
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, stepRaw))));
+    const norm = stepRaw / mag;
+    const step = (norm < 2 ? 2 : norm < 5 ? 5 : 10) * mag;
+    const firstT = Math.ceil(viewStart / step) * step;
+    for (let t = firstT; t <= viewEnd; t += step) {
+      const x = xOf(t);
+      rctx.strokeStyle = '#2c3952'; rctx.beginPath(); rctx.moveTo(x, 0); rctx.lineTo(x, 26); rctx.stroke();
+      rctx.fillText((t / 1000).toFixed(2) + ' ms', x + 3, 16);
+    }
+
+    lctx.save(); lctx.translate(0, -scrollY);
+    rctx.save(); rctx.translate(0, -scrollY);
+    // Horizontal bands & track headers
+    for (const tr of tracks) {
+      const isGpu = tr.pid === 2;
+      rctx.fillStyle = isGpu ? 'rgba(32,52,44,0.35)' : 'rgba(38,46,68,0.28)';
+      rctx.fillRect(0, tr.y, rw, tr.height);
+      lctx.fillStyle = isGpu ? '#13251e' : '#182030';
+      lctx.fillRect(0, tr.y, lw, tr.height);
+      lctx.fillStyle = isGpu ? '#7de0b4' : '#9dc2ff';
+      lctx.font = 'bold 12px sans-serif';
+      lctx.fillText(tr.label.slice(0, 30), 10, tr.y + 16);
+      lctx.fillStyle = '#7586a3'; lctx.font = '11px sans-serif';
+      lctx.fillText((isGpu ? 'GPU · pid=' : 'CPU · pid=') + tr.pid + ' tid=' + tr.tid + ' · 子行=' + tr.rows, 10, tr.y + 32);
+      rctx.strokeStyle = '#263248'; rctx.beginPath(); rctx.moveTo(0, tr.y); rctx.lineTo(rw, tr.y); rctx.stroke();
+    }
+
+    // Flow arrows (draw under spans, filtered by mode)
+    const fm = document.getElementById('flowMode').value;
+    if (fm !== 'off') {
+      const focus = hoverItem || selItem;
+      rctx.lineWidth = 1.1;
+      let drawn = 0;
+      for (const fp of flowPairs) {
+        if (fp.ts0 < viewStart - (viewEnd-viewStart) || fp.ts1 > viewEnd + (viewEnd-viewStart)) continue;
+        const it0 = fp.it0, it1 = fp.it1;
+        const related = focus && (it0 === focus || it1 === focus ||
+          (it0.track === focus.track && Math.abs(Number(it0.ev.ts) - Number(focus.ev.ts)) < 1000));
+        if (fm === 'hover' && !related) continue;
+        const x0 = xOf(fp.ts0), y0 = it0.y0 + 10, x1 = xOf(fp.ts1), y1 = it1.y0 + 10;
+        rctx.strokeStyle = related ? 'rgba(255, 205, 90, 0.95)' : 'rgba(130, 175, 255, 0.5)';
+        rctx.lineWidth = related ? 1.8 : 1;
+        rctx.beginPath(); rctx.moveTo(x0, y0);
+        const dx = Math.max(12, (x1 - x0) * 0.35);
+        rctx.bezierCurveTo(x0 + dx, y0, x1 - dx, y1, x1, y1);
+        rctx.stroke();
+        rctx.fillStyle = rctx.strokeStyle;
+        rctx.beginPath(); rctx.arc(x1, y1, 2.5, 0, Math.PI*2); rctx.fill();
+        if (++drawn > 1500 && fm === 'all') break;
+      }
+    }
+
+    const q = document.getElementById('filterIn').value.trim().toLowerCase();
+    for (const it of itemsAll) {
+      const e = it.ev;
+      const dur = Math.max(0.5, Number(e.dur)||0);
+      const x0 = xOf(Number(e.ts));
+      const x1 = xOf(Number(e.ts) + dur);
+      if (x1 < 0 || x0 > rw) continue;
+      if (it.y0 - scrollY > vh + 30 || it.y0 + it.h - scrollY < -30) continue;
+      const w = Math.max(1.2, x1 - x0);
+      const base = colorFor(e.cat || '');
+      const match = !q || String(e.name).toLowerCase().includes(q);
+      rctx.globalAlpha = match ? 1 : 0.25;
+      rctx.fillStyle = base;
+      rctx.fillRect(x0, it.y0, w, it.h);
+      if (it === selItem || it === hoverItem) {
+        rctx.strokeStyle = '#ffffff'; rctx.lineWidth = 1.6; rctx.strokeRect(x0, it.y0, w, it.h);
+      } else {
+        rctx.strokeStyle = 'rgba(0,0,0,0.35)'; rctx.lineWidth = 0.6; rctx.strokeRect(x0, it.y0, w, it.h);
+      }
+      if (w > 34) {
+        rctx.fillStyle = '#0d131d'; rctx.font = '11px sans-serif';
+        const label = String(e.name) + (e.args && typeof e.args.arg === 'number' && (e.name === 'layer' || e.name === 'forward') ? '[' + e.args.arg + ']' : '');
+        rctx.save(); rctx.beginPath(); rctx.rect(x0 + 2, it.y0, w - 4, it.h); rctx.clip();
+        rctx.fillText(label, x0 + 4, it.y0 + 14);
+        rctx.restore();
+      }
+      rctx.globalAlpha = 1;
+    }
+    lctx.restore(); rctx.restore();
+
+    // Vertical scrollbar thumb
+    const trackH = rightBox.clientHeight;
+    const ratio = trackH / Math.max(trackH, totalH);
+    const thumbH = Math.max(24, trackH * ratio);
+    const maxScroll = Math.max(1, totalH - trackH);
+    const ty = (scrollY / maxScroll) * (trackH - thumbH);
+    vbar.style.height = thumbH + 'px';
+    vbar.style.top = ty + 'px';
+    vbar.style.display = totalH > trackH ? 'block' : 'none';
+  }
+
+  function hitTest(mx, my) {
+    const t = tsOf(mx), y = my + scrollY;
+    let best = null;
+    for (const it of itemsAll) {
+      if (it.ev.tid === undefined) continue;
+      const s = Number(it.ev.ts), en = s + Math.max(0.5, Number(it.ev.dur)||0);
+      if (t >= s && t <= en && y >= it.y0 && y <= it.y0 + it.h) {
+        // Prefer innermost (largest row / shortest duration)
+        if (!best || it.row > best.row || (it.row === best.row && (en-s) < (Number(best.ev.dur)||0))) best = it;
+      }
+    }
+    return best;
+  }
+
+  let drag = null;
+  rightBox.addEventListener('mousedown', e => {
+    drag = { x: e.clientX, y: e.clientY, vs: viewStart, sy: scrollY, moved: false };
+    rightBox.classList.add('drag');
+  });
+  let lastMouseX = 0, lastMouseY = 0;
+  window.addEventListener('mousemove', e => {
+    lastMouseX = e.clientX; lastMouseY = e.clientY;
+    if (drag) {
+      const dx = e.clientX - drag.x;
+      if (Math.abs(dx) > 3) drag.moved = true;
+      const per = (viewEnd - viewStart) / rightBox.clientWidth;
+      viewStart = drag.vs - dx * per; viewEnd = viewStart + (viewEnd - viewStart);
+      // recompute span explicitly
+      const dy = e.clientY - drag.y;
+      scrollY = Math.max(0, Math.min(Math.max(0, totalH - rightBox.clientHeight), drag.sy - dy));
+      draw();
+      return;
+    }
+    const r = rightBox.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    if (mx < 0 || mx > r.width || my < 0 || my > r.height) { tip.style.display = 'none'; return; }
+    const it = hitTest(mx, my);
+    if (it !== hoverItem) { hoverItem = it; draw(); }
+    if (it) {
+      const e = it.ev;
+      tip.style.display = 'block';
+      tip.style.left = Math.min(window.innerWidth - 490, (lastMouseX || mx + 260) + 14) + 'px';
+      tip.style.top = Math.min(window.innerHeight - 150, (lastMouseY || my + 60) + 12) + 'px';
+      tip.textContent = e.name + (it.parentName ? '\n父级: ' + it.parentName : '') +
+        '\n轨道: ' + it.track.label +
+        '\n起始: ' + ((Number(e.ts) - minTs)/1000).toFixed(3) + ' ms（相对窗口）' +
+        '\n时长: ' + it.durMs.toFixed(4) + ' ms' +
+        (e.args ? '\n参数: ' + JSON.stringify(e.args) : '');
+    } else tip.style.display = 'none';
+  });
+  window.addEventListener('mouseup', e => {
+    if (drag && !drag.moved) {
+      const r = rightBox.getBoundingClientRect();
+      selItem = hitTest(e.clientX - r.left, e.clientY - r.top);
+      draw();
+    }
+    drag = null;
+    rightBox.classList.remove('drag');
+  });
+  rightBox.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      const r = rightBox.getBoundingClientRect();
+      const anchor = tsOf(e.clientX - r.left);
+      const factor = e.deltaY < 0 ? 0.8 : 1.25;
+      const s = (anchor - viewStart) * factor, en = (viewEnd - anchor) * factor;
+      viewStart = anchor - s; viewEnd = anchor + en; draw(); return;
+    }
+    // Plain wheel = vertical track scroll; Ctrl/Meta+wheel = horizontal time zoom
+    const ns = scrollY + e.deltaY;
+    const maxS = Math.max(0, totalH - rightBox.clientHeight);
+    if (ns >= 0 && ns <= maxS && maxS > 0) { scrollY = ns; draw(); return; }
+    if (maxS <= 0) {
+      const r = rightBox.getBoundingClientRect();
+      const anchor = tsOf(e.clientX - r.left);
+      const factor = e.deltaY < 0 ? 0.85 : 1.18;
+      const s = (anchor - viewStart) * factor, en = (viewEnd - anchor) * factor;
+      viewStart = anchor - s; viewEnd = anchor + en;
+    }
+    draw();
+    const r = rightBox.getBoundingClientRect();
+    const anchor = tsOf(e.clientX - r.left);
+    const factor = e.deltaY < 0 ? 0.8 : 1.25;
+    const s = (anchor - viewStart) * factor, en = (viewEnd - anchor) * factor;
+    if (en + s < 10 || en + s > (maxTs - minTs) * 50) return;
+    viewStart = anchor - s; viewEnd = anchor + en;
+    draw();
+  }, { passive: false });
+
+  document.getElementById('btnFit').onclick = fitView;
+  document.getElementById('btnZoomIn').onclick = () => zoomBy(0.5);
+  document.getElementById('btnZoomOut').onclick = () => zoomBy(2.0);
+  document.getElementById('flowMode').onchange = draw;
+  document.getElementById('nestToggle').onchange = () => { if (lastRaw) loadTrace(lastRaw); };
+  document.getElementById('filterIn').oninput = draw;
+
+  let lastRaw = null;
+  function parseAndLoad(text) {
+    const raw = JSON.parse(text);
+    lastRaw = raw;
+    flowPairsRaw = [];
+    loadTrace(raw);
+  }
+  document.getElementById('fileIn').onchange = e => {
+    const f = e.target.files[0]; if (!f) return;
+    f.text().then(parseAndLoad);
+  };
+  window.addEventListener('dragover', e => { e.preventDefault(); document.getElementById('drop').style.display = 'flex'; });
+  window.addEventListener('dragleave', e => { if (e.clientX <= 0 || e.clientY <= 0) document.getElementById('drop').style.display = 'none'; });
+  window.addEventListener('drop', e => {
+    e.preventDefault(); document.getElementById('drop').style.display = 'none';
+    const f = e.dataTransfer.files[0]; if (f) f.text().then(parseAndLoad);
+  });
+  window.addEventListener('resize', draw);
+
+  window.SITimeline = {
+    loadTrace: (raw) => { lastRaw = raw; loadTrace(raw); },
+    fitView,
+    zoomBy,
+    zoomTo: (sUs, eUs) => { viewStart = sUs; viewEnd = eUs; draw(); },
+    setScroll: (y) => { scrollY = Math.max(0, y); draw(); },
+    stats: () => ({ tracks: tracks.length, items: itemsAll.length, flowPairs: flowPairs.length,
+      viewStart, viewEnd, totalH, minTs, maxTs,
+      firstTracks: tracks.slice(0, 5).map(t => ({ label: t.label, pid: t.pid, y: t.y, rows: t.rows, evs: t.evs.length })) })
+  };
+
+  // Optional embedded trace (window.EMBEDDED_TRACE injected by packager)
+  function loadEmbeddedIfNeeded() {
+    if (window.EMBEDDED_TRACE && itemsAll.length === 0) {
+      lastRaw = window.EMBEDDED_TRACE;
+      loadTrace(lastRaw);
+    }
+  }
+  loadEmbeddedIfNeeded();
+  window.addEventListener('load', loadEmbeddedIfNeeded);
+})();
+</script>
+</body>
+</html>

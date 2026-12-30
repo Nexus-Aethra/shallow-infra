@@ -1,3 +1,4 @@
+#include "timeline_trace_c.h"
 #include "qwen4_impl.hpp"
 #include "gpu.hpp"
 #include "gpu_moe_ops.hpp"
@@ -258,11 +259,12 @@ namespace si {
             throw std::runtime_error("Mode A router scratch allocation failed");
         const Tensor & rw = *L.moe.router;
         auto tp = std::chrono::steady_clock::now();
-        if (!gpu_moe_router_f32(gpu, x_dev, device_tensor(rw),
+        { SiTraceSpan sp("moe_router", "moe");
+          if (!gpu_moe_router_f32(gpu, x_dev, device_tensor(rw),
                                 static_cast<int>(rw.type), 1, cfg.hidden, n_exp,
                                 logits, probs, ids, weights, topk,
                                 6.103515625e-5f, true))
-            throw std::runtime_error("Mode A router failed");
+            throw std::runtime_error("Mode A router failed"); }
         perf_moe_route_ms +=
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tp).count();
@@ -273,10 +275,12 @@ namespace si {
         if (!sh_tmp || !gpu_fill_zero_f32(gpu, sh_tmp, hidden))
             throw std::runtime_error("Mode A shared overlap buffer init failed");
         float * sh_keep = nullptr;
-        (void)run_w3_shared_expert(L, sh_tmp, x_dev, true, &sh_keep);
+        { SiTraceSpan sp("moe_shared", "moe");
+          (void)run_w3_shared_expert(L, sh_tmp, x_dev, true, &sh_keep); }
         int ready_n = 0;
-        if (!cache->stepModeAPool(il, probs, &ready_n))
-            throw std::runtime_error("Mode A pool step failed");
+        { SiTraceSpan sp("stepModeAPool", "moe");
+          if (!cache->stepModeAPool(il, probs, &ready_n))
+            throw std::runtime_error("Mode A pool step failed"); }
         const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
         // Pure compute-stream dependency (hipStreamWaitEvent): no host block.
         if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
@@ -287,15 +291,17 @@ namespace si {
         float * tok_w = const_cast<float *>(cache->tokenWeightsDevice(il));
         if (!map_dev || !tok_exp || !tok_w)
             throw std::runtime_error("Mode A assignment/map device ptr unavailable");
-        if (!gpu_moe_pool_topk_f32(gpu, probs, map_dev, tok_exp, tok_w,
+        { SiTraceSpan sp("moe_topk", "moe");
+          if (!gpu_moe_pool_topk_f32(gpu, probs, map_dev, tok_exp, tok_w,
                                    1, n_exp, topk, 6.103515625e-5f, true))
-            throw std::runtime_error("Mode A pool top-k launch failed");
+            throw std::runtime_error("Mode A pool top-k launch failed"); }
 
         float * routed_dev = static_cast<float *>(moe_out_dev);
         GpuMoeGroupedArgs args;
         cache->buildMoeArgs(il, 1, x_dev, routed_dev, args);
-        if (!gpu_moe_grouped(gpu, args))
-            throw std::runtime_error("Mode A gpu_moe_grouped launch failed");
+        { SiTraceSpan sp("moe_grouped", "moe");
+          if (!gpu_moe_grouped(gpu, args))
+            throw std::runtime_error("Mode A gpu_moe_grouped launch failed"); }
         ++chain->counters().w4_expert_launches;
         perf_moe_routed_ms +=
             std::chrono::duration<double, std::milli>(

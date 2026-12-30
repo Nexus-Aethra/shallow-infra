@@ -108,6 +108,11 @@ build_test test_moe_grouped
 build_cpu_test test_vram_manager
 build_cpu_test test_vram_residency
 
+echo "== build test_timeline_trace (CPU only) =="
+g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -I. \
+  tests/test_timeline_trace.cpp timeline_trace.cpp -ldl -pthread -o "$BUILD_DIR/test_timeline_trace" \
+  2>&1 | tee "$LOG_DIR/test_timeline_trace_build.log"
+
 echo "== [4/4] run under flock: $LOCK =="
 export W1_BUILD_DIR="$BUILD_DIR" W1_ENGINE_DIR="$ENGINE_DIR" W1_ROOT="$ROOT"
 RUN_RC=0
@@ -119,6 +124,8 @@ flock -w 3600 "$LOCK" bash -c '
   "$W1_BUILD_DIR/test_vram_manager" 2>&1 | tee "$W1_BUILD_DIR/logs/test_vram_manager.log"
   echo "---- test_vram_residency (CPU, 55 checks) ----"
   "$W1_BUILD_DIR/test_vram_residency" 2>&1 | tee "$W1_BUILD_DIR/logs/test_vram_residency.log"
+  echo "---- test_timeline_trace (CPU) ----"
+  "$W1_BUILD_DIR/test_timeline_trace" 2>&1 | tee "$W1_BUILD_DIR/logs/test_timeline_trace.log"
   echo "---- test_device_backend ----"
   "$W1_BUILD_DIR/test_device_backend" 2>&1 | tee "$W1_BUILD_DIR/logs/test_device_backend.log"
   echo "---- test_gemm_ops ----"

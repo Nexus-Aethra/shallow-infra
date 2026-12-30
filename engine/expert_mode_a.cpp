@@ -6,6 +6,7 @@
 //  - Admits bounded candidates into Free slots first, then low-EMA Ready slots
 //    with hysteresis margin (score_cand > beta * score_victim).  Every eviction
 //    enqueues a compute-stream marker and copy-stream wait before overwriting.
+#include "timeline_trace_c.h"
 #include "expert_cache.hpp"
 
 #include <sstream>
@@ -62,7 +63,7 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
     };
     auto ta0 = ts_now();
     // 1) Non-blocking completion scan for prefetch H2Ds (Loading -> Ready).
-    pollPoolSlots(*p);
+    { SiTraceSpan sp("ma_poll", "mode_a"); pollPoolSlots(*p); }
     auto ta1 = ts_now();
 
     ModeAState & m = p->ma;
@@ -96,6 +97,7 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
 
     // 2) Harvest completed D2H ring entries strictly in FIFO submit order
     //    (all D2H copies share the copy stream, so stream completion is FIFO).
+    SiTraceSpan sp_harv("ma_harv", "mode_a");
     for (int iter = 0; iter < ModeAState::kRingSlots; ++iter) {
         int best = -1;
         uint64_t bseq = UINT64_MAX;
@@ -119,8 +121,10 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
         m.ring_ev[best] = 0;
         m.ring_seq[best] = 0;
     }
+    sp_harv.endNow();
 
     auto ta2 = ts_now();
+    SiTraceSpan sp_d2h("ma_d2h", "mode_a");
     // 3) Enqueue a non-blocking D2H of router probs on the COMPUTE stream
     //    itself: stream order after the router kernel makes cross-stream
     //    computeMarker/eventWaitCopy unnecessary, and avoids stalling on the
@@ -151,9 +155,11 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
         }
     }
 
+    sp_d2h.endNow();
     auto ta3 = ts_now();
     // 4) Bounded EMA-guided admissions into Free or low-score Ready slots.
     if (m.ema_seeded && m.loads_per_layer > 0) {
+        SiTraceSpan sp_adm("ma_adm", "mode_a");
         std::fill(m.res_flag.begin(), m.res_flag.end(), uint8_t(0));
         for (const auto & kv : p->resident) {
             if (kv.first >= 0 && kv.first < cfg_.num_experts)
@@ -229,6 +235,7 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
     }
 
     auto ta4 = ts_now();
+    SiTraceSpan sp_map("ma_map", "mode_a");
     // 5) Publish ONLY Ready slots into map_host.  Loading/Free slots map to -1
     //    so compute_stream never needs to wait on an in-flight expert H2D.
     std::fill(p->map_host.begin(), p->map_host.end(), -1);
@@ -240,6 +247,7 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
             ++ready_n;
         }
     }
+    sp_map.endNow();
     auto ta5 = ts_now();
     if (ma_prof) {
         m.ms_poll += std::chrono::duration<double, std::milli>(ta1 - ta0).count();

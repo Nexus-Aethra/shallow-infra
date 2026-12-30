@@ -45,7 +45,8 @@ fi
 "$HIPCC" -O3 -std=c++17 -fPIC -fvisibility=default --offload-arch=gfx906 \
   -I"$ROOT/cpp" -I"$REPO/memory/include" -I"$REPO/engine" \
   -shared -o "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" \
-  "$TMP_OBJ/entry.o" "${SRCS[@]}"
+  "$TMP_OBJ/entry.o" "${SRCS[@]}" \
+  -Wl,--wrap=hipLaunchKernel -Wl,--wrap=hipMemcpyAsync -Wl,--wrap=hipMemsetAsync
 ls -lh "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so"
 # Gate: backend must not embed memory implementation or create VramManager.
 if nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
