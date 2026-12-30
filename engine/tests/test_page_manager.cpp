@@ -268,15 +268,16 @@ void test_block_table_only_dirty() {
     std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
     PageManager pm(makeCfg(8, 16), be);
     pm.createTable(0);
-    W4_CHECK(pm.appendTokens(0, 8) == 1); // page 0 mapped -> dirty
+    // makeCfg sets page_tokens=8 (2nd arg is host_cold_pages).
+    W4_CHECK(pm.appendTokens(0, 4) == 1); // page 0 partially filled -> dirty
     const uint64_t e1 = pm.flushBlockTableAsync(0, true);
     W4_CHECK(e1 != 0);
     W4_CHECK(pm.pollBlockTable(0));
     const int32_t * d1 = pm.blockTableDevice(0);
     W4_CHECK(d1 != nullptr);
 
-    // Within the same page (no new logical page mapped): mapping unchanged.
-    W4_CHECK(pm.appendTokens(0, 9) == 1);
+    // Still inside page 0 (tokens 4..6 -> 7 total < 8): mapping unchanged.
+    W4_CHECK(pm.appendTokens(0, 7) == 1);
     const uint64_t e2 = pm.flushBlockTableAsync(0, /*only_dirty=*/true);
     W4_CHECK_EQ(e2, uint64_t(0)); // skipped upload
     W4_CHECK(pm.blockTableDevice(0) == d1); // same buffer still active
@@ -287,7 +288,7 @@ void test_block_table_only_dirty() {
     W4_CHECK(pm.pollBlockTable(0));
 
     // Crossing into logical page 1 dirties the table again.
-    W4_CHECK(pm.appendTokens(0, 16) == 2);
+    W4_CHECK(pm.appendTokens(0, 9) == 2); // 9th token enters logical page 1
     const uint64_t e3 = pm.flushBlockTableAsync(0, true);
     W4_CHECK(e3 != 0);
     W4_CHECK(pm.pollBlockTable(0));

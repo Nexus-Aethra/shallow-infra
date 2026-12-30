@@ -41,7 +41,8 @@
   - `test_drain_copies_on_compute_stream_nonblocking`：用门控包装 backend 模拟拷贝在飞（`eventReady=false`），
     实测 `drainCopiesOnComputeStream()` 在在途拷贝未完成时立即返回、**`eventSync` 调用增量严格为 0**、
     `eventWaitCompute` 调用次数严格增加，放开闸门后状态机正常推进完成。
-- **W1 全量单测**：`SI_MEMORY_BUILD_LEGACY_STATIC=1 bash engine/tests/run_w1_tests.sh` → **ALL GREEN（exit 0）**。
+- **W1 与 W4 单测分开实测**：`run_w1_tests.sh`（GPU/VRAM 测试集，不含 `test_page_manager`）→ ALL GREEN；
+  本 PR 新增/修改的 `test_page_manager` 属于 W4 测试集，已在 `run_w4_tests.sh`（及直接编译二进制）单独实测全绿。
 - 整模型默认 FP32（`SI_W5_POSITIONS=512`, `MEAS_TOKENS=340`, 锁内 4×4 严格交错、零 `LD_PRELOAD`）：
   - 主干正式三件套 A：均值 **20.197 ms/token（49.51 TPS）**；
   - 候选三件套 B：均值 **20.017 ms/token（49.96 TPS）**，净快 0.18 ms，B 的 340 个 greedy IDs 与 A **100% 一致**。
