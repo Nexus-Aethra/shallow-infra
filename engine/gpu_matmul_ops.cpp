@@ -13,8 +13,10 @@
 
 #include "quant.hpp"
 #include "gfx906_gemm_abi.h"
+#include "gfx906_prefill_bf16_gemm.h"
 
 #include <cstddef>
+#include <cstdlib>
 
 namespace si {
 
@@ -54,8 +56,22 @@ bool gpu_matmul(GpuHandle * h, const void * w_dev, int w_type, int rows, int col
 
     int rc = -1;
     if (is_float_type(w_type)) {
-        rc = si_hip_gfx906_fgemm_on_stream(
-            stream, w_type, w_dev, x_dev, y_dev, rows, cols, m, row_bytes);
+        if (w_type == 30 && m > 1) {
+            static const bool bf16_gemm_on = [] {
+                const char * e = std::getenv("SI_PREFILL_BF16_GEMM");
+                return !(e && e[0] == '0');
+            }();
+            if (bf16_gemm_on) {
+                rc = si_hip_gfx906_prefill_bf16_gemm_on_stream(
+                    stream, w_dev, x_dev, y_dev, rows, cols, m, row_bytes);
+            }
+            if (rc != 0)
+                rc = si_hip_gfx906_fgemm_on_stream(
+                    stream, w_type, w_dev, x_dev, y_dev, rows, cols, m, row_bytes);
+        } else {
+            rc = si_hip_gfx906_fgemm_on_stream(
+                stream, w_type, w_dev, x_dev, y_dev, rows, cols, m, row_bytes);
+        }
     } else if (m == 1) {
         // Dedicated decode GEMV path (validated warp mapping).
         rc = si_hip_gfx906_qgemv_on_stream(

@@ -10,6 +10,7 @@
 // __builtin_memcpy (never unaligned pointer casts).  Static LDS = 13 KiB/block.
 
 #include "gfx906_prefill_gemm_opt.h"
+#include "gfx906_prefill_gemm_f16.h"
 #include "gfx906_prefill_gemm_tile.h"
 
 #include "mi50_card_api.h"
@@ -223,11 +224,26 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         const char * e = std::getenv("SI_PREFILL_Q8_OLD");
         return !(e && e[0] == '1');
     }();
-    if (use_tile)
+    // Packed FP16 dot2 path is opt-in: half2 input rounding (~3e-4 per GEMM)
+    // drops the short prompt A/B cosine below the 0.999 gate, so the default
+    // stays on the FP32 tile kernel.  SI_PREFILL_Q8_FP16=1 enables it.
+    static const bool use_f16 = [] {
+        const char * e = std::getenv("SI_PREFILL_Q8_FP16");
+        return e && e[0] == '1';
+    }();
+    if (use_tile) {
+        if (use_f16) {
+            const int rc = si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
+                reinterpret_cast<void *>(stream), wb, x, y,
+                allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
+                rows, cols, m, row_bytes);
+            if (rc == 0) return 0;
+        }
         return si_hip_gfx906_prefill_q8_gemm_tile_on_stream(
             reinterpret_cast<void *>(stream), wb, x, y,
             allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
             rows, cols, m, row_bytes);
+    }
     int n_split = 1;
     if (allow_splitk && cols >= 512) {
         const int bb = (rows + kBN - 1) / kBN;
