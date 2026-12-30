@@ -196,9 +196,14 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
                 if (vslot < 0) break;
                 const float thresh = vmin > 1e-12f ? m.beta * vmin : 1e-12f;
                 if (!(bsc > thresh)) break;  // best non-resident failed margin
+                const int ve = p->slots[static_cast<size_t>(vslot)].expert;
+                // Before touching the victim, let a caller flush compute work
+                // that still reads this slot; the computeMarker below then
+                // orders the replacement H2D behind it.
+                if (mode_a_pre_evict_hook_)
+                    mode_a_pre_evict_hook_(layer, ve, vslot);
                 slot = vslot;
                 ESlot & vs = p->slots[static_cast<size_t>(slot)];
-                const int ve = vs.expert;
                 p->resident.erase(ve);
                 for (uint64_t ev : vs.events) be_->eventRelease(ev);
                 vs.events.clear();
@@ -260,6 +265,16 @@ bool ExpertCache::stepModeAPool(int layer, const float * probs_dev,
     m.ready_sum += ready_n;
     if (ready_count_out) *ready_count_out = ready_n;
     return true;
+}
+
+void ExpertCache::waitModeAPrefetch(int layer) {
+    LayerPool * p = pool(layer);
+    if (!p) return;
+    for (ESlot & s : p->slots) {
+        if (s.state != ExpertSlotState::Loading || s.demand_async) continue;
+        for (uint64_t ev : s.events) (void)be_->eventSync(ev);
+        completeSlot(*p, s);
+    }
 }
 
 void ExpertCache::cleanupModeA(LayerPool & p) {

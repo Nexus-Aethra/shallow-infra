@@ -1,6 +1,7 @@
 #include "qwen4_impl.hpp"
 #include "qwen4_prefill_prof.hpp"
 #include "qwen4_prefill_util.hpp"
+#include "qwen4_prefill_moebatch.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -232,35 +233,10 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     prefill_total_ms = 0.0;
     for (int i = 0; i < warm; ++i) forward(prompt_ids[(size_t)i]);
 
-    std::vector<BtRing> bt_rings((size_t)cfg.n_layer);
-    size_t bt_total_ints = 0;
-    std::vector<size_t> bt_layer_off((size_t)cfg.n_layer, 0);
-    for (int il = 0; il < cfg.n_layer; ++il) {
-        if (!layers[(size_t)il].recr) {
-            auto * pm = runtime_->pageManagerForLayer(il);
-            const size_t n = (size_t)pm->config().max_logical_pages;
-            bt_layer_off[(size_t)il] = bt_total_ints;
-            bt_total_ints += (size_t)kBtRingSlots * n;
-            bt_rings[(size_t)il].n = n;
-            bt_rings[(size_t)il].gpu = gpu;
-        }
-    }
+    std::vector<BtRing> bt_rings;
     BatchScratch sc(gpu);
-    int32_t * bt_dev_slab = static_cast<int32_t *>(sc.alloc(bt_total_ints * sizeof(int32_t)));
     PinnedHostBuf bt_pin_slab;
-    bt_pin_slab.gpu = gpu;
-    bt_pin_slab.bytes = ((bt_total_ints * sizeof(int32_t)) + 4095u) & ~size_t(4095u);
-    if (posix_memalign(&bt_pin_slab.p, 4096, bt_pin_slab.bytes ? bt_pin_slab.bytes : 4096) != 0)
-        throw std::runtime_error("prefill batch bt pin alloc failed");
-    std::memset(bt_pin_slab.p, 0, bt_pin_slab.bytes);
-    bt_pin_slab.reg = (gpu_host_register(bt_pin_slab.p, bt_pin_slab.bytes) == 0);
-    for (int il = 0; il < cfg.n_layer; ++il) {
-        BtRing & r = bt_rings[(size_t)il];
-        if (r.n > 0) {
-            r.dev = bt_dev_slab + bt_layer_off[(size_t)il];
-            r.pin = static_cast<int32_t *>(bt_pin_slab.p) + bt_layer_off[(size_t)il];
-        }
-    }
+    init_bt_rings(layers, cfg.n_layer, runtime_, gpu, sc, bt_rings, bt_pin_slab);
     float *b_res = static_cast<float *>(sc.alloc(M * (size_t)hc_dim * 4));
     float *b_cur = static_cast<float *>(sc.alloc(M * (size_t)hidden * 4));
     float *b_block = static_cast<float *>(sc.alloc(M * (size_t)hidden * 4));
@@ -290,6 +266,18 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         ? (chunk_cap + pool_step - 1) / pool_step : 1;
     MoeBatchState moe_batch;
     moe_batch.init(gpu, sc, n_exp, max_moe_subs);
+    MoeRunMergeState moe_merge;
+    moe_merge.init(gpu, n_exp, topk, chunk_cap);
+    static const int merge_cfg = [] {
+        const char * e = std::getenv("SI_PREFILL_MOE_RUNMERGE");
+        return e ? std::atoi(e) : -1;
+    }();
+    auto moe_merge_launch = [&](int il, int off, int cnt) {
+        moe_runmerge_launch(gpu, cache, il, b_cur, b_routed, b_tok_e, b_tok_w,
+                            hidden, topk, off, cnt);
+        ++chain->counters().w4_expert_launches;
+        ++moe_merge.launches;
+    };
 
     float *b_emb = static_cast<float *>(sc.alloc(M * (size_t)hidden * 4));
     const int ple_dim = cfg.ple_heads * cfg.ple_head_dim;
@@ -429,10 +417,6 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             throw std::runtime_error("prefill batch PLE apply failed");
         ++chain->counters().w3_vec_ops;
     };
-
-    auto dbg = [&](const char * stage, int il, int position, const float * ptr, size_t n) {
-        pfutil::debug_dump(gpu, stage, il, position, ptr, n);
-    };
     static const int prof_n = [] {
         const char * e = std::getenv("SI_PREFILL_PROFILE");
         return e ? std::max(0, std::atoi(e)) : 0;
@@ -443,6 +427,16 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     }();
     PrefillProf prof(prof_n > 0);
     prof.bind(gpu);
+    cache->setModeAPreEvictHook([&](int il, int victim, int victim_slot) {
+        (void)victim_slot;
+        if (!moe_merge.pending_uses(victim)) return;
+        { PrefillProf::AdjustScope adj(prof, 8, 7);
+          moe_merge_launch(il, moe_merge.pend_start,
+                           moe_merge.pend_end - moe_merge.pend_start); }
+        ++moe_merge.splits;
+        moe_merge.clear_pending();
+    });
+    ModeAPreEvictHookGuard moe_hook_guard(cache);
     int cur_pos = warm;  // chunk loop = aligned prefill grid from warm
     while (cur_pos + 1 < end_batch) {
         const int m = std::min(chunk_cap, end_batch - cur_pos);
@@ -471,11 +465,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             PrefillProf::Scope p_hc_a(prof, 2);
             do_hc_mix(L.hc_attn, b_inj_a, m);
             p_hc_a.end();
-            if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
-                for (int i = 0; i < m; ++i) {
-                    dbg("mixa", il, position + i, b_cur + (size_t)i * hidden, hidden);
-                }
-            }
+            debug_rows(gpu, "mixa", il, position, b_cur, m, hidden);
             float * block_out = b_block;
             PrefillProf::Scope p_attn(prof, 3);
             if (L.recr) {
@@ -724,11 +714,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 chain->counters().w2_attention += (uint64_t)m;
             }
             p_attn.end();
-            if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
-                for (int i = 0; i < m; ++i) {
-                    dbg("blocka", il, position + i, block_out + (size_t)i * hidden, hidden);
-                }
-            }
+            debug_rows(gpu, "blocka", il, position, block_out, m, hidden);
             PrefillProf::Scope p_comb(prof, 4);
             if (!gpu_prefill_hc_combine_batch_f32(gpu, b_res, block_out, b_inj_a, m, hc, hidden))
                 throw std::runtime_error("prefill batch attn combine failed");
@@ -737,17 +723,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             PrefillProf::Scope p_hc_f(prof, 2);
             do_hc_mix(L.hc_ffn, b_inj_f, m);
             p_hc_f.end();
-            if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
-                for (int i = 0; i < m; ++i) {
-                    dbg("mixf", il, position + i, b_cur + (size_t)i * hidden, hidden);
-                }
-            }
-            if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
-                for (int i = 0; i < m; ++i) {
-                    const size_t off = (size_t)i * hc_dim;
-                    dbg("resf", il, position + i, b_res + off, hc_dim);
-                }
-            }
+            debug_rows(gpu, "mixf", il, position, b_cur, m, hidden);
+            debug_rows(gpu, "resf", il, position, b_res, m, hc_dim);
             if (il == 0) ++moe_mode_a_seq;
             const float renorm_floor = 6.103515625e-5f;
             const Tensor & rw = *L.moe.router;
@@ -789,7 +766,11 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             // Fixed 32-token pool windows preserve canonical pool trajectory.
             const bool moe_batch_windows =
                 (m > pool_step) && max_moe_subs > 1 && moe_batch_opt_in();
+            const bool moe_merge_windows =
+                (m > pool_step) && !moe_batch_windows &&
+                (merge_cfg > 0 || (merge_cfg < 0 && chunk_cap > 32));
             if (moe_batch_windows) moe_batch.begin_layer();
+            if (moe_merge_windows) moe_merge.reset_layer();
             for (int off = 0; off < m; off += pool_step) {
                 const int cnt = std::min(pool_step, m - off);
                 const int sub_pos = position + off;
@@ -821,21 +802,41 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                       throw std::runtime_error("prefill batch pool topk failed");
                   p_pool.end(); }
                 if (!moe_batch_windows) {
-                    { PrefillProf::Scope p_moe(prof, 8);
-                      GpuMoeGroupedArgs args;
-                      cache->buildMoeArgs(il, cnt, b_cur + (size_t)off * hidden,
-                                          b_routed + (size_t)off * hidden, args);
-                      args.token_experts = b_tok_e + (size_t)off * topk;
-                      args.token_weights = b_tok_w + (size_t)off * topk;
-                      if (!gpu_moe_grouped(gpu, args))
-                          throw std::runtime_error("prefill batch moe_grouped failed");
-                      p_moe.end(); }
-                    ++chain->counters().w4_expert_launches;
-                    if (off + cnt < m) {
-                        // Match the canonical per-token sync completion at each
-                        // 32-token boundary (D2H harvest + expert H2D ready).
-                        if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
-                            throw std::runtime_error("prefill batch pool fence failed");
+                    if (moe_merge_windows) {
+                        moe_merge.begin_window(off, cnt);
+                        if (off + cnt < m) {
+                            const uint64_t ev = gpu_d2h_async(
+                                gpu, moe_merge.host_tok + (size_t)off * topk,
+                                b_tok_e + (size_t)off * topk,
+                                (size_t)cnt * topk * sizeof(int32_t),
+                                gpu_compute_stream(gpu));
+                            if (!ev)
+                                throw std::runtime_error("prefill batch assignment harvest failed");
+                            // Same boundary fence as canonical; the compute sync
+                            // also completes the tok_e D2H above.
+                            if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
+                                throw std::runtime_error("prefill batch pool fence failed");
+                            cache->waitModeAPrefetch(il);
+                            gpu_event_release(gpu, ev);
+                            moe_merge.harvest_window(off, cnt);
+                        }
+                    } else {
+                        { PrefillProf::Scope p_moe(prof, 8);
+                          GpuMoeGroupedArgs args;
+                          cache->buildMoeArgs(il, cnt, b_cur + (size_t)off * hidden,
+                                              b_routed + (size_t)off * hidden, args);
+                          args.token_experts = b_tok_e + (size_t)off * topk;
+                          args.token_weights = b_tok_w + (size_t)off * topk;
+                          if (!gpu_moe_grouped(gpu, args))
+                              throw std::runtime_error("prefill batch moe_grouped failed");
+                          p_moe.end(); }
+                        ++chain->counters().w4_expert_launches;
+                        if (off + cnt < m) {
+                            // Match the canonical per-token sync completion at each
+                            // 32-token boundary (D2H harvest + expert H2D ready).
+                            if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
+                                throw std::runtime_error("prefill batch pool fence failed");
+                        }
                     }
                 } else if (off + cnt < m) {
                     // Same boundary fence, then harvest/pin this window's
@@ -857,18 +858,16 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                       throw std::runtime_error("prefill batch moe_grouped failed");
                   p_moe.end(); }
                 ++chain->counters().w4_expert_launches;
+            } else if (moe_merge_windows && moe_merge.pending) {
+                { PrefillProf::Scope p_moe(prof, 8);
+                  moe_merge_launch(il, moe_merge.pend_start,
+                                   moe_merge.pend_end - moe_merge.pend_start);
+                  p_moe.end(); }
+                moe_merge.clear_pending();
             }
 
-            if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
-                for (int i = 0; i < m; ++i) {
-                    dbg("moe", il, position + i, b_routed + (size_t)i * hidden, hidden);
-                }
-            }
-            if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
-                for (int i = 0; i < m; ++i) {
-                    dbg("shared", il, position + i, b_sh_d + (size_t)i * hidden, hidden);
-                }
-            }
+            debug_rows(gpu, "moe", il, position, b_routed, m, hidden);
+            debug_rows(gpu, "shared", il, position, b_sh_d, m, hidden);
             PrefillProf::Scope p_post(prof, 9);
             if (!gpu_moe_shared_scale_add_f32(gpu, b_routed, b_sh_d, b_sh_sg, m, hidden) ||
                 !gpu_prefill_hc_combine_batch_f32(gpu, b_res, b_routed, b_inj_f, m, hc, hidden))

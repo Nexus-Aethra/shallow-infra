@@ -364,6 +364,22 @@ public:
     // to expose ONLY Ready slots.  Returns mapped Ready count via out param.
     bool stepModeAPool(int layer, const float * probs_dev,
                        int * ready_count_out = nullptr);
+    // Blocking drain of in-flight Mode A prefetch loads for one layer:
+    // waits each Loading slot's copy events and promotes them to Ready.
+    // Callers that defer compute past a canonical sub-window boundary use
+    // this to keep the next stepModeAPool's Ready set/trajectory identical.
+    void waitModeAPrefetch(int layer);
+    // Optional pre-eviction hook invoked on the host immediately before a
+    // Mode A admission commits an eviction of victim_expert out of victim_slot
+    // and before the compute-marker overwrite fence is recorded.  A caller
+    // that defers work reading that slot can enqueue it on the compute stream
+    // here; the existing fence then orders the replacement H2D behind it.
+    // Empty by default (no behavior change).
+    using ModeAPreEvictHook =
+        std::function<void(int layer, int victim_expert, int victim_slot)>;
+    void setModeAPreEvictHook(ModeAPreEvictHook hook) {
+        mode_a_pre_evict_hook_ = hook;
+    }
     std::string modeAStatsJson();
 
     // ---- token routing assignments (n_tokens x top_k) ----
@@ -556,6 +572,7 @@ private:
     uint64_t global_poll_calls_ = 0, global_poll_ns_ = 0;
     uint64_t batch_poll_calls_ = 0; // drainDemandLoads token-boundary sweeps
     uint64_t prefill_plans_ = 0, decode_plans_ = 0;
+    ModeAPreEvictHook mode_a_pre_evict_hook_;
     // D async/v1 warmup window: the first kWarmupForwards forwards fill the
     // slot pool (5 prefill forwards in the canonical prompt); blocking demand
     // ops after that are classified steady-state.  Heuristic, documented in
