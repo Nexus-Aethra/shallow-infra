@@ -1,5 +1,6 @@
 #include "qwen4_impl.hpp"
 #include "qwen4_prefill_prof.hpp"
+#include "qwen4_prefill_util.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -7,70 +8,9 @@
 
 namespace si {
 namespace {
-
 extern "C" int si_hip_gfx906_device_meminfo(size_t * free_bytes, size_t * total_bytes);
-
-struct BatchAlloc {
-    void * ptr = nullptr;
-    size_t bytes = 0;
-};
-
-// RAII device scratch for one batched prefill call.  Everything is freed on
-// scope exit after draining the compute stream, so neither normal completion
-// nor an exception can leak persistent device allocations.
-class BatchScratch {
-public:
-    explicit BatchScratch(GpuHandle * gpu) : gpu_(gpu) {}
-    ~BatchScratch() {
-        if (!gpu_) return;
-        gpu_compute_sync(gpu_);
-        for (auto & b : bufs_) {
-            if (b.ptr) gpu_free(gpu_, b.ptr, b.bytes);
-        }
-    }
-
-    void * alloc(size_t bytes) {
-        void * p = gpu_alloc(gpu_, bytes ? bytes : 4);
-        if (!p) throw std::runtime_error("prefill batch scratch allocation failed");
-        bufs_.push_back({p, bytes ? bytes : 4});
-        return p;
-    }
-
-private:
-    GpuHandle * gpu_;
-    std::vector<BatchAlloc> bufs_;
-};
-
-bool q8_type(const Tensor * t) {
-    return t && static_cast<int>(t->type) == 8 && (t->ne0() % 32) == 0;
-}
-
-int env_chunk_tokens() {
-    const char * e = std::getenv("SI_PREFILL_CHUNK_TOKENS");
-    int v = e ? std::atoi(e) : 32;
-    if (v < 4) v = 4;
-    if (v > 128) v = 128;
-    return v;
-}
-
-struct PinnedHostBuf {
-    void * p = nullptr;
-    size_t bytes = 0;
-    GpuHandle * gpu = nullptr;
-    bool reg = false;
-    ~PinnedHostBuf() {
-        if (p) {
-            // Async H2D may still be reading this host slab during exception
-            // unwinding.  Drain before unregister/free, independently of the
-            // device-scratch destructor's ordering.
-            if (gpu) (void)gpu_compute_sync(gpu);
-            if (reg && gpu) gpu_host_unregister(p);
-            std::free(p);
-        }
-    }
-};
-
 }  // namespace
+using namespace pfutil;
 
 bool Qwen4Engine::Impl::ensure_prefill_prob_state() {
     if (!prefill_prob_state.empty()) return true;
@@ -112,7 +52,10 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             const char * e = std::getenv("SI_W5_MODE_A_WARMUP");
             return e ? std::max(1, std::atoi(e)) : 16;
         }();
-        prefill_chunk = c;
+        // Decouple the Mode A staged-pool grid from the compute chunk size:
+        // multiples of 32 use fixed 32-token pool windows (canonical and all
+        // batch chunk sizes then share one deterministic pool trajectory).
+        prefill_chunk = (c >= 32 && (c % 32) == 0) ? 32 : c;
         // First Mode A token is position == mode_a_warmup (the gate is
         // seq > warmup with seq incremented before the check).  The chunk grid
         // is anchored there; canonical and batch share the same grid.
@@ -256,12 +199,15 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     if (warm < 0 || warm >= end_batch - 4) return 0;
 
     const int chunk_cap = env_chunk_tokens();
+    const int pool_step = prefill_chunk;  // fixed staged-pool/MoE sub-window
     auto * sessions = runtime_->sessions();
     const int sid = runtime_->sessionId();
 
     // Estimate VRAM requirement and bail cleanly if headroom is insufficient.
     const size_t M = (size_t)chunk_cap;
-    const size_t ws_floats = 4ull * 1024 * 1024;  // 16 MiB GEMM split-K workspace
+    // 32 MiB split-K workspace: keeps Q8 split factors independent of m up to
+    // chunk=256 (e.g. qsa wo / ssm_out need 16*m*2048 floats at m=256).
+    const size_t ws_floats = 8ull * 1024 * 1024;
     size_t est_bytes = ws_floats * 4 + M * (size_t)(hc_dim * 3 + hidden * 6) * 4;
     est_bytes += M * (size_t)(max_qkvz_rows + max_ba_rows + 2 * gdn_gw + gdn_ch + 4 * gdims.n_v_heads) * 4;
     est_bytes += M * (size_t)(q_row + 2 * kv_dim + idim + inh * idim + nq * hd) * 4;
@@ -278,25 +224,6 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     prefill_total_ms = 0.0;
     for (int i = 0; i < warm; ++i) forward(prompt_ids[(size_t)i]);
 
-    constexpr int kBtRingSlots = 4;
-    struct BtRing {
-        int32_t * dev = nullptr;
-        int32_t * pin = nullptr;
-        size_t n = 0;
-        int slot = 0;
-        GpuHandle * gpu = nullptr;
-        uint64_t ev[kBtRingSlots] = {0, 0, 0, 0};
-        ~BtRing() {
-            if (!gpu) return;
-            for (uint64_t & e : ev) {
-                if (e) {
-                    (void)gpu_event_sync(gpu, e);
-                    gpu_event_release(gpu, e);
-                    e = 0;
-                }
-            }
-        }
-    };
     std::vector<BtRing> bt_rings((size_t)cfg.n_layer);
     size_t bt_total_ints = 0;
     std::vector<size_t> bt_layer_off((size_t)cfg.n_layer, 0);
@@ -406,23 +333,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         if (!ok) throw std::runtime_error("prefill batch HC mix failed");
     };
 
-    // Pinned host ring for PLE embeddings.  Each slot's async H2D is tracked by
-    // an event; the slot is only rewritten once that copy has completed.  The
-    // copy is enqueued on the compute stream, so device visibility is ordered
-    // by stream FIFO without draining prior compute work (the old
-    // gpu_h2d_sync drained the whole stream every chunk).
-    struct PleRing {
-        float * pin = nullptr;
-        size_t cap = 0;
-        int slot = 0;
-        uint64_t ev[4] = {0, 0, 0, 0};
-        GpuHandle * gpu = nullptr;
-        ~PleRing() {
-            if (!gpu) return;
-            (void)gpu_compute_sync(gpu);
-            for (uint64_t & e : ev) if (e) gpu_event_release(gpu, e);
-        }
-    };
+    // Pinned host ring for PLE embeddings; device visibility is ordered by
+    // compute-stream FIFO without draining prior compute work.
     PleRing ple_ring;
     PinnedHostBuf ple_pin;
     if (has_ple) {
@@ -505,15 +417,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     };
 
     auto dbg = [&](const char * stage, int il, int position, const float * ptr, size_t n) {
-        const char * dir = std::getenv("SI_PREFILL_DEBUG_DIR");
-        if (!dir || !*dir || position > 33) return;
-        std::vector<float> host(n);
-        if (!gpu_d2h_sync(gpu, host.data(), ptr, n * sizeof(float)))
-            throw std::runtime_error("prefill debug download failed");
-        char path[512];
-        std::snprintf(path, sizeof(path), "%s/pos%d_%s_%d.bin", dir, position, stage, il);
-        FILE * f = std::fopen(path, "wb");
-        if (f) { std::fwrite(host.data(), sizeof(float), n, f); std::fclose(f); }
+        pfutil::debug_dump(gpu, stage, il, position, ptr, n);
     };
     static const int prof_n = [] {
         const char * e = std::getenv("SI_PREFILL_PROFILE");
@@ -578,14 +482,20 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 const float * conv_w = static_cast<const float *>(device_tensor(*L.gdn.conv_weight));
                 const float * ssm_norm = static_cast<const float *>(
                     chain->constant(L.gdn.ssm_norm, (size_t)gdims.v_dim * 4));
-                bool ok = dt_bias && ssm_a && conv_w && ssm_norm &&
-                    gemm_q8(&qw, b_cur, b_qkvz, m) &&
-                    gemm_q8(&bw, b_cur, b_ba, m);
-                if (ok) ok = gpu_gdn_prefill_chunk_f32(
-                    gpu, b_qkvz, qw_rows, b_ba, bw_rows, dt_bias, ssm_a, conv_w,
-                    ssm_norm, static_cast<float *>(state_dev), static_cast<float *>(conv_dev),
-                    b_beta, b_decay, b_conv, b_delta, b_gated, m, gdims);
-                if (ok) ok = gemm_q8(&ow, b_gated, block_out, m);
+                bool ok = dt_bias && ssm_a && conv_w && ssm_norm;
+                { PrefillProf::Scope p_gp(prof, PrefillProf::kGdnProj);
+                  if (ok) ok = gemm_q8(&qw, b_cur, b_qkvz, m) &&
+                               gemm_q8(&bw, b_cur, b_ba, m);
+                  p_gp.end(); }
+                { PrefillProf::Scope p_gc(prof, PrefillProf::kGdnChunk);
+                  if (ok) ok = gpu_gdn_prefill_chunk_f32(
+                      gpu, b_qkvz, qw_rows, b_ba, bw_rows, dt_bias, ssm_a, conv_w,
+                      ssm_norm, static_cast<float *>(state_dev), static_cast<float *>(conv_dev),
+                      b_beta, b_decay, b_conv, b_delta, b_gated, m, gdims);
+                  p_gc.end(); }
+                { PrefillProf::Scope p_go(prof, PrefillProf::kGdnOut);
+                  if (ok) ok = gemm_q8(&ow, b_gated, block_out, m);
+                  p_go.end(); }
                 if (!ok) throw std::runtime_error("prefill batch GDN block failed");
             } else {
                 QsaDeviceState & qd = qsa_dev[(size_t)L.qsa_idx];
@@ -642,66 +552,90 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 const Tensor & kw = *L.qsa.wk;
                 const Tensor & vw = *L.qsa.wv;
                 const Tensor & ow = *L.qsa.wo;
-                bool ok = gemm_q8(&qw, b_cur, q_q, m) &&
-                          gemm_q8(&kw, b_cur, q_k, m) &&
-                          gemm_q8(&vw, b_cur, q_v, m);
+                bool ok = false;
+                { PrefillProf::Scope p_qkv(prof, PrefillProf::kQkvProj);
+                  ok = gemm_q8(&qw, b_cur, q_q, m) &&
+                       gemm_q8(&kw, b_cur, q_k, m) &&
+                       gemm_q8(&vw, b_cur, q_v, m);
+                  p_qkv.end(); }
                 if (!ok) throw std::runtime_error("prefill batch QSA QKV failed");
 
                 const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
                                              std::getenv("SI_QSA_DENSE") == nullptr;
-                if (gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats)) != QSA_OK)
-                    throw std::runtime_error("prefill batch qsa idx stats zero failed");
-                if (indexer_enabled) {
-                    const Tensor & ikw = *L.qsa.idx_k;
-                    const Tensor & iqw = *L.qsa.idx_q;
-                    if (!gpu_matmul(gpu, device_tensor(ikw), static_cast<int>(ikw.type),
-                                    (int)ikw.rows(), (int)ikw.ne0(), m, b_cur, q_ik) ||
-                        !gpu_matmul(gpu, device_tensor(iqw), static_cast<int>(iqw.type),
-                                    (int)iqw.rows(), (int)iqw.ne0(), m, b_cur, q_iq))
-                        throw std::runtime_error("prefill batch idx proj failed");
-                    void * w4_pools = sessions->qsaIndexerPoolsDev(sid, il);
-                    if (!w4_pools) throw std::runtime_error("idx pools dev null");
-                    QsaIndexerForwardArgs ia;
-                    ia.k_proj = q_ik;
-                    ia.q_proj = q_iq;
-                    ia.raw_cache = static_cast<float *>(qd.raw_cache);
-                    ia.raw_rows = qd.raw_rows;
-                    ia.pools = static_cast<float *>(w4_pools);
-                    ia.cap_cells = cap_cells;
-                    ia.cap_pools = cap_pools;
-                    ia.idx_k_norm_w = static_cast<const float *>(
-                        chain->constant(L.qsa.idx_k_norm, (size_t)idim * 4));
-                    ia.idx_q_norm_w = static_cast<const float *>(
-                        chain->constant(L.qsa.idx_q_norm, (size_t)idim * 4));
-                    ia.scores = q_scores;
-                    ia.sel_pools = q_sel;
-                    ia.pools_count = q_pcnt;
-                    ia.cells = q_cells;
-                    ia.cells_count = q_ccnt;
-                    ia.stats = static_cast<int64_t *>(qd.stats);
-                    ia.err_dev = static_cast<int32_t *>(qd.err);
-                    ia.M = m;
-                    ia.pos0 = position;
-                    ia.dims.n_heads = inh;
-                    ia.dims.head_dim = idim;
-                    ia.dims.kpool = kp;
-                    ia.dims.top_k_cells = cfg.indexer_top_k;
-                    ia.dims.rope_dim = cfg.rope_dim;
-                    ia.dims.rope_base = cfg.rope_base;
-                    ia.dims.rms_eps = cfg.rms_eps;
-                    ia.n_pool_stride = cap_pools;
-                    ia.pools_stride = cap_pools;
-                    ia.cells_stride = max_qsa_cells_stride;
-                    ia.indexer_enabled = true;
-                    if (gpu_qsa_indexer_forward_projected(gpu, ia) != QSA_OK)
-                        throw std::runtime_error("prefill batch indexer forward failed");
-                } else {
-                    if (gpu_qsa_idx_dense_cells(gpu, q_cells, q_ccnt,
-                                                static_cast<int64_t *>(qd.stats), m,
-                                                position, max_qsa_cells_stride, cap_cells) != QSA_OK)
-                        throw std::runtime_error("prefill batch dense cells failed");
-                }
+                { PrefillProf::Scope p_idxp(prof, PrefillProf::kIdxProj);
+                  if (gpu_qsa_idx_stats_zero(gpu, static_cast<int64_t *>(qd.stats)) != QSA_OK)
+                      throw std::runtime_error("prefill batch qsa idx stats zero failed");
+                  if (indexer_enabled) {
+                      const Tensor & ikw = *L.qsa.idx_k;
+                      const Tensor & iqw = *L.qsa.idx_q;
+                      if (!gpu_matmul(gpu, device_tensor(ikw), static_cast<int>(ikw.type),
+                                      (int)ikw.rows(), (int)ikw.ne0(), m, b_cur, q_ik) ||
+                          !gpu_matmul(gpu, device_tensor(iqw), static_cast<int>(iqw.type),
+                                      (int)iqw.rows(), (int)iqw.ne0(), m, b_cur, q_iq))
+                          throw std::runtime_error("prefill batch idx proj failed");
+                  }
+                  p_idxp.end(); }
+                { PrefillProf::Scope p_idx(prof, PrefillProf::kIndexer);
+                  if (indexer_enabled) {
+                      void * w4_pools = sessions->qsaIndexerPoolsDev(sid, il);
+                      if (!w4_pools) throw std::runtime_error("idx pools dev null");
+                      auto run_idx = [&](int off, int cnt) {
+                          QsaIndexerForwardArgs ia;
+                          ia.k_proj = q_ik + (size_t)off * (size_t)idim;
+                          ia.q_proj = q_iq + (size_t)off * (size_t)inh * (size_t)idim;
+                          ia.raw_cache = static_cast<float *>(qd.raw_cache);
+                          ia.raw_rows = qd.raw_rows;
+                          ia.pools = static_cast<float *>(w4_pools);
+                          ia.cap_cells = cap_cells;
+                          ia.cap_pools = cap_pools;
+                          ia.idx_k_norm_w = static_cast<const float *>(
+                              chain->constant(L.qsa.idx_k_norm, (size_t)idim * 4));
+                          ia.idx_q_norm_w = static_cast<const float *>(
+                              chain->constant(L.qsa.idx_q_norm, (size_t)idim * 4));
+                          ia.scores = q_scores + (size_t)off * (size_t)max_qsa_cap_pools;
+                          ia.sel_pools = q_sel + (size_t)off * (size_t)max_qsa_cap_pools;
+                          ia.pools_count = q_pcnt + off;
+                          ia.cells = q_cells + (size_t)off * max_qsa_cells_stride;
+                          ia.cells_count = q_ccnt + off;
+                          ia.stats = static_cast<int64_t *>(qd.stats);
+                          ia.err_dev = static_cast<int32_t *>(qd.err);
+                          ia.M = cnt;
+                          ia.pos0 = position + off;
+                          ia.dims.n_heads = inh;
+                          ia.dims.head_dim = idim;
+                          ia.dims.kpool = kp;
+                          ia.dims.top_k_cells = cfg.indexer_top_k;
+                          ia.dims.rope_dim = cfg.rope_dim;
+                          ia.dims.rope_base = cfg.rope_base;
+                          ia.dims.rms_eps = cfg.rms_eps;
+                          ia.n_pool_stride = cap_pools;
+                          ia.pools_stride = cap_pools;
+                          ia.cells_stride = max_qsa_cells_stride;
+                          ia.indexer_enabled = true;
+                          if (gpu_qsa_indexer_forward_projected(gpu, ia) != QSA_OK)
+                              throw std::runtime_error("prefill batch indexer forward failed");
+                      };
+                      // The indexer raw_cache is a qd.raw_rows ring; large
+                      // chunks (e.g. 256) are split so each call satisfies
+                      // M + kpool <= raw_rows.
+                      if (qd.raw_rows > 0 && m > qd.raw_rows - kp) {
+                          const int max_call = std::max(1, qd.raw_rows - kp);
+                          const int parts = (m + max_call - 1) / max_call;
+                          const int step = (m + parts - 1) / parts;
+                          for (int off = 0; off < m; off += step)
+                              run_idx(off, std::min(step, m - off));
+                      } else {
+                          run_idx(0, m);
+                      }
+                  } else {
+                      if (gpu_qsa_idx_dense_cells(gpu, q_cells, q_ccnt,
+                                                  static_cast<int64_t *>(qd.stats), m,
+                                                  position, max_qsa_cells_stride, cap_cells) != QSA_OK)
+                          throw std::runtime_error("prefill batch dense cells failed");
+                  }
+                  p_idx.end(); }
 
+                PrefillProf::Scope p_qka(prof, PrefillProf::kQkKvAttn);
                 QsaQkPreprocessArgs pa;
                 pa.q = q_q;
                 pa.k = q_k;
@@ -764,9 +698,12 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 aa.scale = 1.0f / std::sqrt(float(hd));
                 if (gpu_qsa_attention(gpu, aa) != QSA_OK)
                     throw std::runtime_error("prefill batch attention failed");
+                p_qka.end();
 
-                if (!gemm_q8(&ow, q_attn, block_out, m))
-                    throw std::runtime_error("prefill batch QSA wo failed");
+                { PrefillProf::Scope p_wo(prof, PrefillProf::kWo);
+                  if (!gemm_q8(&ow, q_attn, block_out, m))
+                      throw std::runtime_error("prefill batch QSA wo failed");
+                  p_wo.end(); }
                 QsaState & st = qsa_states[(size_t)L.qsa_idx];
                 st.k_cache.resize((size_t)(position + m) * kv_dim);
                 st.v_cache.resize((size_t)(position + m) * kv_dim);
@@ -801,9 +738,18 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             const float renorm_floor = 6.103515625e-5f;
             const Tensor & rw = *L.moe.router;
             PrefillProf::Scope p_router(prof, 6);
-            bool mok = gpu_moe_router_f32(gpu, b_cur, device_tensor(rw), (int)rw.type,
-                                          m, hidden, n_exp, b_logits, b_probs,
-                                          b_rk_ids, b_rk_w, topk, renorm_floor, true);
+            bool mok = true;
+            // Fixed 32-token router sub-batches keep the F32 GEMM split-K
+            // factor (S=16) independent of the compute chunk size; otherwise
+            // tiny per-token router differences flip near-tie Mode A top-k.
+            for (int off = 0; off < m && mok; off += 32) {
+                const int cnt = std::min(32, m - off);
+                mok = gpu_moe_router_f32(
+                    gpu, b_cur + (size_t)off * hidden, device_tensor(rw), (int)rw.type,
+                    cnt, hidden, n_exp, b_logits + (size_t)off * n_exp,
+                    b_probs + (size_t)off * n_exp, b_rk_ids + (size_t)off * topk,
+                    b_rk_w + (size_t)off * topk, topk, renorm_floor, true);
+            }
             p_router.end();
             if (!mok) throw std::runtime_error("prefill batch MoE router failed");
 
@@ -821,44 +767,56 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 throw std::runtime_error("prefill batch shared expert failed");
             p_sh.end();
 
-            PrefillProf::Scope p_pool(prof, 7);
             if (prefill_prob_state.empty() ||
                 il >= static_cast<int>(prefill_prob_state.size()) ||
                 !prefill_prob_state[(size_t)il])
                 throw std::runtime_error("prefill batch prob state missing");
             float * prob_state = prefill_prob_state[(size_t)il];
-            int ready_n = 0;
-            {
-                // Chunk-staged Mode A pool: the first chunk has no prior
-                // aggregate (publishes the warmup-filled pool as-is); later
-                // chunks publish the aggregate saved by the previous chunk,
-                // then this chunk's probs overwrite it for the next boundary.
-                const float * step_arg = (position == prefill_warm) ? nullptr : prob_state;
-                if (!cache->stepModeAPool(il, step_arg, &ready_n))
-                    throw std::runtime_error("prefill batch stepModeAPool failed");
-                if (!gpu_prefill_prob_mean_update_f32(gpu, b_probs, prob_state,
-                                                      m, n_exp, 0))
-                    throw std::runtime_error("prefill batch prob state update failed");
+            // Fixed staged-pool/MoE sub-windows: every 32-token window evolves
+            // the Mode A pool identically regardless of the compute chunk size,
+            // and each token keeps the same masked top-k decision.
+            for (int off = 0; off < m; off += pool_step) {
+                const int cnt = std::min(pool_step, m - off);
+                const int sub_pos = position + off;
+                const float * sub_probs = b_probs + (size_t)off * n_exp;
+                int ready_n = 0;
+                { PrefillProf::Scope p_pool(prof, 7);
+                  const float * step_arg = (sub_pos == prefill_warm) ? nullptr : prob_state;
+                  if (!cache->stepModeAPool(il, step_arg, &ready_n))
+                      throw std::runtime_error("prefill batch stepModeAPool failed");
+                  // Enqueued after the D2H of the previous aggregate (stream
+                  // FIFO) so the copied aggregate is the completed window.
+                  if (!gpu_prefill_prob_mean_update_f32(gpu, sub_probs, prob_state,
+                                                        cnt, n_exp, 0))
+                      throw std::runtime_error("prefill batch prob state update failed");
+                  const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
+                  if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
+                      throw std::runtime_error("prefill batch slot map wait failed");
+                  const int32_t * map_dev = cache->slotMapDevice(il);
+                  if (!map_dev ||
+                      !gpu_moe_pool_topk_f32(gpu, sub_probs, map_dev,
+                                             b_tok_e + (size_t)off * topk,
+                                             b_tok_w + (size_t)off * topk,
+                                             cnt, n_exp, topk, renorm_floor, true))
+                      throw std::runtime_error("prefill batch pool topk failed");
+                  p_pool.end(); }
+                { PrefillProf::Scope p_moe(prof, 8);
+                  GpuMoeGroupedArgs args;
+                  cache->buildMoeArgs(il, cnt, b_cur + (size_t)off * hidden,
+                                      b_routed + (size_t)off * hidden, args);
+                  args.token_experts = b_tok_e + (size_t)off * topk;
+                  args.token_weights = b_tok_w + (size_t)off * topk;
+                  if (!gpu_moe_grouped(gpu, args))
+                      throw std::runtime_error("prefill batch moe_grouped failed");
+                  p_moe.end(); }
+                ++chain->counters().w4_expert_launches;
+                if (off + cnt < m) {
+                    // Match the canonical per-token sync completion at each
+                    // 32-token boundary (D2H harvest + expert H2D ready).
+                    if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
+                        throw std::runtime_error("prefill batch pool fence failed");
+                }
             }
-            const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
-            if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
-                throw std::runtime_error("prefill batch slot map wait failed");
-            const int32_t * map_dev = cache->slotMapDevice(il);
-            if (!map_dev ||
-                !gpu_moe_pool_topk_f32(gpu, b_probs, map_dev, b_tok_e, b_tok_w,
-                                       m, n_exp, topk, renorm_floor, true))
-                throw std::runtime_error("prefill batch pool topk failed");
-            p_pool.end();
-
-            PrefillProf::Scope p_moe(prof, 8);
-            GpuMoeGroupedArgs args;
-            cache->buildMoeArgs(il, m, b_cur, b_routed, args);
-            args.token_experts = b_tok_e;
-            args.token_weights = b_tok_w;
-            if (!gpu_moe_grouped(gpu, args))
-                throw std::runtime_error("prefill batch moe_grouped failed");
-            p_moe.end();
-            ++chain->counters().w4_expert_launches;
 
             if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
                 for (int i = 0; i < m; ++i) {
@@ -889,7 +847,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
 
     // Drain compute once before caller continues canonical single-token forward
     // (which does its own HC state upload / token boundary).
-    if (!gpu_compute_sync(gpu)) throw std::runtime_error("prefill batch final sync failed");
+    if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
+        throw std::runtime_error("prefill batch final sync failed");
     prefill_total_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_start).count();
     prof.report();
