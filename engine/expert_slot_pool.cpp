@@ -144,9 +144,10 @@ ExpertCache::~ExpertCache() {
             // W9-B/A2: copySync above drained every copy; release any residual
             // async-demand / prefetch event handles so the backend event table
             // returns to zero at teardown (events_live hygiene).
-            for (uint64_t ev : s.events) {
-                be_->eventSync(ev);
-                be_->eventRelease(ev);
+            if (!s.events.empty()) {
+                for (uint64_t ev : s.events) be_->eventSync(ev);
+                completeSlotLeases(s);
+                for (uint64_t ev : s.events) be_->eventRelease(ev);
             }
             s.events.clear();
             s.demand_async = false;

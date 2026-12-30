@@ -364,11 +364,28 @@ public:
     // to expose ONLY Ready slots.  Returns mapped Ready count via out param.
     bool stepModeAPool(int layer, const float * probs_dev,
                        int * ready_count_out = nullptr);
+    // Host-aggregate variant for chunked prefill: the caller has already
+    // computed the previous window's router-prob aggregate on the host
+    // (host_prob_agg may be null before the EMA is seeded).  Skips the
+    // per-step async D2H ring entirely and applies host_prob_agg to the EMA
+    // with the exact same update as the ring harvest.
+    bool stepModeAPoolHost(int layer, const float * host_prob_agg,
+                           int * ready_count_out = nullptr);
+    // Apply a host router-prob aggregate to the layer's Mode A EMA directly
+    // (used to flush the trailing precomputed window aggregate at the
+    // batched->canonical transition).  No-op for null.
+    void applyModeAProbAggregate(int layer, const float * host_prob_agg);
     // Blocking drain of in-flight Mode A prefetch loads for one layer:
     // waits each Loading slot's copy events and promotes them to Ready.
     // Callers that defer compute past a canonical sub-window boundary use
     // this to keep the next stepModeAPool's Ready set/trajectory identical.
     void waitModeAPrefetch(int layer);
+    // Optimistic non-blocking promotion for batched prefill: arms each
+    // Loading slot's H2D events as compute-stream waits (no host block) and
+    // publishes the slots Ready so the next step's Ready map matches the
+    // canonical poll.  Lease completion + event release are reaped later once
+    // the events are ready (or synchronously before an eviction reuses it).
+    void promoteModeALoadingAsync(int layer);
     // Optional pre-eviction hook invoked on the host immediately before a
     // Mode A admission commits an eviction of victim_expert out of victim_slot
     // and before the compute-marker overwrite fence is recorded.  A caller
@@ -516,6 +533,7 @@ private:
         int gate_pool = -1, up_pool = -1, down_pool = -1;
         ExpertHostSource host;
         std::vector<void *> pin_ranges;  // owned page-aligned bases (hipHostRegister'd)
+        std::vector<std::pair<int, uint64_t>> pending_prom; // optimistic Ready slots
 
         int32_t * map_dev[2] = {nullptr, nullptr};
         uint64_t map_lease[2] = {0, 0};
@@ -604,6 +622,11 @@ private:
     void onForwardWrap();
     void applyEnvPolicy();
     size_t pollPoolSlots(LayerPool & p);
+    void reapPromotedModeA(LayerPool & p);
+    bool stepModeAPoolImpl(int layer, const float * probs_dev,
+                           const float * host_prob_agg,
+                           int * ready_count_out);
+    static void applyModeAProbEMA(ModeAState & m, const float * hp);
     static std::vector<uint16_t> dedup(const std::vector<uint16_t> & in);
 };
 
