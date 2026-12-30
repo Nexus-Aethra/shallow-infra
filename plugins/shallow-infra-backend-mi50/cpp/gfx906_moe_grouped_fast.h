@@ -496,7 +496,8 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
         if (!fast_pair_env_enabled()) return false;
         constexpr size_t kMaxLds = 48u * 1024u;
         if ((a.hidden % 256) != 0 || (a.ff % 256) != 0) return false;
-        const bool use_q6k_pair = (KindDown == 3) && q6k_pair_env_enabled();
+        const bool use_q6k_pair = (KindDown == 3) && q6k_pair_env_enabled() &&
+            ((static_cast<size_t>(a.ff) + a.ff / 16) * sizeof(float) <= kMaxLds);
         const size_t gu_lds = (static_cast<size_t>(a.hidden) + a.hidden / 16) * sizeof(float);
         const size_t d_lds = (KindDown == 3 && !use_q6k_pair)
             ? (static_cast<size_t>(a.ff)) * sizeof(float)
