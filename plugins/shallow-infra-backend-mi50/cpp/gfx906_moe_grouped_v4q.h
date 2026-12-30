@@ -1,6 +1,7 @@
 // Shallow Infra gfx906 — V4q int8 sdot4 expert-segment grouped MoE kernels.
 //
-// Opt-in path (SI_MOE_V4Q=1) for sorted expert segments.  Activations are
+// Default path for sorted expert segments (SI_MOE_V4Q=0 falls back to V4s/V3).
+// Activations are
 // quantized per token per 16-element block to a three-stage int8 decomposition
 // (base 128): x ~= scale * (16384*q_hi + 128*q_mid + q_lo), with
 // scale = maxabs/(127*16384), q_hi in [-127,127], q_mid/q_lo in [-64,64];
@@ -589,7 +590,7 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_grouped_v4q_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Dispatch helpers (opt-in via SI_MOE_V4Q=1; default path unchanged).
+// Dispatch helpers (default enabled; SI_MOE_V4Q=0 falls back to V4s/V3).
 // ---------------------------------------------------------------------------
 inline int v4q_env_int(const char * name, int def) {
     const char * e = getenv(name);
@@ -600,7 +601,7 @@ inline int v4q_env_int(const char * name, int def) {
 inline bool v4q_enabled(const SiGfxMoeGroupedArgs & a) {
     static const int mode = []() -> int {
         const char * e = getenv("SI_MOE_V4Q");
-        return (e != nullptr && e[0] == '1') ? 1 : 0;
+        return (e != nullptr && e[0] == '0') ? 0 : 1;
     }();
     if (!mode) return false;
     if (!a.q_x || !a.q_x_lo || !a.q_x_scale || !a.q_x_sum ||

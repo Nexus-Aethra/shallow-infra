@@ -79,8 +79,8 @@ typedef struct SiGfxMoeGroupedArgs {
     const int32_t * assign_ends;
     int sorted_assign;
 
-    // Optional int8-quantized activation scratch for the opt-in V4q sdot4
-    // kernels (SI_MOE_V4Q=1).  Device pointers supplied by the engine:
+    // Optional int8-quantized activation scratch for the V4q sdot4 kernels
+    // (enabled by default; SI_MOE_V4Q=0 disables V4q).  Device pointers supplied by the engine:
     //   q_x: n_tokens*hidden int8 (q_hi stage)
     //   q_x_lo: 2*n_tokens*hidden int8 (q_mid stage, then q_lo stage)
     //   q_x_scale/q_x_sum: n_tokens*(hidden/16)

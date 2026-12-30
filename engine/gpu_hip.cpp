@@ -750,11 +750,11 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     a.scratch = h->moe_scratch;
     a.scratch_bytes = h->moe_scratch_cap;
 
-    // Opt-in V4q sdot4 path: allocate/reuse the int8 activation-quantization
-    // scratch only when SI_MOE_V4Q=1 so the default path is untouched.
+    // V4q sdot4 path is enabled by default; SI_MOE_V4Q=0 restores the legacy
+    // V4s/V3 path and skips this scratch allocation.
     static const bool moe_v4q = [] {
         const char * e = std::getenv("SI_MOE_V4Q");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0');
     }();
     if (moe_v4q && (args.hidden % 16) == 0 && (args.ff % 16) == 0) {
         auto align256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
