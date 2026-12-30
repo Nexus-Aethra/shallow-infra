@@ -381,9 +381,29 @@ class EngineHandler final : public clevis::plugin::Plugin {
       if (p == std::string::npos) return def;
       p = payload.find('"', p + 1);
       if (p == std::string::npos) return def;
-      size_t e = payload.find('"', p + 1);
-      if (e == std::string::npos) return def;
-      return payload.substr(p + 1, e - p - 1);
+      std::string out;
+      for (size_t i = p + 1; i < payload.size(); ++i) {
+        char c = payload[i];
+        if (c == '\\' && i + 1 < payload.size()) {
+          char n = payload[++i];
+          if (n == 'n') out.push_back('\n');
+          else out.push_back(n);
+        } else if (c == '"') {
+          return out;
+        } else {
+          out.push_back(c);
+        }
+      }
+      return def;
+    };
+    auto jesc = [](const std::string & in) -> std::string {
+      std::string out;
+      for (char c : in) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+        else if (c == '\n') out += "\\n";
+        else if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+      }
+      return out;
     };
     const bool enable = jbool("enable", false);
     const bool start = jbool("start", false);
@@ -392,21 +412,26 @@ class EngineHandler final : public clevis::plugin::Plugin {
       si_timeline_register_stream(gpu_compute_stream(runtime_->gpu()), "GPU compute_stream");
       si_timeline_register_stream(gpu_copy_stream(runtime_->gpu()), "GPU copy_stream");
     }
+    int rc = 0;
     if (!enable && !start) {
       si_timeline_stop();
     } else if (start) {
-      si_timeline_start(path.c_str(), json_int(payload, "tokens", 12),
-                        json_int(payload, "gpu_kernels", 1),
-                        json_int(payload, "gpu_copies", 1));
+      const long long tok = std::max(0LL, json_int(payload, "tokens", 12));
+      const int gk = json_int(payload, "gpu_kernels", 1) ? 1 : 0;
+      const int gc = json_int(payload, "gpu_copies", 1) ? 1 : 0;
+      rc = si_timeline_start(path.c_str(), static_cast<int>(tok), gk, gc);
     } else {
-      si_timeline_arm(path.c_str(), json_int(payload, "start_pos", 0),
-                      json_int(payload, "tokens", 12),
-                      json_int(payload, "gpu_kernels", 1),
-                      json_int(payload, "gpu_copies", 1));
+      const long long spos = std::max(0LL, json_int(payload, "start_pos", 0));
+      const long long tok = std::max(0LL, json_int(payload, "tokens", 12));
+      const int gk = json_int(payload, "gpu_kernels", 1) ? 1 : 0;
+      const int gc = json_int(payload, "gpu_copies", 1) ? 1 : 0;
+      rc = si_timeline_arm(path.c_str(), static_cast<int>(spos),
+                           static_cast<int>(tok), gk, gc);
     }
-    return std::string("{\"ok\":true,\"enabled\":") +
-           (si_timeline_is_enabled() ? "true" : "false") + ",\"path\":\"" +
-           path + "\"}";
+    return std::string("{\"ok\":") + (rc == 0 ? "true" : "false") +
+           ",\"rc\":" + std::to_string(rc) +
+           ",\"enabled\":" + (si_timeline_is_enabled() ? "true" : "false") +
+           ",\"path\":\"" + jesc(path) + "\"}";
   }
 
   static std::vector<uint8_t> json_bytes(const std::string & s) {

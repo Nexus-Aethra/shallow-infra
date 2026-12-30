@@ -18,7 +18,6 @@ namespace {
 
 constexpr int kMaxThreads = 128;
 constexpr int kMaxStreams = 64;
-constexpr size_t kInflightSpinMax = 20000000;
 
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(
@@ -75,14 +74,20 @@ struct CpuSpanRec {
 };
 
 struct GpuSpanRec {
-    void * stream;
-    const char * name;
-    const char * cat;
-    double enq_ms;
-    int cpu_tid;
-    int str_tid;
-    int done;
-    // ev0 / ev1 live in the shared cached_events vector at 2*i, 2*i+1
+    // State machine: 0 = slot claimed / begin in progress (never emitted),
+    //                2 = end_cb finished recording e1 and published slot.
+    // All non-atomic fields of the slot are written by begin (then program order
+    // on the wrapper thread into end_cb) before end_cb release-stores done=2;
+    // stopLocked reads fields only after acquire-loading done==2 (TSan-safe).
+    std::atomic<int> done{0};
+    void * stream = nullptr;
+    const char * name = nullptr;
+    const char * cat = nullptr;
+    double enq_ms = 0.0;
+    int cpu_tid = -1;
+    int str_tid = 0;
+    uint64_t gen = 0;
+    // ev0 / ev1 live in the preallocated cached_events vector at 2*i, 2*i+1
 };
 
 struct ThreadInfo {
@@ -306,6 +311,13 @@ struct Tracer {
             backend_set_mode = reinterpret_cast<SetBackendModeFn>(
                 dlsym(bh, "si_hip_gfx906_trace_set_mode"));
         }
+        // Fallback to globally exported symbols (also used by mock-hook unit test).
+        if (!backend_set_hooks)
+            backend_set_hooks = reinterpret_cast<SetBackendHooksFn>(
+                dlsym(RTLD_DEFAULT, "si_hip_gfx906_trace_set_hooks"));
+        if (!backend_set_mode)
+            backend_set_mode = reinterpret_cast<SetBackendModeFn>(
+                dlsym(RTLD_DEFAULT, "si_hip_gfx906_trace_set_mode"));
     }
 
     void setBackendModeLocked(int mask) {
@@ -326,8 +338,9 @@ struct Tracer {
         drop_gpu.store(0, std::memory_order_relaxed);
         ticks_since_start.store(0, std::memory_order_relaxed);
 
-        if (!cpu_buf) cpu_buf.reset(new CpuSpanRec[max_cpu]);
-        if (!gpu_buf) gpu_buf.reset(new GpuSpanRec[max_gpu]);
+        hip.load();
+        if (!cpu_buf) cpu_buf.reset(new CpuSpanRec[max_cpu]());
+        if (!gpu_buf) gpu_buf.reset(new GpuSpanRec[max_gpu]());
         anchor_ready = false;
 
         const int mask = (gk ? 1 : 0) | (gc ? 2 : 0);
@@ -368,42 +381,51 @@ struct Tracer {
 
     void stopLocked() {
         if (!enabled.load(std::memory_order_relaxed)) return;
-        enabled.store(0, std::memory_order_release);
+        // 1) Stop backend wrappers from issuing new begin callbacks first.
         setBackendModeLocked(0);
-        gen.fetch_add(1, std::memory_order_relaxed);
+        // 2) seq_cst RMW pairs with begin's seq_cst inflight fetch_add + seq_cst
+        //    enabled load: any begin that passed enabled==1 is guaranteed to have
+        //    its inflight reference visible to the loop below.
+        enabled.exchange(0, std::memory_order_seq_cst);
+        gen.fetch_add(1, std::memory_order_acq_rel);
         auto_stop = false;
         armed = false;
         armed_flag.store(0, std::memory_order_release);
 
-        // Wait briefly for any writer that passed the enabled check before stop.
-        for (size_t spins = 0; inflight.load(std::memory_order_acquire) > 0 &&
-                             spins < kInflightSpinMax; ++spins) {}
+        // Each non-null handle returned by gpu_span_begin_cb holds one inflight
+        // reference until its matching gpu_span_end_cb finishes writing the slot.
+        // CPU spans hold an inflight reference while touching cpu_buf.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (inflight.load(std::memory_order_seq_cst) > 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
 
         const size_t n_cpu_raw = cpu_used.load(std::memory_order_relaxed);
         const size_t n_gpu_raw = gpu_used.load(std::memory_order_relaxed);
         const size_t n_cpu = std::min(n_cpu_raw, max_cpu);
         const size_t n_gpu = std::min(n_gpu_raw, max_gpu);
-        const size_t drop_c = drop_cpu.load() + (n_cpu_raw > max_cpu ? n_cpu_raw - max_cpu : 0);
-        const size_t drop_g = drop_gpu.load() + (n_gpu_raw > max_gpu ? n_gpu_raw - max_gpu : 0);
+        // Overflow spans increment both *_used and drop_* once, so drop_* alone
+        // is the exact dropped count (never add n_raw - max a second time).
+        const size_t drop_c = drop_cpu.load(std::memory_order_relaxed);
+        const size_t drop_g = drop_gpu.load(std::memory_order_relaxed);
 
         double scale = 1.0;
         if (n_gpu > 0 && anchor_ready && hip.ok() && anchor_stream) {
-            // Drain traced streams via their last recorded end event (no global
+            // Drain traced streams via their last completed end event (no global
             // sync; only streams we actually touched).
-            void * last_stream[kMaxStreams] = {};
-            void * last_ev[kMaxStreams] = {};
-            int ns = 0;
+            std::vector<std::pair<void *, void *>> last_ev_by_stream;
             for (size_t i = 0; i < n_gpu; ++i) {
-                const GpuSpanRec & g = gpu_buf[i];
-                if (!g.done) continue;
+                GpuSpanRec & g = gpu_buf[i];
+                if (g.done.load(std::memory_order_acquire) != 2) continue;
                 bool found = false;
-                for (int k = 0; k < ns; ++k) {
-                    if (last_stream[k] == g.stream) { last_ev[k] = cached_events[2 * i + 1]; found = true; break; }
+                for (auto & kv : last_ev_by_stream) {
+                    if (kv.first == g.stream) { kv.second = cached_events[2 * i + 1]; found = true; break; }
                 }
-                if (!found && ns < kMaxStreams) { last_stream[ns] = g.stream; last_ev[ns] = cached_events[2 * i + 1]; ++ns; }
+                if (!found) last_ev_by_stream.emplace_back(g.stream, cached_events[2 * i + 1]);
             }
-            for (int k = 0; k < ns; ++k)
-                if (last_ev[k]) (void)hip.sync(last_ev[k]);
+            for (const auto & kv : last_ev_by_stream)
+                if (kv.second) (void)hip.sync(kv.second);
 
             if (hip.record(anchor1, anchor_stream) == 0 && hip.sync(anchor1) == 0) {
                 const double h1 = now_ms();
@@ -418,20 +440,29 @@ struct Tracer {
             }
         }
 
-        // Compute GPU timestamps relative to anchor0.
+        // Compute GPU timestamps relative to anchor0; mark only fully validated
+        // spans so gts0==0 is never used as a valid timestamp fallback.
         std::vector<double> gts0(n_gpu, 0.0), gtdur(n_gpu, 0.0);
+        std::vector<uint8_t> gvalid(n_gpu, 0);
+        size_t n_gpu_emit = 0;
         for (size_t i = 0; i < n_gpu; ++i) {
-            if (!gpu_buf[i].done || !anchor_ready || !hip.ok()) continue;
+            GpuSpanRec & g = gpu_buf[i];
+            if (g.done.load(std::memory_order_acquire) != 2 || !anchor_ready || !hip.ok())
+                continue;
             float ms0 = 0.0f, ms1 = 0.0f;
             void * e0 = cached_events[2 * i];
             void * e1 = cached_events[2 * i + 1];
             if (hip.elapsed(&ms0, anchor0, e0) != 0 ||
                 hip.elapsed(&ms1, anchor0, e1) != 0) continue;
-            gts0[i] = h0_ms + static_cast<double>(ms0) * scale;
-            double t1 = h0_ms + static_cast<double>(ms1) * scale;
-            gtdur[i] = t1 - gts0[i];
-            if (gtdur[i] < 0.0) gtdur[i] = 0.0;
+            if (!(ms0 >= 0.0f) || !(ms1 >= ms0 - 0.05f)) continue;
+            const double ts0 = h0_ms + static_cast<double>(ms0) * scale;
+            const double ts1 = h0_ms + static_cast<double>(ms1) * scale;
+            gts0[i] = ts0;
+            gtdur[i] = ts1 > ts0 ? (ts1 - ts0) : 0.0;
+            gvalid[i] = 1;
+            ++n_gpu_emit;
         }
+        const size_t n_gpu_skip = n_gpu - n_gpu_emit;
 
         // Origin = min timestamp across CPU/GPU spans so trace starts near 0 us.
         double origin = 0.0;
@@ -440,7 +471,7 @@ struct Tracer {
             if (!origin_set || cpu_buf[i].ts_ms < origin) { origin = cpu_buf[i].ts_ms; origin_set = true; }
         }
         for (size_t i = 0; i < n_gpu; ++i) {
-            if (!gpu_buf[i].done) continue;
+            if (!gvalid[i]) continue;
             if (!origin_set || gts0[i] < origin) { origin = gts0[i]; origin_set = true; }
             if (!origin_set || gpu_buf[i].enq_ms < origin) { origin = gpu_buf[i].enq_ms; origin_set = true; }
         }
@@ -451,7 +482,7 @@ struct Tracer {
         ord.reserve(n_cpu + n_gpu * 3 + 16);
         for (size_t i = 0; i < n_cpu; ++i) ord.push_back({cpu_buf[i].ts_ms, 0, i});
         for (size_t i = 0; i < n_gpu; ++i) {
-            if (!gpu_buf[i].done) continue;
+            if (!gvalid[i]) continue;
             ord.push_back({gts0[i], 1, i});
             if (gpu_buf[i].cpu_tid >= 0) {
                 ord.push_back({gpu_buf[i].enq_ms, 2, i});
@@ -473,26 +504,39 @@ struct Tracer {
         std::setvbuf(f, wbuf.data(), _IOFBF, wbuf.size());
 
         std::fprintf(f, "{\"traceEvents\":[\n");
-        std::fprintf(f, "{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"CPU Threads\"}},\n");
-        std::fprintf(f, "{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":2,\"tid\":0,\"args\":{\"name\":\"GPU Streams\"}},\n");
+        bool first_item = true;
+        auto sep = [&]() {
+            if (!first_item) std::fputs(",\n", f);
+            first_item = false;
+        };
+
+        sep();
+        std::fprintf(f, "{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"tid\":0,\"args\":{\"name\":\"CPU Threads\"}}");
+        sep();
+        std::fprintf(f, "{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":2,\"tid\":0,\"args\":{\"name\":\"GPU Streams\"}}");
 
         int nthreads_snap = n_threads.load();
         for (int t = 0; t < nthreads_snap; ++t) {
             std::string lb;
             { std::lock_guard<std::mutex> lk(reg_mu); lb = threads[t].label; }
             if (lb.empty()) { char b[64]; std::snprintf(b, sizeof(b), "CPU thread %d", t); lb = b; }
-            std::fprintf(f, "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"args\":{\"name\":\"%s\"}},\n",
+            sep();
+            std::fprintf(f, "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"args\":{\"name\":\"%s\"}}",
                          t, jsonEsc(lb).c_str());
         }
         int nstreams_snap = n_streams.load();
         for (int s = 0; s < nstreams_snap; ++s) {
-            std::fprintf(f, "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":2,\"tid\":%d,\"args\":{\"name\":\"%s\"}},\n",
-                         s, jsonEsc(streams[s].label).c_str());
+            std::string slb;
+            { std::lock_guard<std::mutex> lk(reg_mu); slb = streams[s].label; }
+            sep();
+            std::fprintf(f, "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":2,\"tid\":%d,\"args\":{\"name\":\"%s\"}}",
+                         s, jsonEsc(slb).c_str());
         }
 
         for (size_t k = 0; k < ord.size(); ++k) {
             const Order & o = ord[k];
             const double ts_us = (o.ts - origin) * 1000.0;
+            sep();
             if (o.kind == 0) {
                 const CpuSpanRec & c = cpu_buf[o.idx];
                 std::fprintf(f, "{\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"X\",\"pid\":1,\"tid\":%d,\"ts\":%.2f,\"dur\":%.2f,\"args\":{\"arg\":%d}}",
@@ -515,21 +559,21 @@ struct Tracer {
                 std::fprintf(f, "{\"name\":\"launch_to_gpu\",\"cat\":\"flow\",\"ph\":\"f\",\"pid\":2,\"tid\":%d,\"ts\":%.2f,\"id\":%zu}",
                              g.str_tid, ts_us, o.idx + 1);
             }
-            std::fprintf(f, "%s", (k + 1 < ord.size()) ? ",\n" : "\n");
         }
+        std::fputs("\n", f);
 
-        std::fprintf(f, "],\"otherData\":{\"cpu_spans\":%zu,\"gpu_spans\":%zu,\"dropped_cpu\":%zu,\"dropped_gpu\":%zu,\"origin_ms\":%.3f}}\n",
-                     n_cpu, n_gpu, drop_c, drop_g, origin);
+        std::fprintf(f, "],\"otherData\":{\"cpu_spans\":%zu,\"gpu_spans\":%zu,\"dropped_cpu\":%zu,\"dropped_gpu\":%zu,\"gpu_skipped\":%zu,\"origin_ms\":%.3f}}\n",
+                     n_cpu, n_gpu_emit, drop_c, drop_g, n_gpu_skip, origin);
         std::fclose(f);
 
-        std::fprintf(stderr, "[timeline] wrote %s: cpu_spans=%zu gpu_spans=%zu dropped_cpu=%zu dropped_gpu=%zu\n",
-                     out_path.c_str(), n_cpu, n_gpu, drop_c, drop_g);
+        std::fprintf(stderr, "[timeline] wrote %s: cpu_spans=%zu gpu_spans=%zu dropped_cpu=%zu dropped_gpu=%zu gpu_skipped=%zu\n",
+                     out_path.c_str(), n_cpu, n_gpu_emit, drop_c, drop_g, n_gpu_skip);
         std::fflush(stderr);
         anchor_ready = false;
     }
 
     void onTokenTick(int pos) {
-        // Lock-free idle fast path: 1 atomic load when trace is not armed/active.
+        // Lock-free idle fast path: 2 atomic loads when trace is not armed/active.
         if (!enabled.load(std::memory_order_acquire) &&
             armed_flag.load(std::memory_order_acquire) == 0) return;
 
@@ -542,7 +586,7 @@ struct Tracer {
         }
         std::lock_guard<std::mutex> lk(ctrl_mu);
         if (enabled.load(std::memory_order_relaxed)) return;
-        if (armed && pos == arm_start_pos) {
+        if (armed && pos >= arm_start_pos) {
             startLocked(out_path, cfg_tokens, cfg_gpu_kernels, cfg_gpu_copies);
         }
     }
@@ -566,53 +610,62 @@ struct Tracer {
         cfg_gpu_copies = gc;
         armed = true;
         armed_flag.store(1, std::memory_order_release);
-        armed_flag.store(1, std::memory_order_release);
     }
 };
 
 static void * gpu_span_begin_cb(const char * cat, const char * name, void * stream) {
     Tracer & T = Tracer::inst();
-    if (!T.enabled.load(std::memory_order_relaxed)) return nullptr;
-    if (!stream) return nullptr;
-    size_t i = T.gpu_used.fetch_add(1, std::memory_order_relaxed);
-    if (i >= T.max_gpu) {
-        T.drop_gpu.fetch_add(1, std::memory_order_relaxed);
+    if (!stream || !T.enabled.load(std::memory_order_acquire)) return nullptr;
+    // Claim an inflight reference covering the ENTIRE begin -> end wrapper window.
+    // seq_cst ordering pairs with stopLocked's enabled.exchange(0, seq_cst).
+    T.inflight.fetch_add(1, std::memory_order_seq_cst);
+    if (!T.enabled.load(std::memory_order_seq_cst)) {
+        T.inflight.fetch_sub(1, std::memory_order_acq_rel);
         return nullptr;
     }
-    T.inflight.fetch_add(1, std::memory_order_acquire);
-    // Ensure anchor exists if stream wasn't known at start.
-    if (!T.anchor_ready) {
-        // Best-effort lazy anchor on this stream if compute stream wasn't bound.
-        std::lock_guard<std::mutex> lk(T.ctrl_mu);
-        if (!T.anchor_ready) T.initAnchor(stream);
+    // Track lookup uses reg_mu only (never ctrl_mu -> no lock-order cycle with stop).
+    const int cpu_tid = T.currentThreadId("CPU launch/copy 线程");
+    const int str_tid = T.streamTrackId(stream);
+    const uint64_t gen = T.gen.load(std::memory_order_acquire);
+    const size_t i = T.gpu_used.fetch_add(1, std::memory_order_relaxed);
+    if (i >= T.max_gpu || !T.hip.ok() || T.cached_events.size() < 2 * T.max_gpu) {
+        if (i >= T.max_gpu) T.drop_gpu.fetch_add(1, std::memory_order_relaxed);
+        T.inflight.fetch_sub(1, std::memory_order_acq_rel);
+        return nullptr;
     }
     void * ev0 = T.cached_events[2 * i];
-    void * ev1 = T.cached_events[2 * i + 1];
-    bool ok_rec = T.hip.ok() && (T.hip.record(ev0, stream) == 0);
+    if (T.hip.record(ev0, stream) != 0) {
+        T.inflight.fetch_sub(1, std::memory_order_acq_rel);
+        return nullptr; // handle null -> inflight already released here
+    }
     GpuSpanRec & g = T.gpu_buf[i];
+    g.done.store(0, std::memory_order_relaxed); // reset reused slot before field writes
     g.stream = stream;
-    g.name = name;
-    g.cat = cat;
+    g.name = name ? name : "?";
+    g.cat = cat ? cat : "gpu_kernel";
     g.enq_ms = now_ms();
-    g.cpu_tid = T.currentThreadId("CPU launch/copy 线程");
-    g.str_tid = T.streamTrackId(stream);
-    g.done = 0;
-    (void)ev1;
-    T.inflight.fetch_sub(1, std::memory_order_release);
-    if (!ok_rec) return nullptr;
+    g.cpu_tid = cpu_tid;
+    g.str_tid = str_tid;
+    g.gen = gen;
+    // Do NOT decrement inflight here: ownership transfers to returned handle,
+    // and gpu_span_end_cb releases it after recording e1 and publishing done=2.
     return reinterpret_cast<void *>(i + 1);
 }
 
 static void gpu_span_end_cb(void * handle) {
     if (!handle) return;
-    size_t i = reinterpret_cast<size_t>(handle) - 1;
     Tracer & T = Tracer::inst();
-    T.inflight.fetch_add(1, std::memory_order_acquire);
-    if (T.gpu_buf && i < T.max_gpu) {
-        if (T.hip.ok()) (void)T.hip.record(T.cached_events[2 * i + 1], T.gpu_buf[i].stream);
-        T.gpu_buf[i].done = 1;
+    const size_t i = reinterpret_cast<size_t>(handle) - 1;
+    if (i < T.max_gpu && T.gpu_buf) {
+        GpuSpanRec & g = T.gpu_buf[i];
+        // Same wrapper thread as begin -> program order guarantees g.stream ready.
+        if (T.hip.ok() && g.stream && T.cached_events.size() >= 2 * (i + 1))
+            (void)T.hip.record(T.cached_events[2 * i + 1], g.stream);
+        // Release-store publishes ALL slot fields to stopLocked's acquire-load.
+        g.done.store(2, std::memory_order_release);
     }
-    T.inflight.fetch_sub(1, std::memory_order_release);
+    // Release the pair's inflight reference held since gpu_span_begin_cb.
+    T.inflight.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 } // namespace
@@ -621,18 +674,20 @@ extern "C" {
 
 int si_timeline_span_begin(const char * name, const char * cat, int arg) {
     Tracer & T = Tracer::inst();
-    if (!T.enabled.load(std::memory_order_relaxed)) return 0;
-    T.inflight.fetch_add(1, std::memory_order_acquire);
-    if (!T.enabled.load(std::memory_order_acquire)) {
-        T.inflight.fetch_sub(1, std::memory_order_release);
+    if (!T.enabled.load(std::memory_order_acquire)) return 0;
+    if (tls.tid < 0 || tls.tid >= T.n_threads.load(std::memory_order_acquire)) {
+        if (T.currentThreadId("CPU thread") < 0) return 0;
+    }
+    T.inflight.fetch_add(1, std::memory_order_seq_cst);
+    if (!T.enabled.load(std::memory_order_seq_cst)) {
+        T.inflight.fetch_sub(1, std::memory_order_acq_rel);
         return 0;
     }
-    const uint64_t gen = T.gen.load(std::memory_order_relaxed);
-    if (tls.tid < 0 || tls.tid >= T.n_threads.load(std::memory_order_acquire))
-        tls.tid = T.currentThreadId("CPU thread");
-    if (!tls.stack.empty() && tls.stack.back().gen != gen) tls.stack.clear();
+    const uint64_t gen = T.gen.load(std::memory_order_acquire);
+    // Strictly one push per successful begin; span_end always pops exactly one
+    // entry (never clear() mid-nesting), so LIFO pairing survives cross-gen stop.
     tls.stack.push_back({name, cat, arg, now_ms(), tls.tid, gen});
-    T.inflight.fetch_sub(1, std::memory_order_release);
+    T.inflight.fetch_sub(1, std::memory_order_acq_rel);
     return 1;
 }
 
@@ -641,23 +696,20 @@ void si_timeline_span_end(void) {
     OpenSpan o = tls.stack.back();
     tls.stack.pop_back();
     Tracer & T = Tracer::inst();
-    const uint64_t gen = T.gen.load(std::memory_order_relaxed);
-    if (o.gen != gen) return;
-    T.inflight.fetch_add(1, std::memory_order_acquire);
-    if (!T.enabled.load(std::memory_order_acquire) || o.gen != T.gen.load(std::memory_order_relaxed)) {
-        T.inflight.fetch_sub(1, std::memory_order_release);
-        return;
+    T.inflight.fetch_add(1, std::memory_order_seq_cst);
+    if (T.enabled.load(std::memory_order_seq_cst) &&
+        o.gen == T.gen.load(std::memory_order_acquire) && T.cpu_buf) {
+        const double end_ms = now_ms();
+        const size_t idx = T.cpu_used.fetch_add(1, std::memory_order_relaxed);
+        if (idx < T.max_cpu) {
+            CpuSpanRec & c = T.cpu_buf[idx];
+            c.name = o.name; c.cat = o.cat; c.tid = o.tid; c.arg = o.arg;
+            c.ts_ms = o.ts_ms; c.dur_ms = end_ms - o.ts_ms;
+        } else {
+            T.drop_cpu.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    const double end_ms = now_ms();
-    const size_t idx = T.cpu_used.fetch_add(1, std::memory_order_relaxed);
-    if (idx < T.max_cpu && T.cpu_buf) {
-        CpuSpanRec & c = T.cpu_buf[idx];
-        c.name = o.name; c.cat = o.cat; c.tid = o.tid; c.arg = o.arg;
-        c.ts_ms = o.ts_ms; c.dur_ms = end_ms - o.ts_ms;
-    } else {
-        T.drop_cpu.fetch_add(1, std::memory_order_relaxed);
-    }
-    T.inflight.fetch_sub(1, std::memory_order_release);
+    T.inflight.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 void si_timeline_name_thread(const char * label) {

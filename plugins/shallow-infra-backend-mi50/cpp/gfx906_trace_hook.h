@@ -1,7 +1,7 @@
 #pragma once
 // Optional GPU launch/copy trace hook C ABI exported by the MI50 backend.
 // Engine core registers callbacks here and enables a bitmask mode. When mode
-// is 0 the --wrap entry points perform a single relaxed load and call __real_*.
+// is 0 the --wrap entry points perform a single acquire load and call __real_*.
 
 #if defined(_WIN32)
 #define SI_BACKEND_TRACE_API __declspec(dllexport)

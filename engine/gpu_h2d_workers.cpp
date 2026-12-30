@@ -26,33 +26,33 @@ void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
             h->copy_queue.pop_front();
         }
         {
-        SiTraceSpan sp("h2d_worker_job", "copy_worker");
-        int rc = -1;
-        const void * src = job.src;
-        if (job.stage_dst && job.nbytes > 0) {
-            std::memcpy(job.stage_dst, job.src, job.nbytes);
-            src = job.stage_dst;
-        }
-        if (h->copy_fence_ev)
-            rc = si_hip_gfx906_stream_wait_event(stream, h->copy_fence_ev);
-        if (rc == 0)
-            rc = si_hip_gfx906_mem_h2d(job.dst, src, job.nbytes, stream);
-        if (rc == 0 && job.stage_idx >= 0)
-            rc = si_hip_gfx906_event_record(h->stage_slabs[job.stage_idx].ev, stream);
-        if (rc == 0) rc = si_hip_gfx906_event_record(job.ev, stream);
-        if (auto * st = pr_state_slot(h, job.ev, false)) {
-            const int prev = st->exchange(rc == 0 ? 0 : 3, std::memory_order_acq_rel);
-            if (prev == 2) {
-                std::lock_guard<std::mutex> lk(h->pr_mtx);
-                h->pr_recycled.push_back(job.ev);
+            SiTraceSpan sp("h2d_worker_job", "copy_worker");
+            int rc = -1;
+            const void * src = job.src;
+            if (job.stage_dst && job.nbytes > 0) {
+                std::memcpy(job.stage_dst, job.src, job.nbytes);
+                src = job.stage_dst;
+            }
+            if (h->copy_fence_ev)
+                rc = si_hip_gfx906_stream_wait_event(stream, h->copy_fence_ev);
+            if (rc == 0)
+                rc = si_hip_gfx906_mem_h2d(job.dst, src, job.nbytes, stream);
+            if (rc == 0 && job.stage_idx >= 0)
+                rc = si_hip_gfx906_event_record(h->stage_slabs[job.stage_idx].ev, stream);
+            if (rc == 0) rc = si_hip_gfx906_event_record(job.ev, stream);
+            if (auto * st = pr_state_slot(h, job.ev, false)) {
+                const int prev = st->exchange(rc == 0 ? 0 : 3, std::memory_order_acq_rel);
+                if (prev == 2) {
+                    std::lock_guard<std::mutex> lk(h->pr_mtx);
+                    h->pr_recycled.push_back(job.ev);
+                }
+            }
+            if (job.batch) {
+                std::lock_guard<std::mutex> lk(job.batch->m);
+                job.batch->ok[job.idx] = (rc == 0);
+                if (--job.batch->pending == 0) job.batch->cv.notify_all();
             }
         }
-        if (job.batch) {
-            std::lock_guard<std::mutex> lk(job.batch->m);
-            job.batch->ok[job.idx] = (rc == 0);
-            if (--job.batch->pending == 0) job.batch->cv.notify_all();
-        }
-            }
 }
 }
 

@@ -43,7 +43,7 @@
     - `gdn` 或 `qsa`（按层类型 `L.recr` 区分，`args.arg` 记录层号）
     - `moe_fwd` → `moe_router` / `moe_shared` / `stepModeAPool`（内部嵌套 `ma_poll`/`ma_harv`/`ma_d2h`/`ma_adm`/`ma_map`）/ `moe_topk` / `moe_grouped`
   - `head_lm`（lm_head GEMV 发射段）与 `head_downloadSync`（D2H + host 同步等待段）
-- 独立并行线程轨道：`CPU expert predictor`（`predictor_step` 每次 `runOnce`，不含 sleep）、`CPU H2D copy worker`（`h2d_worker_job`，锁内 pop 任务不计入 span，只记录锁外 H2D 提交与 batch 通知）、其他调用 `si_timeline_name_thread` 的线程（默认未命名发射线程标 `CPU launch/copy 线程`）。
+- 独立并行线程轨道：`CPU expert predictor`（`predictor_step` 每次 `runOnce`，不含 sleep）、`CPU H2D copy worker`（`h2d_worker_job`，锁内 pop 任务不计入 span，只记录锁外 H2D 提交与 batch 通知）、其他调用 `si_timeline_name_thread` 的线程（默认未命名发射线程标 `CPU launch/copy 线程`）。`arm` 触发条件为 `pos >= start_pos`（到达或越过起始位置的第一个 token 触发），自动停止在第 `tokens` 个 `token_tick` 边界。
 
 ### GPU 泳道（backend `--wrap` 采集）
 - `hipLaunchKernel`：GPU kernel 真实执行区间（名称由 backend 自身 ELF `.symtab` 精确解析 `__device_stub__*`（`STT_FUNC`）与 kernel 占位对象（`STT_OBJECT`、`_Z`/`_ZN` mangled 名）精确地址符号并 demangle（去返回类型与参数表），覆盖 HIP fatbin 的两种函数指针形态）。
@@ -51,7 +51,7 @@
 
 ### 容量与溢出保护
 - 默认预分配 `CPU spans` 1,000,000 条、`GPU spans` 24,000 条（可用 `SI_TIMELINE_MAX_CPU_SPANS` / `SI_TIMELINE_MAX_GPU_SPANS` 调整）；事件池在 `start` 时一次性按需扩容并跨多次采集缓存复用，**采集过程中不分配/创建 HIP event**。
-- 超过容量的新 span 静默丢弃计数（`dropped` 计数写入 trace 尾部 metadata 与 stderr 汇总），绝不越界。
+- 超过容量的新 span 计入 `dropped_cpu` / `dropped_gpu`（每次溢出只计一次，不重复累加 `used - max`），写入 `otherData` 与 stderr 汇总，绝不越界；若某 GPU span 未完成或时间戳无效（`done!=2` / elapsed 失败 / anchor 未就绪）则跳过输出并在 `otherData.gpu_skipped` 显式计数，绝不用 `ts=0` 兜底污染时间轴。
 
 ## 5. 输出与可视化
 
@@ -62,3 +62,11 @@
    - category 配色与按名称过滤高亮（如输入 `moe`）。
 2.1 命令行汇总脚本 `python3 tools/timeline_summary.py trace.json`：直接打印 CPU 各线程各 span 次数/累计/均时与 GPU 各流各 kernel 次数/累计/均时，方便脚本化分析。
 3. 仅影响观测与输出文件，**不改任何计算路径、路由/池策略或数值结果**；开启采集会产生额外 `hipEventRecord` 开销（属采集开销，关闭时为零），报告中开启态 TPS 仅作观测参考，不与无观测基线混比。
+
+### 并发安全模型（首轮独立审核 B1 整改后）
+- `gpu_span_begin_cb` 先 `inflight.fetch_add(1, seq_cst)` 再 `enabled.load(seq_cst)` 二次确认（`stopLocked` 先关 backend `mode=0` 再 `enabled.exchange(0, seq_cst)`），配对 `stop` 自旋必然看到所有已进入临界区的引用。
+- 每个非空 GPU handle 自 `begin` 成功持有 `inflight` 引用直到 `end_cb` 录完 `e1` 并 `done.store(2, release)` 后才释放；`begin` 所有失败/关闭路径返回 `nullptr` 前自行释放引用。wrapper 无条件 `end(h)`（`h` 为空立即返回），故引用严格 1:1 平衡。
+- 槽位字段只由同一线程 `begin` 写入、程序顺序进入同线程 `end_cb`，`end_cb` 最后 release-store `done=2`；`stop` 只在 acquire-load `done==2` 后读取字段，构成单一 release/acquire happens-before 链（TSan 验证零告警）。`stop` 有 2 秒兜底超时，超时未完成槽因 `done!=2` 被跳过，不会解引用未初始化 `name`。
+- GPU 回调绝不获取 `ctrl_mu`（anchor 只在 `startLocked` 锁内初始化，RPC 路径在 `start` 前先注册 compute/copy stream），`cached_events` 首次扩容到 `2*max_gpu` 后不再重分配。
+- CPU `tls.stack` 每次成功 `begin` 严格 push 一项、`span_end` 严格 LIFO pop 一项（跨 gen 项只丢弃自身、绝不 `clear()` 栈），跨代手动 `stop/start` 不破坏嵌套配对。
+- 口径说明：tracer 内部的 `hipEventSynchronize` 经 `dlsym` 直调（不在 engine `note_host_sync` 计数内）：采集中途热路径零 host sync；host sync 仅发生在 `start` 锚点 `anchor0`（1 次）与 `stop` 时各被测流尾事件排空 + `anchor1`（共流数次，非每 token、非每 kernel）。当前仅拦截首个命中的 backend `.so`（标准运行只用 `libclevis_shallow_infra_backend_mi50.so`）。

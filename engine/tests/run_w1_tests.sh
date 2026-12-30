@@ -109,7 +109,7 @@ build_cpu_test test_vram_manager
 build_cpu_test test_vram_residency
 
 echo "== build test_timeline_trace (CPU only) =="
-g++ -O2 -std=c++17 -Wall -Wextra -I. \
+g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -I. \
   tests/test_timeline_trace.cpp timeline_trace.cpp -ldl -pthread -o "$BUILD_DIR/test_timeline_trace" \
   2>&1 | tee "$LOG_DIR/test_timeline_trace_build.log"
 

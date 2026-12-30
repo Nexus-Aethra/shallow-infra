@@ -108,7 +108,7 @@ void load_elf_symbols() {
         for (const Elf64_Sym & s : syms) {
             if (s.st_value == 0 || s.st_name == 0 || s.st_name >= strsz) continue;
             const char * nm = strs.data() + s.st_name;
-            if (strnlen(nm, strsz - s.st_name) == 0) continue;
+            if (strnlen(nm, strsz - s.st_name) == strsz - s.st_name) continue;
             const bool is_stub = std::strncmp(nm, "__device_stub__", 15) == 0;
             const bool is_kobj = nm[0] == '_' && nm[1] == 'Z' && nm[2] &&
                 ((nm[2] >= '0' && nm[2] <= '9') || nm[2] == 'N');
