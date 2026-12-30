@@ -108,6 +108,90 @@ struct PleRing {
     }
 };
 
+// Cross-sub-window MoE batching bookkeeping.  Keeps the fixed 32-token
+// Mode A pool trajectory while deferring all sub-window MoE work to one
+// grouped call per chunk: experts used by earlier sub-windows are pinned via
+// planLayer (InUse, not evictable by Mode A admissions), and a union slot map
+// overlaying those pinned slots on the Ready-only pool map is uploaded for
+// later pool top-k steps and the final batched MoE launch.
+struct MoeBatchState {
+    int n_exp = 0;
+    int max_subs = 0;
+    int32_t * dev_map = nullptr;
+    int32_t * pin_base = nullptr;
+    bool map_valid = false;
+    PinnedHostBuf pin_owner;
+    std::vector<int32_t> union_map, map_last, pinned_slot, host_tok;
+    std::vector<uint8_t> pinned;
+    std::vector<uint16_t> new_pin;
+
+    void init(GpuHandle * gpu, BatchScratch & sc, int n_exp_, int max_subs_) {
+        n_exp = n_exp_;
+        max_subs = max_subs_;
+        dev_map = static_cast<int32_t *>(sc.alloc((size_t)n_exp * sizeof(int32_t)));
+        pin_owner.gpu = gpu;
+        pin_owner.bytes =
+            (((size_t)max_subs * (size_t)n_exp * sizeof(int32_t)) + 4095u) & ~size_t(4095u);
+        if (posix_memalign(&pin_owner.p, 4096, pin_owner.bytes ? pin_owner.bytes : 4096) != 0)
+            throw std::runtime_error("prefill batch moe map pin alloc failed");
+        std::memset(pin_owner.p, 0, pin_owner.bytes ? pin_owner.bytes : 4096);
+        pin_owner.reg = (gpu_host_register(pin_owner.p, pin_owner.bytes) == 0);
+        pin_base = static_cast<int32_t *>(pin_owner.p);
+        union_map.assign((size_t)n_exp, -1);
+        map_last.assign((size_t)n_exp, -1);
+        pinned.assign((size_t)n_exp, 0);
+        pinned_slot.assign((size_t)n_exp, -1);
+    }
+
+    void begin_layer() {
+        std::fill(pinned.begin(), pinned.end(), uint8_t(0));
+        std::fill(pinned_slot.begin(), pinned_slot.end(), -1);
+        map_valid = false;
+    }
+
+    const int32_t * prepare_map(GpuHandle * gpu, ExpertCache * cache, int il, int sub_idx) {
+        const std::vector<int32_t> & cur = cache->slotMapHost(il);
+        for (int e = 0; e < n_exp; ++e)
+            union_map[(size_t)e] = pinned[(size_t)e] ? pinned_slot[(size_t)e] : cur[(size_t)e];
+        if (!map_valid ||
+            std::memcmp(union_map.data(), map_last.data(), (size_t)n_exp * sizeof(int32_t)) != 0) {
+            int32_t * dstp = pin_base + (size_t)sub_idx * (size_t)n_exp;
+            std::memcpy(dstp, union_map.data(), (size_t)n_exp * sizeof(int32_t));
+            const uint64_t ev = gpu_h2d_async_on(
+                gpu, dev_map, dstp, (size_t)n_exp * sizeof(int32_t), gpu_compute_stream(gpu));
+            if (!ev) throw std::runtime_error("prefill batch moe map upload failed");
+            gpu_event_release(gpu, ev);
+            map_last = union_map;
+            map_valid = true;
+        }
+        return dev_map;
+    }
+
+    void pin_window(GpuHandle * gpu, ExpertCache * cache, int il,
+                    const int32_t * tok_e, int cnt, int topk) {
+        const size_t nte = (size_t)cnt * (size_t)topk;
+        host_tok.resize(nte);
+        if (!gpu_d2h_sync(gpu, host_tok.data(), tok_e, nte * sizeof(int32_t)))
+            throw std::runtime_error("prefill batch assignment harvest failed");
+        new_pin.clear();
+        for (size_t i = 0; i < nte; ++i) {
+            const int e = host_tok[i];
+            if (e < 0 || e >= n_exp || pinned[(size_t)e]) continue;
+            const int sl = cache->slotOfExpert(il, e);
+            if (sl < 0) continue;
+            pinned[(size_t)e] = 1;
+            pinned_slot[(size_t)e] = sl;
+            new_pin.push_back(static_cast<uint16_t>(e));
+        }
+        if (!new_pin.empty()) (void)cache->planLayer(il, new_pin, nullptr);
+    }
+};
+
+inline bool moe_batch_opt_in() {
+    const char * e = std::getenv("SI_PREFILL_MOE_BATCH");
+    return e && e[0] == '1';
+}
+
 inline bool debug_enabled() {
     const char * d = std::getenv("SI_PREFILL_DEBUG_DIR");
     return d && *d;

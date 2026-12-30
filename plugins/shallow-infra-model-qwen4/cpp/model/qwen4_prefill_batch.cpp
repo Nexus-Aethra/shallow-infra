@@ -52,10 +52,18 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             const char * e = std::getenv("SI_W5_MODE_A_WARMUP");
             return e ? std::max(1, std::atoi(e)) : 16;
         }();
-        // Decouple the Mode A staged-pool grid from the compute chunk size:
-        // multiples of 32 use fixed 32-token pool windows (canonical and all
-        // batch chunk sizes then share one deterministic pool trajectory).
-        prefill_chunk = (c >= 32 && (c % 32) == 0) ? 32 : c;
+        // Fixed 32-token staged-pool/MoE windows for multiples of 32 keep
+        // canonical and batch pool trajectories identical; SI_PREFILL_POOL_STEP
+        // overrides the window for A/B experiments.
+        const int pool_cfg = [] {
+            const char * e = std::getenv("SI_PREFILL_POOL_STEP");
+            int v = e ? std::atoi(e) : 0;
+            if (v > 0 && v < 4) v = 4;
+            if (v > 256) v = 256;
+            return v;
+        }();
+        if (pool_cfg > 0) prefill_chunk = pool_cfg;
+        else prefill_chunk = (c >= 32 && (c % 32) == 0) ? 32 : c;
         // First Mode A token is position == mode_a_warmup (the gate is
         // seq > warmup with seq incremented before the check).  The chunk grid
         // is anchored there; canonical and batch share the same grid.
@@ -276,6 +284,12 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     int32_t *b_rk_ids = static_cast<int32_t *>(sc.alloc(M * (size_t)topk * 4));
     float *b_rk_w = static_cast<float *>(sc.alloc(M * (size_t)topk * 4));
     float *b_gemm_ws = static_cast<float *>(sc.alloc(ws_floats * 4));
+
+    // Cross-sub-window MoE batching state (see MoeBatchState in util.hpp).
+    const int max_moe_subs = (pool_step > 0)
+        ? (chunk_cap + pool_step - 1) / pool_step : 1;
+    MoeBatchState moe_batch;
+    moe_batch.init(gpu, sc, n_exp, max_moe_subs);
 
     float *b_emb = static_cast<float *>(sc.alloc(M * (size_t)hidden * 4));
     const int ple_dim = cfg.ple_heads * cfg.ple_head_dim;
@@ -772,9 +786,10 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 !prefill_prob_state[(size_t)il])
                 throw std::runtime_error("prefill batch prob state missing");
             float * prob_state = prefill_prob_state[(size_t)il];
-            // Fixed staged-pool/MoE sub-windows: every 32-token window evolves
-            // the Mode A pool identically regardless of the compute chunk size,
-            // and each token keeps the same masked top-k decision.
+            // Fixed 32-token pool windows preserve canonical pool trajectory.
+            const bool moe_batch_windows =
+                (m > pool_step) && max_moe_subs > 1 && moe_batch_opt_in();
+            if (moe_batch_windows) moe_batch.begin_layer();
             for (int off = 0; off < m; off += pool_step) {
                 const int cnt = std::min(pool_step, m - off);
                 const int sub_pos = position + off;
@@ -789,10 +804,15 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                   if (!gpu_prefill_prob_mean_update_f32(gpu, sub_probs, prob_state,
                                                         cnt, n_exp, 0))
                       throw std::runtime_error("prefill batch prob state update failed");
-                  const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
-                  if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
-                      throw std::runtime_error("prefill batch slot map wait failed");
-                  const int32_t * map_dev = cache->slotMapDevice(il);
+                  const int32_t * map_dev = nullptr;
+                  if (moe_batch_windows) {
+                      map_dev = moe_batch.prepare_map(gpu, cache, il, off / pool_step);
+                  } else {
+                      const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
+                      if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
+                          throw std::runtime_error("prefill batch slot map wait failed");
+                      map_dev = cache->slotMapDevice(il);
+                  }
                   if (!map_dev ||
                       !gpu_moe_pool_topk_f32(gpu, sub_probs, map_dev,
                                              b_tok_e + (size_t)off * topk,
@@ -800,22 +820,43 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                                              cnt, n_exp, topk, renorm_floor, true))
                       throw std::runtime_error("prefill batch pool topk failed");
                   p_pool.end(); }
+                if (!moe_batch_windows) {
+                    { PrefillProf::Scope p_moe(prof, 8);
+                      GpuMoeGroupedArgs args;
+                      cache->buildMoeArgs(il, cnt, b_cur + (size_t)off * hidden,
+                                          b_routed + (size_t)off * hidden, args);
+                      args.token_experts = b_tok_e + (size_t)off * topk;
+                      args.token_weights = b_tok_w + (size_t)off * topk;
+                      if (!gpu_moe_grouped(gpu, args))
+                          throw std::runtime_error("prefill batch moe_grouped failed");
+                      p_moe.end(); }
+                    ++chain->counters().w4_expert_launches;
+                    if (off + cnt < m) {
+                        // Match the canonical per-token sync completion at each
+                        // 32-token boundary (D2H harvest + expert H2D ready).
+                        if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
+                            throw std::runtime_error("prefill batch pool fence failed");
+                    }
+                } else if (off + cnt < m) {
+                    // Same boundary fence, then harvest/pin this window's
+                    // routed experts before the next pool step may evict.
+                    if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
+                        throw std::runtime_error("prefill batch pool fence failed");
+                    moe_batch.pin_window(gpu, cache, il,
+                                         b_tok_e + (size_t)off * topk, cnt, topk);
+                }
+            }
+            if (moe_batch_windows) {
                 { PrefillProf::Scope p_moe(prof, 8);
                   GpuMoeGroupedArgs args;
-                  cache->buildMoeArgs(il, cnt, b_cur + (size_t)off * hidden,
-                                      b_routed + (size_t)off * hidden, args);
-                  args.token_experts = b_tok_e + (size_t)off * topk;
-                  args.token_weights = b_tok_w + (size_t)off * topk;
+                  cache->buildMoeArgs(il, m, b_cur, b_routed, args);
+                  args.token_experts = b_tok_e;
+                  args.token_weights = b_tok_w;
+                  args.slot_map = moe_batch.dev_map;
                   if (!gpu_moe_grouped(gpu, args))
                       throw std::runtime_error("prefill batch moe_grouped failed");
                   p_moe.end(); }
                 ++chain->counters().w4_expert_launches;
-                if (off + cnt < m) {
-                    // Match the canonical per-token sync completion at each
-                    // 32-token boundary (D2H harvest + expert H2D ready).
-                    if (!gpu_compute_sync(gpu) || !cache->backend().copySync())
-                        throw std::runtime_error("prefill batch pool fence failed");
-                }
             }
 
             if (std::getenv("SI_PREFILL_DEBUG_DIR")) {
