@@ -193,12 +193,20 @@ inline bool try_launch(hipStream_t stream, const uint8_t* w, const float* x,
             }
             return launch_one<2, 64, 256, 512, 4>(stream, w, x, y, rows, row_bytes);
         case 256:
-            if (rows >= 4096) {
-                return launch_one<2, 16, 8, 256, 16>(stream, w, x, y, rows, row_bytes);
+            if (rows >= 128) {
+                // Narrow-column projection: LPR=8, R=2, BLK=128 spreads rows over ~4x more blocks
+                // than LPR=16, R=2, BLK=256 and cuts per-lane column chains, improving latency hiding.
+                return launch_one<2, 8, 8, 128, 16>(stream, w, x, y, rows, row_bytes);
             }
             return false;
         case 512:
             if (rows >= 1024) {
+                // <1,32,16,256,16> exhibits a driver/hardware launch-grid stall for grid in [505,514]
+                // (rows 4033..4112): dispatch that window to R=2,LPR=16,BLK=128 which is stall-free.
+                const int grid_256 = (rows + 7) >> 3;
+                if (grid_256 >= 505 && grid_256 <= 514) {
+                    return launch_one<2, 16, 16, 128, 16>(stream, w, x, y, rows, row_bytes);
+                }
                 return launch_one<1, 32, 16, 256, 16>(stream, w, x, y, rows, row_bytes);
             }
             return false;
