@@ -1,0 +1,29 @@
+# VramManager Poll O(活跃待办) 精确索引优化（消除红黑树全表扫描）
+
+## 1. 背景与根因
+模式 A 下，每个 token 中 `VramLeaseBroker::poll()` 被高频调用（10 个 QSA 层 `PageManager::pollCopies()` 首行、专家槽位池分配/加载/淘汰等路径）。
+`VramManager::poll_transitions()` 与 `poll_reap()` 原本每次都全表遍历 `impl_->leases`（`std::map<uint64_t, LeaseRec>` 红黑树）：
+- `poll_transitions` 扫描所有 live lease 跳过 `!has_pending`；
+- `poll_reap` 再次扫描所有 lease 跳过 `live`；
+即使没有任何迁移或待回收租约，每次调用仍要对数万条散落内存的红黑树节点做两轮 cache miss 遍历，单次实测约 550 µs（细分探针实测 `waitCopies` 中 `eventSync` 调用次数为 0、`Loading` 页数为 0，550 µs 全部落在 `pollCopies -> broker_.poll()` 内）。
+
+## 2. 改动（仅 `memory/src/vram_manager.cpp`）
+在 `Impl` 内维护两个精确增量有序集合：
+- `std::set<uint64_t> pending_ids`：精确等于当前 `live && has_pending` 的 lease id 集合；
+- `std::set<uint64_t> dead_ids`：精确等于当前 `!live` 的 retired lease id 集合。
+
+维护点覆盖全部状态变更路径（shutdown 清空、retire_locked、free_resources_locked、begin_load、begin_spill、poll_transitions、poll_transition）。`poll_transitions` 与 `poll_reap` 只遍历上述小集合，且集合为 `std::set`（key 升序），遍历顺序、event_ready 查询顺序、状态迁移顺序、返回值与原版红黑树中序遍历 100% 等价。pending 为空时 `poll_transitions` 直接 O(1) 返回。
+
+## 3. 测试与验证
+- **官方 W4 CPU 单元测试**：7/7 全部 PASS（`test_session_state`、`test_page_manager`、`test_expert_cache`、`test_predictor_bridge`、`test_vram_w4_integration`、`test_w7_expert_sync`、`test_moe_slotmap_opt`），全部链接含本次改动的 `libshallow_infra_memory.a`。
+- **20 万步随机差分模糊测试**：对原版 `vram_manager.cpp` 与优化版在相同随机种子下交错执行 `alloc/release/release_after/release_now/begin_load/begin_spill/poll_*/commit_speculative/rollback_speculative` 及 3 次 shutdown/reinit，每步滚动哈希所有操作返回值与周期抽样的 lease_info/lease_valid/pool_bytes：
+  - 原版、优化版、优化版(ASan+UBSan `-fno-sanitize-recover=all` + LSAN) 三者 `FINAL_HASH=ab5c588cad796f8d` 完全一致，`fake_live=0`（零泄漏），Sanitizer 0 报告。
+- **整模型纯墙钟 A/B**（Qwen4-35B-A3B、MI50、模式 A、PR #44–#47 已合并正式主干后端 `.so`；`LD_LIBRARY_PATH` 切换仅重链 `vram_manager.cpp` 不同的 `libshallow_infra_engine_core.so`，sha256 不同；`MEAS_TOKENS=340 SI_W5_POSITIONS=512`；单次 flock 锁内 A1 B1…A5 B5 交错、零 `LD_PRELOAD`）：
+  - BASE 逐轮 ms：20.035, 20.466, 21.124, 21.125, 20.989（均值 20.7478 ms，墙钟 TPS 均值口径 48.20）
+  - OPT 逐轮 ms：19.691, 19.790, 19.729, 19.969, 19.897（均值 19.8152 ms，墙钟 TPS 均值口径 50.47）
+  - **净省 0.9325 ms/token（+4.71% TPS）**，且 `max(OPT)=19.969 < min(BASE)=20.035` 两组完全不重叠。
+  - 10 轮（5 BASE + 5 OPT）全部 340 个 greedy `ids` 100% 一致，`runtime.expert_cache.mode_a_enabled=true`，两组 `mode_a_steps` 均为 13120。
+
+## 4. 非阻塞说明与后续演进
+- `pending_ids`/`dead_ids` 使用 `std::set`，在插入时会做一次小内存分配（仅在有 pending/dead 项时发生；稳态下集合常为空，零分配）。
+- 后续若做进一步数据结构演进，可将 `LeaseRec` 放入连续 slab 池并改用侵入式双向链表挂接 pending/retired 头，进一步消除分配并保持 O(1) 挂接/摘除；或演进为独立后台 event reaper 线程做 push 驱动（需严格管理 event 生命周期竞态与锁顺序）。
