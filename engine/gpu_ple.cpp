@@ -3,6 +3,8 @@
 #include "gfx906_ple_abi.h"
 #include "gfx906_vec_abi.h"
 
+#include <cstdlib>
+
 namespace si {
 
 namespace {
@@ -10,6 +12,17 @@ bool rc_ok(int rc) { return rc == 0; }
 
 bool ple_proj(GpuHandle * h, void * stream, int w_type, const void * w,
               const float * x, float * y, int rows, int cols, int m) {
+    // BF16 prefill projections dispatch to the tiled BF16 GEMM instead of
+    // the one-warp-per-row batch kernel (~4-5x faster at m > 1).
+    if (w_type == 30 && m > 1) {
+        static const bool bf16_on = [] {
+            const char * e = std::getenv("SI_PLE_BF16_GEMM");
+            return !(e && e[0] == '0');
+        }();
+        if (bf16_on &&
+            gpu_matmul(h, w, w_type, rows, cols, m, x, y))
+            return true;
+    }
     if (w_type == 0 || w_type == 1 || w_type == 30) {
         const size_t rb = static_cast<size_t>(cols) * (w_type == 0 ? 4u : 2u);
         return rc_ok(si_hip_gfx906_ple_proj_batch_f32(
