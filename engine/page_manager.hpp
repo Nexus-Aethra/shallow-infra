@@ -182,7 +182,11 @@ public:
     // the copy event (0 on failure); the kernel must wait it before reading
     // block_table_device().  The active buffer index switches immediately so
     // a second flush targets the other buffer (in-flight safety).
-    uint64_t flushBlockTableAsync(int session_id);
+    // Upload the logical->physical block table asynchronously.  When only_dirty
+    // is true and no logical->physical mapping has changed since the last upload,
+    // returns 0 without uploading: the current device block table is already up
+    // to date and prior compute-stream work is already ordered after its upload.
+    uint64_t flushBlockTableAsync(int session_id, bool only_dirty = false);
     // Device int32[max_logical_pages] pointer for the latest flushed buffer.
     const int32_t * blockTableDevice(int session_id) const;
     uint64_t blockTableEvent(int session_id) const;
@@ -206,6 +210,12 @@ public:
     bool pollCopies();
     // Wait (host boundary) for all in-flight page copies.
     bool waitCopies();
+    // Non-blocking copy fence for decode/compute consumers: enqueues compute-stream
+    // waits (eventWaitCompute) for any in-flight Loading page copies so subsequent
+    // compute-stream kernels cannot race them, then advances page state machines via
+    // non-blocking pollCopies().  Never calls eventSync / blocks the host.  Returns
+    // false only if an API call failed, NOT when copies are still in flight.
+    bool drainCopiesOnComputeStream();
 
     // ---- tentative / COW transaction (MTP verify) ----
     bool beginTentative(int session_id);

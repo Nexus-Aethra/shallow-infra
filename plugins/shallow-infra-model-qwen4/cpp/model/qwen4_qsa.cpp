@@ -102,9 +102,9 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         pm->cowTouchPage(sid, position / page_tokens);
         if (pm->appendTokens(sid, position + 1) < 0)
             throw std::runtime_error("W4 PageManager appendTokens failed");
-        if (!pm->waitCopies())
-            throw std::runtime_error("W4 PageManager copy completion failed");
-        const uint64_t bt_event = pm->flushBlockTableAsync(sid);
+        if (!pm->drainCopiesOnComputeStream())
+            throw std::runtime_error("W4 PageManager non-blocking copy fence failed");
+        const uint64_t bt_event = pm->flushBlockTableAsync(sid, /*only_dirty=*/true);
         if (bt_event && !gpu_event_wait_compute(gpu, bt_event))
             throw std::runtime_error("W4 block table event wait failed");
         const int32_t * bt = pm->blockTableDevice(sid);
