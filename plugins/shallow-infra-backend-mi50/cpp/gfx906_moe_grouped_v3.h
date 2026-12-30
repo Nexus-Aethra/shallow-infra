@@ -323,4 +323,492 @@ __global__ void __launch_bounds__(kThreads) moe_down_q5_v3_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Expert-segment grouped kernels (multi-token weight reuse).
+//
+// Sorted assignments for one expert occupy a contiguous range
+// [assign_ends[e] - assign_counts[e], assign_ends[e]).  A block owns a tile of
+// output rows for one expert and processes that segment in tiles of T tokens:
+// each decoded weight block is multiplied against all T token activations in
+// registers, so quantized weights are fetched/unpacked once per tile instead
+// of once per assignment, while every assignment still gets its own row dot
+// and deterministic per-sorted-position output.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void unpack_q4_word(
+    uint32_t w, float &l0, float &l1, float &l2, float &l3,
+    float &h0, float &h1, float &h2, float &h3) {
+    l0 = static_cast<float>(w & 0xFu);
+    l1 = static_cast<float>((w >> 8) & 0xFu);
+    l2 = static_cast<float>((w >> 16) & 0xFu);
+    l3 = static_cast<float>((w >> 24) & 0xFu);
+    h0 = static_cast<float>((w >> 4) & 0xFu);
+    h1 = static_cast<float>((w >> 12) & 0xFu);
+    h2 = static_cast<float>((w >> 20) & 0xFu);
+    h3 = static_cast<float>(w >> 28);
+}
+
+__device__ __forceinline__ void unpack_q5_word(
+    uint32_t w, uint32_t hw, uint32_t u1, uint32_t u2,
+    float &l0, float &l1, float &l2, float &l3,
+    float &h0, float &h1, float &h2, float &h3) {
+    const uint32_t a0 = hw & 0xFFu, a1 = (hw >> 8) & 0xFFu;
+    const uint32_t a2 = (hw >> 16) & 0xFFu, a3 = hw >> 24;
+    l0 = static_cast<float>((w & 0xFu) | ((a0 & u1) ? 16u : 0u));
+    l1 = static_cast<float>(((w >> 8) & 0xFu) | ((a1 & u1) ? 16u : 0u));
+    l2 = static_cast<float>(((w >> 16) & 0xFu) | ((a2 & u1) ? 16u : 0u));
+    l3 = static_cast<float>(((w >> 24) & 0xFu) | ((a3 & u1) ? 16u : 0u));
+    h0 = static_cast<float>(((w >> 4) & 0xFu) | ((a0 & u2) ? 16u : 0u));
+    h1 = static_cast<float>(((w >> 12) & 0xFu) | ((a1 & u2) ? 16u : 0u));
+    h2 = static_cast<float>(((w >> 20) & 0xFu) | ((a2 & u2) ? 16u : 0u));
+    h3 = static_cast<float>(((w >> 28) & 0xFu) | ((a3 & u2) ? 16u : 0u));
+}
+
+// Combined gate/up row dot over a fixed pair of tokens.  The gate weight
+// nibbles are unpacked and applied first, then the same float registers are
+// reused for the up weights, keeping VGPR pressure close to the single-token
+// kernel while sharing every weight load across both tokens.
+template <int Kind>
+__device__ __forceinline__ void gu_pair2_dots(
+    const uint8_t *grow, const uint8_t *urow, int nb, int lir,
+    const float * __restrict__ sh_x, const float * __restrict__ sh_xsum,
+    float (&g_out)[2], float (&u_out)[2]) {
+    const int b_group = lir >> 3;
+    const int chunk = (lir & 7) >> 1;
+    const int half = lir & 1;
+    const int qs_off = chunk * 32 + half * 16;
+    const int xoff = chunk * 64 + half * 16;
+    const int x_stride = nb * 256;
+    const int xs_stride = nb * 16;
+
+    float g_main0 = 0.f, g_main1 = 0.f, g_min0 = 0.f, g_min1 = 0.f;
+    float u_main0 = 0.f, u_main1 = 0.f, u_min0 = 0.f, u_min1 = 0.f;
+
+    if constexpr (Kind == 1) {
+        const BlockQ4K *gb = reinterpret_cast<const BlockQ4K *>(grow);
+        const BlockQ4K *ub = reinterpret_cast<const BlockQ4K *>(urow);
+#pragma unroll 1
+        for (int b = b_group; b < nb; b += 2) {
+            uint16_t hd_g, hm_g, hd_u, hm_u;
+            __builtin_memcpy(&hd_g, &gb[b].d, 2);
+            __builtin_memcpy(&hm_g, &gb[b].dmin, 2);
+            __builtin_memcpy(&hd_u, &ub[b].d, 2);
+            __builtin_memcpy(&hm_u, &ub[b].dmin, 2);
+            uint32_t swg[3], swu[3];
+            read_scales12(gb[b].scales, swg);
+            read_scales12(ub[b].scales, swu);
+            const float dg = fp16_to_f32(hd_g), dgmin = fp16_to_f32(hm_g);
+            const float du = fp16_to_f32(hd_u), dumin = fp16_to_f32(hm_u);
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            scale_min_words(swg, chunk * 2 + 0, sg0, mg0);
+            scale_min_words(swg, chunk * 2 + 1, sg1, mg1);
+            scale_min_words(swu, chunk * 2 + 0, su0, mu0);
+            scale_min_words(swu, chunk * 2 + 1, su1, mu1);
+            float gl0 = 0.f, gl1 = 0.f, gh0 = 0.f, gh1 = 0.f;
+            float ul0 = 0.f, ul1 = 0.f, uh0 = 0.f, uh1 = 0.f;
+#pragma unroll 1
+            for (int k = 0; k < 4; ++k) {
+                const int xbl = b * 256 + xoff + k * 4;
+                const float *xb0 = sh_x, *xb1 = sh_x + x_stride;
+                const float4 xl0 = *reinterpret_cast<const float4 *>(xb0 + xbl);
+                const float4 xh0 = *reinterpret_cast<const float4 *>(xb0 + xbl + 32);
+                const float4 xl1 = *reinterpret_cast<const float4 *>(xb1 + xbl);
+                const float4 xh1 = *reinterpret_cast<const float4 *>(xb1 + xbl + 32);
+                const int qoff = qs_off + k * 4;
+                float w0, w1, w2, w3, w4, w5, w6, w7;
+                __builtin_memcpy(&swg[0], gb[b].qs + qoff, 4);
+                unpack_q4_word(swg[0], w0, w1, w2, w3, w4, w5, w6, w7);
+                gl0 += (w0 * xl0.x + w1 * xl0.y) + (w2 * xl0.z + w3 * xl0.w);
+                gh0 += (w4 * xh0.x + w5 * xh0.y) + (w6 * xh0.z + w7 * xh0.w);
+                gl1 += (w0 * xl1.x + w1 * xl1.y) + (w2 * xl1.z + w3 * xl1.w);
+                gh1 += (w4 * xh1.x + w5 * xh1.y) + (w6 * xh1.z + w7 * xh1.w);
+                __builtin_memcpy(&swu[0], ub[b].qs + qoff, 4);
+                unpack_q4_word(swu[0], w0, w1, w2, w3, w4, w5, w6, w7);
+                ul0 += (w0 * xl0.x + w1 * xl0.y) + (w2 * xl0.z + w3 * xl0.w);
+                uh0 += (w4 * xh0.x + w5 * xh0.y) + (w6 * xh0.z + w7 * xh0.w);
+                ul1 += (w0 * xl1.x + w1 * xl1.y) + (w2 * xl1.z + w3 * xl1.w);
+                uh1 += (w4 * xh1.x + w5 * xh1.y) + (w6 * xh1.z + w7 * xh1.w);
+            }
+            const int bl0 = b * 256 + xoff, bh0 = bl0 + 32;
+            const float *xs0 = sh_xsum, *xs1 = sh_xsum + xs_stride;
+            const float xsb0 = xs0[bl0 >> 4], xsb1 = xs1[bl0 >> 4];
+            const float xsh0 = xs0[bh0 >> 4], xsh1 = xs1[bh0 >> 4];
+            g_main0 = fmaf(dg * sg0, gl0, g_main0);
+            g_min0 = fmaf(dgmin * mg0, xsb0, g_min0);
+            g_main0 = fmaf(dg * sg1, gh0, g_main0);
+            g_min0 = fmaf(dgmin * mg1, xsh0, g_min0);
+            g_main1 = fmaf(dg * sg0, gl1, g_main1);
+            g_min1 = fmaf(dgmin * mg0, xsb1, g_min1);
+            g_main1 = fmaf(dg * sg1, gh1, g_main1);
+            g_min1 = fmaf(dgmin * mg1, xsh1, g_min1);
+            u_main0 = fmaf(du * su0, ul0, u_main0);
+            u_min0 = fmaf(dumin * mu0, xsb0, u_min0);
+            u_main0 = fmaf(du * su1, uh0, u_main0);
+            u_min0 = fmaf(dumin * mu1, xsh0, u_min0);
+            u_main1 = fmaf(du * su0, ul1, u_main1);
+            u_min1 = fmaf(dumin * mu0, xsb1, u_min1);
+            u_main1 = fmaf(du * su1, uh1, u_main1);
+            u_min1 = fmaf(dumin * mu1, xsh1, u_min1);
+        }
+    } else {
+        const BlockQ5K *gb = reinterpret_cast<const BlockQ5K *>(grow);
+        const BlockQ5K *ub = reinterpret_cast<const BlockQ5K *>(urow);
+        const uint32_t u1 = 1u << (2 * chunk), u2 = 1u << (2 * chunk + 1);
+#pragma unroll 1
+        for (int b = b_group; b < nb; b += 2) {
+            uint16_t hd_g, hm_g, hd_u, hm_u;
+            __builtin_memcpy(&hd_g, &gb[b].d, 2);
+            __builtin_memcpy(&hm_g, &gb[b].dmin, 2);
+            __builtin_memcpy(&hd_u, &ub[b].d, 2);
+            __builtin_memcpy(&hm_u, &ub[b].dmin, 2);
+            uint32_t swg[3], swu[3];
+            read_scales12(gb[b].scales, swg);
+            read_scales12(ub[b].scales, swu);
+            const float dg = fp16_to_f32(hd_g), dgmin = fp16_to_f32(hm_g);
+            const float du = fp16_to_f32(hd_u), dumin = fp16_to_f32(hm_u);
+            float sg0, mg0, sg1, mg1, su0, mu0, su1, mu1;
+            scale_min_words(swg, chunk * 2 + 0, sg0, mg0);
+            scale_min_words(swg, chunk * 2 + 1, sg1, mg1);
+            scale_min_words(swu, chunk * 2 + 0, su0, mu0);
+            scale_min_words(swu, chunk * 2 + 1, su1, mu1);
+            float gl0 = 0.f, gl1 = 0.f, gh0 = 0.f, gh1 = 0.f;
+            float ul0 = 0.f, ul1 = 0.f, uh0 = 0.f, uh1 = 0.f;
+#pragma unroll 1
+            for (int k = 0; k < 4; ++k) {
+                const int xbl = b * 256 + xoff + k * 4;
+                const float *xb0 = sh_x, *xb1 = sh_x + x_stride;
+                const float4 xl0 = *reinterpret_cast<const float4 *>(xb0 + xbl);
+                const float4 xh0 = *reinterpret_cast<const float4 *>(xb0 + xbl + 32);
+                const float4 xl1 = *reinterpret_cast<const float4 *>(xb1 + xbl);
+                const float4 xh1 = *reinterpret_cast<const float4 *>(xb1 + xbl + 32);
+                const int qoff = qs_off + k * 4;
+                float w0, w1, w2, w3, w4, w5, w6, w7;
+                __builtin_memcpy(&swg[0], gb[b].qs + qoff, 4);
+                __builtin_memcpy(&swg[1], gb[b].qh + half * 16 + k * 4, 4);
+                unpack_q5_word(swg[0], swg[1], u1, u2, w0, w1, w2, w3, w4, w5, w6, w7);
+                gl0 += (w0 * xl0.x + w1 * xl0.y) + (w2 * xl0.z + w3 * xl0.w);
+                gh0 += (w4 * xh0.x + w5 * xh0.y) + (w6 * xh0.z + w7 * xh0.w);
+                gl1 += (w0 * xl1.x + w1 * xl1.y) + (w2 * xl1.z + w3 * xl1.w);
+                gh1 += (w4 * xh1.x + w5 * xh1.y) + (w6 * xh1.z + w7 * xh1.w);
+                __builtin_memcpy(&swu[0], ub[b].qs + qoff, 4);
+                __builtin_memcpy(&swu[1], ub[b].qh + half * 16 + k * 4, 4);
+                unpack_q5_word(swu[0], swu[1], u1, u2, w0, w1, w2, w3, w4, w5, w6, w7);
+                ul0 += (w0 * xl0.x + w1 * xl0.y) + (w2 * xl0.z + w3 * xl0.w);
+                uh0 += (w4 * xh0.x + w5 * xh0.y) + (w6 * xh0.z + w7 * xh0.w);
+                ul1 += (w0 * xl1.x + w1 * xl1.y) + (w2 * xl1.z + w3 * xl1.w);
+                uh1 += (w4 * xh1.x + w5 * xh1.y) + (w6 * xh1.z + w7 * xh1.w);
+            }
+            const int bl0 = b * 256 + xoff, bh0 = bl0 + 32;
+            const float *xs0 = sh_xsum, *xs1 = sh_xsum + xs_stride;
+            const float xsb0 = xs0[bl0 >> 4], xsb1 = xs1[bl0 >> 4];
+            const float xsh0 = xs0[bh0 >> 4], xsh1 = xs1[bh0 >> 4];
+            g_main0 = fmaf(dg * sg0, gl0, g_main0);
+            g_min0 = fmaf(dgmin * mg0, xsb0, g_min0);
+            g_main0 = fmaf(dg * sg1, gh0, g_main0);
+            g_min0 = fmaf(dgmin * mg1, xsh0, g_min0);
+            g_main1 = fmaf(dg * sg0, gl1, g_main1);
+            g_min1 = fmaf(dgmin * mg0, xsb1, g_min1);
+            g_main1 = fmaf(dg * sg1, gh1, g_main1);
+            g_min1 = fmaf(dgmin * mg1, xsh1, g_min1);
+            u_main0 = fmaf(du * su0, ul0, u_main0);
+            u_min0 = fmaf(dumin * mu0, xsb0, u_min0);
+            u_main0 = fmaf(du * su1, uh0, u_main0);
+            u_min0 = fmaf(dumin * mu1, xsh0, u_min0);
+            u_main1 = fmaf(du * su0, ul1, u_main1);
+            u_min1 = fmaf(dumin * mu0, xsb1, u_min1);
+            u_main1 = fmaf(du * su1, uh1, u_main1);
+            u_min1 = fmaf(dumin * mu1, xsh1, u_min1);
+        }
+    }
+    g_out[0] = g_main0 - g_min0;
+    g_out[1] = g_main1 - g_min1;
+    u_out[0] = u_main0 - u_min0;
+    u_out[1] = u_main1 - u_min1;
+}
+
+template <int KindGu, int T>
+__global__ void __launch_bounds__(kThreads, 2) moe_gu_grouped_kernel(
+    const uint8_t * __restrict__ gate_slots, const uint8_t * __restrict__ up_slots,
+    const int32_t * __restrict__ slot_map,
+    const int32_t * __restrict__ assign_counts,
+    const int32_t * __restrict__ assign_ends,
+    const float * __restrict__ x, float * __restrict__ scratch,
+    const int32_t * __restrict__ assign_token,
+    int n_slots, int n_experts, int hidden, int ff, size_t stride_gu, size_t rb_gu) {
+    const int expert = static_cast<int>(blockIdx.y);
+    if (expert < 0 || expert >= n_experts) return;
+    const int count = assign_counts[expert];
+    if (count <= 0) return;
+    const int end = assign_ends[expert];
+    const int start = end - count;
+    if (start < 0) return;
+    const int slot = slot_map[expert];
+    if (slot < 0 || slot >= n_slots) return;
+
+    const int warp_id = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int lir = lane & 15;
+    const int row = (static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id) * 4 + (lane >> 4);
+    const int rc = row < ff ? row : ff - 1;
+    const uint8_t *grow = gate_slots + static_cast<size_t>(slot) * stride_gu +
+                          static_cast<size_t>(rc) * rb_gu;
+    const uint8_t *urow = up_slots + static_cast<size_t>(slot) * stride_gu +
+                          static_cast<size_t>(rc) * rb_gu;
+
+    extern __shared__ __align__(16) float sh_x[];
+    const int nsum = hidden >> 4;
+    float *sh_xsum = sh_x + 2 * hidden;
+    const int nb = hidden >> 8;
+
+    for (int pos = start; pos < end; ) {
+        const int tn = (end - pos >= 2) ? 2 : 1;
+        for (int j = 0; j < tn; ++j) {
+            const int tok = assign_token[pos + j];
+            const float *src = x + static_cast<size_t>(tok) * hidden;
+            float *dst = sh_x + j * hidden;
+            for (int i = threadIdx.x; i < hidden; i += blockDim.x) dst[i] = src[i];
+        }
+        __syncthreads();
+        for (int j = 0; j < tn; ++j) {
+            const float *dst = sh_x + j * hidden;
+            float *sums = sh_xsum + j * nsum;
+            for (int q = threadIdx.x; q < nsum; q += blockDim.x) {
+                float s = 0.f;
+#pragma unroll 4
+                for (int k = 0; k < 16; ++k) s += dst[q * 16 + k];
+                sums[q] = s;
+            }
+        }
+        __syncthreads();
+        if (tn == 2) {
+            float g[2], u[2];
+            gu_pair2_dots<KindGu>(grow, urow, nb, lir, sh_x, sh_xsum, g, u);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float gr = warp_allreduce_sum_width(g[j], 16);
+                const float ur = warp_allreduce_sum_width(u[j], 16);
+                if (lir == 0 && row < ff) {
+                    float *hbuf = scratch + static_cast<size_t>(pos + j) * ff;
+                    hbuf[row] = (gr / (1.0f + expf(-gr))) * ur;
+                }
+            }
+        } else {
+            float g, u;
+            gu_dot_batch_v3<KindGu>(grow, urow, nb, lir, sh_x, sh_xsum, g, u);
+            const float gr = warp_allreduce_sum_width(g, 16);
+            const float ur = warp_allreduce_sum_width(u, 16);
+            if (lir == 0 && row < ff) {
+                float *hbuf = scratch + static_cast<size_t>(pos) * ff;
+                hbuf[row] = (gr / (1.0f + expf(-gr))) * ur;
+            }
+        }
+        __syncthreads();
+        pos += tn;
+    }
+}
+
+// Down grouped dot over up to T tokens (Kind 2 = Q5_K, 3 = Q6_K), 8 lanes/row.
+template <int Kind, int T>
+__device__ __forceinline__ void down_grouped_dot(
+    const uint8_t *drow, int nb, int lir, int tn,
+    const float * __restrict__ sh_x, const float * __restrict__ sh_xsum,
+    float (&out)[T]) {
+    const int x_stride = nb * 256;
+    const int xs_stride = nb * 16;
+    float acc_main[T], acc_min[T];
+#pragma unroll
+    for (int j = 0; j < T; ++j) { acc_main[j] = 0.f; acc_min[j] = 0.f; }
+    if constexpr (Kind == 2) {
+        const int chunk = lir >> 1, half = lir & 1;
+        const int xoff = chunk * 64 + half * 16;
+        const int qs_off = chunk * 32 + half * 16;
+        const uint32_t u1 = 1u << (2 * chunk), u2 = 1u << (2 * chunk + 1);
+        const BlockQ5K *blocks = reinterpret_cast<const BlockQ5K *>(drow);
+#pragma unroll 1
+        for (int b = 0; b < nb; ++b) {
+            uint16_t hd, hm;
+            __builtin_memcpy(&hd, &blocks[b].d, 2);
+            __builtin_memcpy(&hm, &blocks[b].dmin, 2);
+            uint32_t sw[3];
+            read_scales12(blocks[b].scales, sw);
+            uint4 qv, hv;
+            __builtin_memcpy(&qv, blocks[b].qs + qs_off, sizeof(uint4));
+            __builtin_memcpy(&hv, blocks[b].qh + half * 16, sizeof(uint4));
+            const float d = fp16_to_f32(hd), dmin = fp16_to_f32(hm);
+            float s0, m0, s1, m1;
+            scale_min_words(sw, chunk * 2 + 0, s0, m0);
+            scale_min_words(sw, chunk * 2 + 1, s1, m1);
+            const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+            const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
+            const int bl = b * 256 + xoff, bh = bl + 32;
+            float sl[T], sh[T];
+#pragma unroll
+            for (int j = 0; j < T; ++j) { sl[j] = 0.f; sh[j] = 0.f; }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float w0, w1, w2, w3, w4, w5, w6, w7;
+                unpack_q5_word(qw[k], hw[k], u1, u2, w0, w1, w2, w3, w4, w5, w6, w7);
+                const int xbl = bl + k * 4, xbh = bh + k * 4;
+#pragma unroll
+                for (int j = 0; j < T; ++j) {
+                    if (j < tn) {
+                        const float *xb = sh_x + j * x_stride;
+                        const float4 xl = *reinterpret_cast<const float4 *>(xb + xbl);
+                        const float4 xh = *reinterpret_cast<const float4 *>(xb + xbh);
+                        sl[j] += (w0 * xl.x + w1 * xl.y) + (w2 * xl.z + w3 * xl.w);
+                        sh[j] += (w4 * xh.x + w5 * xh.y) + (w6 * xh.z + w7 * xh.w);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                if (j < tn) {
+                    const float *xs = sh_xsum + j * xs_stride;
+                    acc_main[j] = fmaf(d * s0, sl[j], acc_main[j]);
+                    acc_min[j] = fmaf(dmin * m0, xs[bl >> 4], acc_min[j]);
+                    acc_main[j] = fmaf(d * s1, sh[j], acc_main[j]);
+                    acc_min[j] = fmaf(dmin * m1, xs[bh >> 4], acc_min[j]);
+                }
+            }
+        }
+    } else {
+        const int half = lir >> 2;
+        const int c = lir & 3;
+        const int ql_off = half * 64 + c * 16;
+        const int qh_off = half * 32 + (c & 1) * 16;
+        const int x_off = half * 128 + c * 16;
+        const int shA = (c >> 1) * 2, shB = shA + 4;
+        const int scA = half * 8 + c, scB = scA + 4;
+        const BlockQ6K *blocks = reinterpret_cast<const BlockQ6K *>(drow);
+        for (int b = 0; b < nb; ++b) {
+            const BlockQ6K &blk = blocks[b];
+            const float d = fp16_to_f32(blk.d);
+            uint4 qlv, qhv;
+            __builtin_memcpy(&qlv, blk.ql + ql_off, sizeof(uint4));
+            __builtin_memcpy(&qhv, blk.qh + qh_off, sizeof(uint4));
+            const uint32_t lw[4] = {qlv.x, qlv.y, qlv.z, qlv.w};
+            const uint32_t hw[4] = {qhv.x, qhv.y, qhv.z, qhv.w};
+            const float dscA = d * static_cast<float>(blk.scales[scA]);
+            const float dscB = d * static_cast<float>(blk.scales[scB]);
+            float pa[T], pb[T];
+#pragma unroll
+            for (int j = 0; j < T; ++j) { pa[j] = 0.f; pb[j] = 0.f; }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t l = lw[i], h = hw[i];
+                const uint32_t qa = (l & 0x0F0F0F0Fu) | (((h >> shA) & 0x03030303u) << 4);
+                const uint32_t qb = ((l >> 4) & 0x0F0F0F0Fu) | (((h >> shB) & 0x03030303u) << 4);
+                const float a0 = static_cast<float>(qa & 0xFFu);
+                const float a1 = static_cast<float>((qa >> 8) & 0xFFu);
+                const float a2 = static_cast<float>((qa >> 16) & 0xFFu);
+                const float a3 = static_cast<float>(qa >> 24);
+                const float b0 = static_cast<float>(qb & 0xFFu);
+                const float b1 = static_cast<float>((qb >> 8) & 0xFFu);
+                const float b2 = static_cast<float>((qb >> 16) & 0xFFu);
+                const float b3 = static_cast<float>(qb >> 24);
+                const int xb0 = b * 256 + x_off + i * 4;
+#pragma unroll
+                for (int j = 0; j < T; ++j) {
+                    if (j < tn) {
+                        const float *xb = sh_x + j * x_stride;
+                        const float4 xa = *reinterpret_cast<const float4 *>(xb + xb0);
+                        const float4 xc = *reinterpret_cast<const float4 *>(xb + xb0 + 64);
+                        pa[j] += (a0 * xa.x + a1 * xa.y) + (a2 * xa.z + a3 * xa.w);
+                        pb[j] += (b0 * xc.x + b1 * xc.y) + (b2 * xc.z + b3 * xc.w);
+                    }
+                }
+            }
+            const int xbase = b * 256 + x_off;
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                if (j < tn) {
+                    const float *xs = sh_xsum + j * xs_stride;
+                    acc_main[j] = fmaf(dscA, pa[j], fmaf(dscB, pb[j], acc_main[j]));
+                    acc_min[j] = fmaf(dscA * 32.f, xs[xbase >> 4],
+                                      fmaf(dscB * 32.f, xs[(xbase + 64) >> 4], acc_min[j]));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < T; ++j) out[j] = acc_main[j] - acc_min[j];
+}
+
+template <int KindDown, int T>
+__global__ void __launch_bounds__(kThreads) moe_down_grouped_kernel(
+    const uint8_t * __restrict__ down_slots,
+    const int32_t * __restrict__ slot_map,
+    const int32_t * __restrict__ assign_counts,
+    const int32_t * __restrict__ assign_ends,
+    const float * __restrict__ token_weights, const float * __restrict__ scratch,
+    float * __restrict__ out, float * __restrict__ assign_out,
+    const int32_t * __restrict__ assign_token,
+    int n_slots, int n_experts, int hidden, int ff, size_t stride_d, size_t rb_d) {
+    const int expert = static_cast<int>(blockIdx.y);
+    if (expert < 0 || expert >= n_experts) return;
+    const int count = assign_counts[expert];
+    if (count <= 0) return;
+    const int end = assign_ends[expert];
+    const int start = end - count;
+    if (start < 0) return;
+    const int slot = slot_map[expert];
+    if (slot < 0 || slot >= n_slots) return;
+
+    const int warp_id = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    constexpr int width = 8;
+    constexpr int rpw = 64 / width;
+    const int row = (static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id) * rpw +
+                    (lane >> 3);
+    const int lir = lane & 7;
+    const int rc = row < hidden ? row : hidden - 1;
+    const uint8_t *drow = down_slots + static_cast<size_t>(slot) * stride_d +
+                          static_cast<size_t>(rc) * rb_d;
+
+    extern __shared__ __align__(16) float sh_x[];
+    const int nsum = ff >> 4;
+    float *sh_xsum = sh_x + T * ff;
+    const int nb = ff >> 8;
+
+    for (int tpos = start; tpos < end; tpos += T) {
+        const int tn = (end - tpos) < T ? (end - tpos) : T;
+        for (int j = 0; j < tn; ++j) {
+            const float *src = scratch + static_cast<size_t>(tpos + j) * ff;
+            float *dst = sh_x + j * ff;
+            for (int i = threadIdx.x; i < ff; i += blockDim.x) dst[i] = src[i];
+        }
+        __syncthreads();
+        for (int j = 0; j < tn; ++j) {
+            const float *dst = sh_x + j * ff;
+            float *sums = sh_xsum + j * nsum;
+            for (int q = threadIdx.x; q < nsum; q += blockDim.x) {
+                float s = 0.f;
+#pragma unroll 4
+                for (int k = 0; k < 16; ++k) s += dst[q * 16 + k];
+                sums[q] = s;
+            }
+        }
+        __syncthreads();
+        float vals[T];
+        down_grouped_dot<KindDown, T>(drow, nb, lir, tn, sh_x, sh_xsum, vals);
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            if (j < tn) {
+                const float dr = warp_allreduce_sum_width(vals[j], width);
+                if (lir == 0 && row < hidden) {
+                    const int pos = tpos + j;
+                    const float contrib = dr * token_weights[pos];
+                    if (assign_out) {
+                        assign_out[static_cast<size_t>(pos) * hidden + row] = contrib;
+                    } else {
+                        const int tok = assign_token[pos];
+                        atomicAdd(out + static_cast<size_t>(tok) * hidden + row, contrib);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace siw1_v3

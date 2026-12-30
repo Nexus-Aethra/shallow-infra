@@ -822,6 +822,10 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             a.assign_token = st;
             a.assign_inverse = inv;
             a.orig_token_experts = orig_te;
+            // After the scatter kernel `off` holds one-past-end per expert;
+            // `cnt` still holds the per-expert assignment count.
+            a.assign_counts = cnt;
+            a.assign_ends = off;
             a.sorted_assign = 1;
         }
     } else {
