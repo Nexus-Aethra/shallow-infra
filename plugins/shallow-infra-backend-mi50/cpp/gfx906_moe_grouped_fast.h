@@ -367,6 +367,115 @@ __global__ void __launch_bounds__(kThreads) moe_down_v2_kernel(
 }
 
 
+
+// Q6_K down V2 (pair-factorized, 8 lanes/row): each pair covers 16 low-nibble
+// elements and the matching 16 high-nibble elements of the same 16B ql chunk,
+// sharing one ql uint4 and one qh uint4 load.  Identity per 16-element group g:
+//   sum(d*sc*(q6 - 32)*x) == d*sc*sum(q6*x) - 32*d*sc*sum(x),
+// with sum(x) precomputed in LDS sh_xsum.  Pure math rearrangement, no approx.
+__device__ __forceinline__ float q6k_pair_down_dot(
+    const uint8_t *drow, int nb, int lir,
+    const float * __restrict__ sh_x, const float * __restrict__ sh_xsum) {
+    const BlockQ6K *blocks = reinterpret_cast<const BlockQ6K *>(drow);
+    const int half = lir >> 2;          // lir in 0..7 -> half 0/1
+    const int c = lir & 3;              // pair column 0..3
+    const int ql_off = half * 64 + c * 16;
+    const int qh_off = half * 32 + (c & 1) * 16;
+    const int x_off = half * 128 + c * 16;
+    const int shA = (c >> 1) * 2, shB = shA + 4;
+    const int scA = half * 8 + c, scB = scA + 4;
+    float acc_main = 0.f, acc_min = 0.f;
+    for (int b = 0; b < nb; ++b) {
+        const BlockQ6K &blk = blocks[b];
+        const float d = fp16_to_f32(blk.d);
+        uint4 qlv, qhv;
+        __builtin_memcpy(&qlv, blk.ql + ql_off, sizeof(uint4));
+        __builtin_memcpy(&qhv, blk.qh + qh_off, sizeof(uint4));
+        const uint32_t lw[4] = {qlv.x, qlv.y, qlv.z, qlv.w};
+        const uint32_t hw[4] = {qhv.x, qhv.y, qhv.z, qhv.w};
+        float4 pa = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 pb = make_float4(0.f, 0.f, 0.f, 0.f);
+        const int xbase = b * 256 + x_off;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t l = lw[i], h = hw[i];
+            const uint32_t qa = (l & 0x0F0F0F0Fu) | (((h >> shA) & 0x03030303u) << 4);
+            const uint32_t qb = ((l >> 4) & 0x0F0F0F0Fu) | (((h >> shB) & 0x03030303u) << 4);
+            const float4 xa = *reinterpret_cast<const float4 *>(sh_x + xbase + i * 4);
+            const float4 xb = *reinterpret_cast<const float4 *>(sh_x + xbase + 64 + i * 4);
+            pa.x += static_cast<float>(qa & 0xFFu) * xa.x;
+            pa.y += static_cast<float>((qa >> 8) & 0xFFu) * xa.y;
+            pa.z += static_cast<float>((qa >> 16) & 0xFFu) * xa.z;
+            pa.w += static_cast<float>(qa >> 24) * xa.w;
+            pb.x += static_cast<float>(qb & 0xFFu) * xb.x;
+            pb.y += static_cast<float>((qb >> 8) & 0xFFu) * xb.y;
+            pb.z += static_cast<float>((qb >> 16) & 0xFFu) * xb.z;
+            pb.w += static_cast<float>(qb >> 24) * xb.w;
+        }
+        const float sa = (pa.x + pa.y) + (pa.z + pa.w);
+        const float sb = (pb.x + pb.y) + (pb.z + pb.w);
+        const float dscA = d * static_cast<float>(blk.scales[scA]);
+        const float dscB = d * static_cast<float>(blk.scales[scB]);
+        acc_main = fmaf(dscA, sa, fmaf(dscB, sb, acc_main));
+        acc_min = fmaf(dscA * 32.f, sh_xsum[(xbase) >> 4],
+                       fmaf(dscB * 32.f, sh_xsum[(xbase + 64) >> 4], acc_min));
+    }
+    return acc_main - acc_min;
+}
+
+__global__ __launch_bounds__(kThreads) void moe_down_q6k_pair_kernel(
+    const uint8_t * __restrict__ down_slots,
+    const int32_t * __restrict__ slot_map, const int32_t * __restrict__ token_experts,
+    const float * __restrict__ token_weights, const float * __restrict__ scratch,
+    float * __restrict__ out, int top_k, int n_slots, int n_experts, int hidden, int ff,
+    size_t stride_d, size_t rb_d) {
+    const int assign = static_cast<int>(blockIdx.y);
+    const int warp_id = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int expert = token_experts[assign];
+    const int slot = (expert >= 0 && expert < n_experts) ? slot_map[expert] : -1;
+    if (slot < 0 || slot >= n_slots) return;
+
+    extern __shared__ __align__(16) float sh_x[];
+    float *sh_xsum = sh_x + ff;
+    const float *hbuf = scratch + static_cast<size_t>(assign) * ff;
+    for (int i = threadIdx.x; i < ff; i += blockDim.x) sh_x[i] = hbuf[i];
+    __syncthreads();
+    const int nsum = ff >> 4;
+    for (int j = threadIdx.x; j < nsum; j += blockDim.x) {
+        const float *p = sh_x + j * 16;
+        const float s0 = (p[0] + p[4]) + (p[8] + p[12]);
+        const float s1 = (p[1] + p[5]) + (p[9] + p[13]);
+        const float s2 = (p[2] + p[6]) + (p[10] + p[14]);
+        const float s3 = (p[3] + p[7]) + (p[11] + p[15]);
+        sh_xsum[j] = (s0 + s1) + (s2 + s3);
+    }
+    __syncthreads();
+
+    // 8 lanes per row (DW=8), 8 rows per warp -> kWarpsPerBlock*8 rows per block.
+    constexpr int width = 8, rpw = 64 / width;
+    const int row = static_cast<int>(blockIdx.x) * (kWarpsPerBlock * rpw)
+                  + warp_id * rpw + (lane >> 3);
+    const int lir = lane & 7;
+    const int rc = row < hidden ? row : hidden - 1;
+    const uint8_t *drow = down_slots + static_cast<size_t>(slot) * stride_d
+                        + static_cast<size_t>(rc) * rb_d;
+    const float dval = q6k_pair_down_dot(drow, ff >> 8, lir, sh_x, sh_xsum);
+    const float dr = warp_allreduce_sum_width(dval, width);
+    if (lir == 0 && row < hidden) {
+        float *out_t = out + static_cast<size_t>(assign / top_k) * hidden;
+        atomicAdd(out_t + row, dr * token_weights[assign]);
+    }
+}
+
+inline bool q6k_pair_env_enabled() {
+    static const int enabled = []() -> int {
+        const char *v = getenv("SI_MOE_Q6K_PAIR");
+        return (v != nullptr && v[0] == '0') ? 0 : 1;
+    }();
+    return enabled != 0;
+}
+
 inline bool fast_pair_env_enabled() {
     static const int enabled = []() -> int {
         const char *v = getenv("SI_MOE_FAST_GEMV");
@@ -387,8 +496,10 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
         if (!fast_pair_env_enabled()) return false;
         constexpr size_t kMaxLds = 48u * 1024u;
         if ((a.hidden % 256) != 0 || (a.ff % 256) != 0) return false;
+        const bool use_q6k_pair = (KindDown == 3) && q6k_pair_env_enabled() &&
+            ((static_cast<size_t>(a.ff) + a.ff / 16) * sizeof(float) <= kMaxLds);
         const size_t gu_lds = (static_cast<size_t>(a.hidden) + a.hidden / 16) * sizeof(float);
-        const size_t d_lds = (KindDown == 3)
+        const size_t d_lds = (KindDown == 3 && !use_q6k_pair)
             ? (static_cast<size_t>(a.ff)) * sizeof(float)
             : (static_cast<size_t>(a.ff) + a.ff / 16) * sizeof(float);
         if (gu_lds > kMaxLds || d_lds > kMaxLds) return false;
@@ -404,6 +515,19 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
             a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
             a.slot_stride_gate_up, rb_gu);
 
+        if constexpr (KindDown == 3) {
+            if (use_q6k_pair) {
+                constexpr int kRowsPerBlockQ6 = kWarpsPerBlock * 8;  // 8 rows/warp
+                const dim3 d_grid(static_cast<unsigned>((a.hidden + kRowsPerBlockQ6 - 1) / kRowsPerBlockQ6),
+                                  static_cast<unsigned>(n_assign));
+                moe_down_q6k_pair_kernel<<<d_grid, kThreads, d_lds, stream>>>(
+                    static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts,
+                    a.token_weights, static_cast<const float *>(a.scratch), a.out,
+                    a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
+                    a.slot_stride_down, rb_d);
+                return true;
+            }
+        }
         const dim3 d_grid(static_cast<unsigned>((a.hidden + kRowsPerBlock - 1) / kRowsPerBlock),
                           static_cast<unsigned>(n_assign));
         moe_down_v2_kernel<KindDown, 4><<<d_grid, kThreads, d_lds, stream>>>(
