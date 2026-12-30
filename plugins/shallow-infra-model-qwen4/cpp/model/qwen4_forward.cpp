@@ -91,6 +91,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
 
         cur_.resize((size_t)cfg.hidden);
         std::vector<float> inject;
+        const int forward_pos = pos;
         for (int il = 0; il < cfg.n_layer; ++il) {
             SiTraceSpan tl_layer("layer", "layer", il);
             const LayerW & L = layers[(size_t)il];
@@ -109,6 +110,17 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
 
             auto tp = std::chrono::steady_clock::now();
             const float * cur_dev = nullptr;
+            auto dbg = [&](const char * stage, const float * ptr, size_t n) {
+                const char * dir = std::getenv("SI_PREFILL_DEBUG_DIR");
+                if (!dir || !*dir || forward_pos > 33) return;
+                std::vector<float> host(n);
+                if (!gpu_d2h_sync(gpu, host.data(), ptr, n * sizeof(float)))
+                    throw std::runtime_error("canonical debug download failed");
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/pos%d_%s_%d.bin", dir, forward_pos, stage, il);
+                FILE * f = std::fopen(path, "wb");
+                if (f) { std::fwrite(host.data(), sizeof(float), n, f); std::fclose(f); }
+            };
             {
                 SiTraceSpan sp("hc_mix", "attn", il);
                 if (dev_act) {
@@ -119,6 +131,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
                 }
             }
             perf_hc_mix_ms += perf_ms(tp);
+            if (dev_act && cur_dev) dbg("mixa", cur_dev, cfg.hidden);
             tp = std::chrono::steady_clock::now();
             float * block_dev = nullptr;
             std::vector<float> block;
@@ -131,6 +144,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             }
             if (L.recr) perf_gdn_ms += perf_ms(tp);
             else perf_qsa_ms += perf_ms(tp);
+            if (dev_act && block_dev) dbg("blocka", block_dev, cfg.hidden);
             tp = std::chrono::steady_clock::now();
             if (dev_act) {
                 if (block_dev)
@@ -145,6 +159,8 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             tp = std::chrono::steady_clock::now();
             if (dev_act) {
                 cur_dev = hc_mix_launch(res, L.hc_ffn, /*res_device=*/true);
+                if (cur_dev) dbg("mixf", cur_dev, cfg.hidden);
+                dbg("resf", chain->resident(kSlotHcRes, res.size()), res.size());
             } else {
                 hc_mix(res, L.hc_ffn, inject, "ffn", il);
                 cur_ = mixed_;

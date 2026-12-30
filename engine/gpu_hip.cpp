@@ -696,6 +696,10 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     const size_t need = static_cast<size_t>(args.n_tokens) * args.top_k * h_bytes;
     if (need > h->moe_scratch_cap) {
         if (h->moe_scratch) {
+            // Batched prefill grows M*top_k scratch while previous grouped
+            // kernels may still be reading it.  Freeing that allocation before
+            // the compute stream drains is an asynchronous use-after-free.
+            if (!gpu_compute_sync(h)) return false;
             gpu_free(h, h->moe_scratch, h->moe_scratch_cap);
             h->moe_scratch = nullptr;
             h->moe_scratch_cap = 0;

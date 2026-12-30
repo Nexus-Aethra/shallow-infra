@@ -9,6 +9,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace {
 
@@ -128,7 +129,8 @@ extern "C" int si_hip_gfx906_gdn_prefill_chunk_f32(
     const int qk_total = n_k_heads * qk_dim;
     const int heads_qk = 2 * n_k_heads;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    const bool aligned = ((reinterpret_cast<uintptr_t>(qkvz) |
+    const bool force_canonical = std::getenv("SI_PREFILL_GDN_CANONICAL") != nullptr;
+    const bool aligned = !force_canonical && ((reinterpret_cast<uintptr_t>(qkvz) |
                            reinterpret_cast<uintptr_t>(conv_out) |
                            reinterpret_cast<uintptr_t>(state) |
                            reinterpret_cast<uintptr_t>(gated) |
