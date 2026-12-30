@@ -18,6 +18,13 @@ int si_hip_gfx906_prefill_gemm_opt_on_stream(
     const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, int m, size_t row_bytes);
 
+// Tiled F32 GEMM (row-major W [rows][cols], x [m][cols], y [m][rows]) with
+// runtime deterministic split-K into ws [S*m*rows] floats (no atomics; falls
+// back to S=1 when ws is null/too small).  Async on stream, device-only.
+int si_hip_gfx906_prefill_gemm_f32_ws_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    float * ws_dev, size_t ws_floats, int rows, int cols, int m);
+
 // Q8_0 GEMM with runtime-chosen deterministic split-K for narrow-row shapes.
 // Uses ws_dev [S*m*rows] floats (no atomics/memset) and a reduce kernel when
 // split-K is profitable; otherwise writes y_dev directly. Falls back to S=1 if
