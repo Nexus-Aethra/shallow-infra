@@ -8,6 +8,7 @@
 // All dims are runtime arguments; there are no model constants here.
 // Oracle semantics: engine/qsa_indexer.hpp (read-only reference).
 #include "gfx906_qsa_indexer_abi.h"
+#include "gfx906_qsa_indexer_fast.h"
 #include "mi50_card_api.h"
 
 #include "gfx906_qsa_device_common.cuh"
@@ -507,162 +508,6 @@ __global__ void __launch_bounds__(128) idx_score_tiled_opt_kernel(
     }
 }
 
-__global__ void idx_select_fast_opt_kernel(
-    const float * __restrict__ q, const float * __restrict__ pools,
-    float * __restrict__ scores, int32_t * __restrict__ sel_pools,
-    int32_t * __restrict__ pools_count, int32_t * __restrict__ cells,
-    int32_t * __restrict__ cells_count, int64_t * __restrict__ stats,
-    int pos0, int n_heads, int idx_dim, int kpool, int top_k_cells,
-    int n_pool_stride, int pools_stride, int cells_stride, int dense_mode,
-    float scale, int32_t * __restrict__ err_code) {
-    (void)q; (void)pools; (void)n_heads; (void)idx_dim; (void)scale;
-    // Padded per-half-warp histogram copies cut shared-atomic contention when
-    // scores concentrate in a few radix bins (pass 0 on non-negative scores).
-    constexpr int kHistGroups = 16;
-    constexpr int kHistStride = 257;
-    __shared__ int hist[kHistGroups][kHistStride];
-    __shared__ int scan[256], wtot[kWarps], woff[kWarps];
-    __shared__ int s_prefix, s_rank, s_eq_before, s_sel_base, s_eq_snap, s_sel_snap;
-    const int m = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & (kWarp - 1), wid = tid >> 6;
-    const int n_cells = pos0 + m + 1, n_pool = n_cells / kpool;
-    const int keep = min(n_pool, top_k_cells / kpool);
-    const bool dense = (dense_mode != 0) || (n_cells <= top_k_cells);
-    const int tail_start = n_pool * kpool;
-    const int tail = n_cells - tail_start;
-    const int total_cells = keep * kpool + tail;
-    int32_t * sel = sel_pools + static_cast<size_t>(m) * pools_stride;
-    int32_t * out = cells + static_cast<size_t>(m) * cells_stride;
-
-    if ((dense ? n_cells : total_cells) > cells_stride) {
-        if (tid == 0 && err_code) *err_code = SI_QSA_ERR_CAP;
-        return;
-    }
-    if (dense || n_pool == 0 || keep == 0) {
-        const int first = (dense || n_pool == 0) ? 0 : tail_start;
-        const int cnt = (dense || n_pool == 0) ? n_cells : tail;
-        for (int j = tid; j < cnt; j += kBlock) out[j] = first + j;
-        if (tid == 0) {
-            pools_count[m] = 0; cells_count[m] = cnt;
-            if (stats) {
-                atomicAdd(reinterpret_cast<unsigned long long *>(&stats[0]), 1ULL);
-                atomicAdd(reinterpret_cast<unsigned long long *>(&stats[2]), (unsigned long long)cnt);
-            }
-        }
-        return;
-    }
-    if (keep > pools_stride) {
-        if (tid == 0 && err_code) *err_code = SI_QSA_ERR_CAP;
-        return;
-    }
-
-    // ---- radix select: exact keep-th largest score key ----
-    const float * sm = scores + static_cast<size_t>(m) * n_pool_stride;
-    uint32_t prefix = 0;
-    int rank = keep;
-    if (tid == 0) { s_prefix = 0; s_rank = keep; }
-    __syncthreads();
-    const int hgrp = tid >> 4;  // 16 groups of 16 lanes
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        for (int i = tid; i < kHistGroups * kHistStride; i += kBlock)
-            hist[i / kHistStride][i % kHistStride] = 0;
-        __syncthreads();
-        for (int p = tid; p < n_pool; p += kBlock) {
-            const uint32_t key = f32_to_ordered(sm[p]);
-            if (pass == 0 || (key >> (shift + 8)) == prefix)
-                atomicAdd(&hist[hgrp][(key >> shift) & 255u], 1);
-        }
-        __syncthreads();
-        int bin_cnt = 0;
-#pragma unroll
-        for (int g = 0; g < kHistGroups; ++g) bin_cnt += hist[g][tid];
-        scan[tid] = bin_cnt;
-        __syncthreads();
-        for (int off = 1; off < kBlock; off <<= 1) {
-            const int v = tid >= off ? scan[tid - off] : 0;
-            __syncthreads();
-            scan[tid] += v;
-            __syncthreads();
-        }
-        const int pass_rank = rank;
-        const int pass_total = scan[kBlock - 1];
-        const int before = pass_total - scan[tid];
-        if (bin_cnt > 0 && before < pass_rank && pass_rank <= before + bin_cnt) {
-            s_prefix = static_cast<int>((prefix << 8) | static_cast<uint32_t>(tid));
-            s_rank = pass_rank - before;
-        }
-        __syncthreads();
-        prefix = static_cast<uint32_t>(s_prefix);
-        rank = s_rank;
-        __syncthreads();
-    }
-    const uint32_t cut = prefix;
-    const int need_eq = rank;
-
-    // ---- ordered compaction: greater-than cut first, then first need_eq
-    //      equal-cutoff pools by ascending pool index ----
-    if (tid == 0) { s_eq_before = 0; s_sel_base = 0; }
-    __syncthreads();
-    for (int base = 0; base < n_pool; base += kBlock) {
-        if (tid == 0) { s_eq_snap = s_eq_before; s_sel_snap = s_sel_base; }
-        __syncthreads();
-        const int p = base + tid;
-        uint32_t key = 0;
-        bool gt = false, eq = false;
-        if (p < n_pool) {
-            key = f32_to_ordered(sm[p]);
-            gt = key > cut;
-            eq = key == cut;
-        }
-        const int eq_flag = eq ? 1 : 0;
-        int ex = warp_exclusive_prefix(eq_flag, lane);
-        if (lane == kWarp - 1) wtot[wid] = ex + eq_flag;
-        __syncthreads();
-        if (wid == 0 && lane < kWarps) {
-            int off = 0;
-            for (int w = 0; w < kWarps; ++w) { woff[w] = off; off += wtot[w]; }
-            wtot[0] = off;
-        }
-        __syncthreads();
-        ex += woff[wid];
-        const int eq_total = wtot[0];
-        const bool selected = gt || (eq && (s_eq_snap + ex) < need_eq);
-        const int sel_flag = selected ? 1 : 0;
-        __syncthreads();  // all reads of woff/wtot done before reuse
-        int sx = warp_exclusive_prefix(sel_flag, lane);
-        if (lane == kWarp - 1) wtot[wid] = sx + sel_flag;
-        __syncthreads();
-        if (wid == 0 && lane < kWarps) {
-            int off = 0;
-            for (int w = 0; w < kWarps; ++w) { woff[w] = off; off += wtot[w]; }
-            wtot[0] = off;
-        }
-        __syncthreads();
-        sx += woff[wid];
-        const int sel_total = wtot[0];
-        if (selected) sel[s_sel_snap + sx] = p;
-        __syncthreads();
-        if (tid == 0) { s_eq_before += eq_total; s_sel_base += sel_total; }
-        __syncthreads();
-    }
-
-    // ---- expand selected pools (+ tail) into sorted unique cells ----
-    for (int j = tid; j < total_cells; j += kBlock) {
-        out[j] = j < keep * kpool ? sel[j / kpool] * kpool + j % kpool
-                                  : tail_start + j - keep * kpool;
-    }
-    if (tid == 0) {
-        pools_count[m] = keep;
-        cells_count[m] = total_cells;
-        if (stats) {
-            atomicAdd(reinterpret_cast<unsigned long long *>(&stats[0]), 1ULL);
-            atomicAdd(reinterpret_cast<unsigned long long *>(&stats[2]),
-                      static_cast<unsigned long long>(total_cells));
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 6) Dense cell lists 0..n_cells_m-1 (indexer off / within budget fast path).
 // ---------------------------------------------------------------------------
@@ -828,10 +673,19 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
                                  M >= 16 && max_n_pool_actual >= 512;
 
     if (use_tiled_score) {
-        dim3 score_grid((max_n_pool_actual + 127) / 128, (M + 7) / 8);
-        idx_score_tiled_opt_kernel<4><<<score_grid, 128, 0, s>>>(
-            q, pools, scores_out, stats_dev, M, pos0, n_heads, idx_dim, kpool,
-            max_n_pool_actual, n_pool_stride, scale);
+        const int scorelaunch = (max_n_pool_actual >= 3072)
+            ? si_gfx906_qsa_idx_score_np2_launch(s, q, pools, scores_out,
+                stats_dev, M, pos0, n_heads, idx_dim, kpool,
+                max_n_pool_actual, n_pool_stride, scale)
+            : SI_QSA_OK;
+        if (max_n_pool_actual >= 3072) {
+            if (scorelaunch != SI_QSA_OK) return scorelaunch;
+        } else {
+            dim3 score_grid((max_n_pool_actual + 127) / 128, (M + 7) / 8);
+            idx_score_tiled_opt_kernel<4><<<score_grid, 128, 0, s>>>(
+                q, pools, scores_out, stats_dev, M, pos0, n_heads, idx_dim, kpool,
+                max_n_pool_actual, n_pool_stride, scale);
+        }
     } else {
         dim3 score_grid(std::max(1, max_n_pool_actual), M);
         idx_score_kernel<<<score_grid, kWarp, 0, s>>>(
@@ -842,11 +696,12 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
 
     if (use_opt) {
-        idx_select_fast_opt_kernel<<<M, kBlock, 0, s>>>(
-            q, pools, scores_out, sel_pools_out, pools_count_out, cells_out,
+        const int selaunch = si_gfx906_qsa_idx_select_fast_launch(s, q, pools,
+            scores_out, sel_pools_out, pools_count_out, cells_out,
             cells_count_out, stats_dev, pos0, n_heads, idx_dim, kpool,
             top_k_cells, n_pool_stride, pools_stride, cells_stride, dense_mode,
-            scale, err_code_dev);
+            scale, err_code_dev, M);
+        if (selaunch != SI_QSA_OK) return selaunch;
     } else {
         idx_select_kernel<<<M, kBlock, 0, s>>>(
             q, pools, scores_out, sel_pools_out, pools_count_out, cells_out,

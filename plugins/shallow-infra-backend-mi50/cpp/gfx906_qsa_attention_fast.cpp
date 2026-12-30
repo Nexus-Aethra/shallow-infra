@@ -10,6 +10,7 @@
 //   * merges S partials with a tiny deterministic reduce kernel (or writes
 //     directly when S == 1).
 #include "gfx906_qsa_attention_abi.h"
+#include "gfx906_qsa_attention_q2.h"
 #include "mi50_card_api.h"
 #include "gfx906_qsa_device_common.cuh"
 
@@ -682,6 +683,14 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
                          M * n_heads >= 2048 &&
                          (sizeof(T) != 2 || (pstride_eff % 8) == 0) &&
                          !(genv && genv[0]) && !(qenv && qenv[0] == '0');
+    const char * q2env = std::getenv("SI_QSA_ATTN_Q2");
+    if (quad_ok && !(q2env && q2env[0] == '0')) {
+        return si_gfx906_qsa_attn_q2_launch(stream, q, k_pool, v_pool,
+            block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
+            n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
+            n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
+            scale, sizeof(T) == 2 ? 1 : 0);
+    }
     if (quad_ok) {
         const int nw = 1;
         const int grid = M * (n_heads / 4);
