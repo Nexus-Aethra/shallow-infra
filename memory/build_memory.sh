@@ -34,6 +34,8 @@
 #   single-binary legacy tests only; never use it for multi-module plugins.)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+source "$REPO_ROOT/scripts/parallel_build_lib.sh"
 OUT_DIR="${1:-$ROOT/build}"
 OBJ_DIR="$OUT_DIR/obj"
 SOBJ_DIR="$OUT_DIR/obj_shared"
@@ -52,25 +54,39 @@ if [ "${SI_MEMORY_BUILD_LEGACY_STATIC:-0}" = "1" ]; then
   echo "WARNING: SI_MEMORY_BUILD_LEGACY_STATIC=1 is deprecated; multi-module" >&2
   echo "         plugins MUST link the shared libshallow_infra_memory.so.0." >&2
   mkdir -p "$OBJ_DIR"
+  JOBS="$(si_parallel_jobs)"
+  TMP_LOG="$(mktemp -d)"
+  trap 'rm -rf "$TMP_LOG"' EXIT
   OBJS=()
+  CMDS=()
   for src in "$ROOT"/src/*.cpp; do
     base="$(basename "$src" .cpp)"
     obj="$OBJ_DIR/$base.o"
-    "$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj"
+    cmd=("$CXX" "${CXXFLAGS[@]}" -c "$src" -o "$obj")
+    printf -v qcmd '%q ' "${cmd[@]}"
+    CMDS+=("$qcmd")
     OBJS+=("$obj")
   done
+  si_parallel_run "$JOBS" "$TMP_LOG" CMDS
   ar rcs "$OUT_DIR/libshallow_infra_memory.a" "${OBJS[@]}"
   echo "built (legacy): $OUT_DIR/libshallow_infra_memory.a"
 fi
 
 # ---- shared library (C ABI only) ------------------------------------------
+JOBS="$(si_parallel_jobs)"
+TMP_LOG="$(mktemp -d)"
+trap 'rm -rf "$TMP_LOG"' EXIT
 SOBJS=()
+  CMDS=()
 for src in "$ROOT"/src/*.cpp; do
   base="$(basename "$src" .cpp)"
   obj="$SOBJ_DIR/$base.o"
-  "$CXX" "${CXXFLAGS[@]}" "${SHARED_FLAGS[@]}" -c "$src" -o "$obj"
+  cmd=("$CXX" "${CXXFLAGS[@]}" "${SHARED_FLAGS[@]}" -c "$src" -o "$obj")
+  printf -v qcmd '%q ' "${cmd[@]}"
+  CMDS+=("$qcmd")
   SOBJS+=("$obj")
 done
+si_parallel_run "$JOBS" "$TMP_LOG" CMDS
 SO_FILE="$OUT_DIR/libshallow_infra_memory.so.$VERSION"
 "$CXX" -shared -Wl,-soname,"libshallow_infra_memory.so.$ABI_MAJOR" \
   -Wl,--version-script,"$ROOT/abi_exports.map" \

@@ -13,6 +13,7 @@ ORIG_PWD="$(pwd)"
 cd "$(dirname "$0")"
 ENG_DIR="$(pwd)"
 WT_ROOT="$(cd .. && pwd)"
+source "$WT_ROOT/scripts/parallel_build_lib.sh"
 OBJ="$WT_ROOT/build/obj/engine-core"
 OUT_DIR="${1:-$WT_ROOT/build/engine}"
 [[ "$OUT_DIR" = /* ]] || OUT_DIR="$ORIG_PWD/$OUT_DIR"
@@ -57,25 +58,37 @@ KERNEL_INC="$WT_ROOT/plugins/shallow-infra-backend-mi50/cpp"
 bash "$WT_ROOT/memory/build_memory.sh" "$WT_ROOT/build/memory" >/dev/null
 MEM_LIB_DIR="$WT_ROOT/build/memory"
 
-g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
-  -c "$WT_ROOT/memory/src/vram_manager.cpp" -o "$OBJ/mem_legacy_vram_manager.o"
-g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
-  -c "$WT_ROOT/memory/src/nexusdb_adapter.cpp" -o "$OBJ/mem_vram_adapter.o"
+JOBS="$(si_parallel_jobs)"
+TMP_LOG="$(mktemp -d)"
+trap 'rm -rf "$TMP_LOG"' EXIT
 
 OBJS=()
+CMDS=()
+add_job() {
+  local target="$1"; shift
+  local qcmd
+  rm -f "$target"
+  printf -v qcmd '%q ' "$@"
+  CMDS+=("$qcmd")
+}
+add_job "$OBJ/mem_legacy_vram_manager.o" g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
+  -c "$WT_ROOT/memory/src/vram_manager.cpp" -o "$OBJ/mem_legacy_vram_manager.o"
+add_job "$OBJ/mem_vram_adapter.o" g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
+  -c "$WT_ROOT/memory/src/nexusdb_adapter.cpp" -o "$OBJ/mem_vram_adapter.o"
+
 for src in *.cpp; do
   [[ "$src" == main.cpp ]] && continue
   name="${src%.cpp}"
   obj="$OBJ/$name.o"
-  rm -f "$obj"
   if [[ "$src" == "gpu_hip.cpp" ]]; then
-    "$HIPCC" -O3 -fPIC -std=c++17 -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
+    add_job "$obj" "$HIPCC" -O3 -fPIC -std=c++17 -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
-    g++ -O3 -fPIC -std=c++17 -Wall -Wextra -Wno-unused-parameter \
+    add_job "$obj" g++ -O3 -fPIC -std=c++17 -Wall -Wextra -Wno-unused-parameter \
       -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   fi
   OBJS+=("$obj")
 done
+si_parallel_run "$JOBS" "$TMP_LOG" CMDS
 g++ -shared -O3 -fopenmp -o "$OUT_DIR/libshallow_infra_engine_core.so" \
   "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" "$OBJ/mem_vram_adapter.o" \
   -Wl,--no-as-needed -L"$MEM_LIB_DIR" -lshallow_infra_memory \
