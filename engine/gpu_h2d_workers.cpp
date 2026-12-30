@@ -1,4 +1,5 @@
 // Non-blocking worker H2D pool, pinned staging slabs, and batch H2D dispatch.
+#include "timeline_trace_c.h"
 #include "gpu.hpp"
 #include "gpu_handle_priv.hpp"
 #include "gfx906_memory_abi.h"
@@ -14,6 +15,7 @@ namespace si {
 namespace {
 
 void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
+    si_timeline_name_thread("CPU H2D copy worker");
     for (;;) {
         CopyJob job;
         {
@@ -23,6 +25,8 @@ void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
             job = h->copy_queue.front();
             h->copy_queue.pop_front();
         }
+        {
+        SiTraceSpan sp("h2d_worker_job", "copy_worker");
         int rc = -1;
         const void * src = job.src;
         if (job.stage_dst && job.nbytes > 0) {
@@ -48,7 +52,8 @@ void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
             job.batch->ok[job.idx] = (rc == 0);
             if (--job.batch->pending == 0) job.batch->cv.notify_all();
         }
-    }
+            }
+}
 }
 
 }  // namespace

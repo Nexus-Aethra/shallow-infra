@@ -25,5 +25,6 @@ if [[ ${#SRCS[@]} -eq 0 ]]; then
 fi
 "$HIPCC" -O3 -std=c++17 -fPIC -shared --offload-arch=gfx906 -I"$ROOT/cpp" -I"$REPO/memory/include" -I"$REPO/engine" \
   -o "$OUT_DIR/libshallow_infra_hip_gfx906.so" \
-  "${SRCS[@]}"
+  "${SRCS[@]}" \
+  -Wl,--wrap=hipLaunchKernel -Wl,--wrap=hipMemcpyAsync -Wl,--wrap=hipMemsetAsync
 ls -lh "$OUT_DIR/libshallow_infra_hip_gfx906.so"

@@ -60,6 +60,7 @@ W4_SRCS=(
   expert_assignment.cpp
   expert_slot_stats.cpp
   predictor_bridge.cpp
+  timeline_trace.cpp
   predictor_sources.cpp
   model_spec.cpp
   vram_lease.cpp
@@ -77,7 +78,7 @@ for t in "${TESTS[@]}"; do
   echo "==> build $t"
   g++ -O2 -std=c++17 -Wall -Wextra -I. -I"$KERNEL_INC" \
     -I"$WT_ROOT/memory/include" -I"$WT_ROOT/memory/tests" \
-    "tests/${t}.cpp" "${W4_SRCS[@]}" "$GPU_OBJ" "$MEM_LIB" \
+    "tests/${t}.cpp" "${W4_SRCS[@]}" "$GPU_OBJ" "$MEM_LIB" -ldl \
     -L"$HELPER_DIR" -lshallow_infra_hip_gfx906 \
     -L"$ROCM_LIB" -lamdhip64 \
     -Wl,-rpath,"$HELPER_DIR" -Wl,-rpath,"$ROCM_LIB" \

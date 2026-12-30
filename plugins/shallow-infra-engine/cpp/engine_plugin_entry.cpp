@@ -12,6 +12,8 @@
 #include "../../shallow-infra-model-qwen4/cpp/model_qwen4_api.h"
 #include "../../shallow-infra-backend-mi50/cpp/mi50_card_api.h"
 #include "engine_runtime.hpp"
+#include "timeline_trace_c.h"
+#include "gpu.hpp"
 #include "gguf.hpp"
 
 #include <algorithm>
@@ -361,10 +363,52 @@ class EngineHandler final : public clevis::plugin::Plugin {
     if (method == "nexus_map_attach") return json_bytes(nexus_attach_json(text));
     if (method == "nexus_map_detach") return json_bytes(nexus_detach_json());
     if (method == "upload_complete") return json_bytes(upload_complete_json(text));
+    if (method == "timeline_trace") return json_bytes(timeline_trace_json(text));
     throw rpc_fail("NOT_FOUND", "unknown engine method: " + method);
   }
 
  private:
+  std::string timeline_trace_json(const std::string & payload) {
+    auto jbool = [&](const char * key, bool def) -> bool {
+      if (!json_has(payload, key)) return def;
+      return json_bool(payload, key, def);
+    };
+    auto jstr = [&](const char * key, const std::string & def) -> std::string {
+      const std::string needle = std::string("\"") + key + "\"";
+      size_t p = payload.find(needle);
+      if (p == std::string::npos) return def;
+      p = payload.find(':', p + needle.size());
+      if (p == std::string::npos) return def;
+      p = payload.find('"', p + 1);
+      if (p == std::string::npos) return def;
+      size_t e = payload.find('"', p + 1);
+      if (e == std::string::npos) return def;
+      return payload.substr(p + 1, e - p - 1);
+    };
+    const bool enable = jbool("enable", false);
+    const bool start = jbool("start", false);
+    const std::string path = jstr("path", "/tmp/shallow_infra_timeline.json");
+    if (runtime_ && runtime_->gpu()) {
+      si_timeline_register_stream(gpu_compute_stream(runtime_->gpu()), "GPU compute_stream");
+      si_timeline_register_stream(gpu_copy_stream(runtime_->gpu()), "GPU copy_stream");
+    }
+    if (!enable && !start) {
+      si_timeline_stop();
+    } else if (start) {
+      si_timeline_start(path.c_str(), json_int(payload, "tokens", 12),
+                        json_int(payload, "gpu_kernels", 1),
+                        json_int(payload, "gpu_copies", 1));
+    } else {
+      si_timeline_arm(path.c_str(), json_int(payload, "start_pos", 0),
+                      json_int(payload, "tokens", 12),
+                      json_int(payload, "gpu_kernels", 1),
+                      json_int(payload, "gpu_copies", 1));
+    }
+    return std::string("{\"ok\":true,\"enabled\":") +
+           (si_timeline_is_enabled() ? "true" : "false") + ",\"path\":\"" +
+           path + "\"}";
+  }
+
   static std::vector<uint8_t> json_bytes(const std::string & s) {
     return std::vector<uint8_t>(s.begin(), s.end());
   }
