@@ -14,10 +14,9 @@ namespace si {
 namespace {
 bool rc_ok(int rc) { return rc == 0; }
 
-// Small per-handle split-K workspace for the batched F32 router GEMM.
-// 256 Ki floats (1 MiB) covers the worst-case split factor the backend picks
-// (S * tokens * n_experts <= 128*1024*2 floats); allocated lazily once and
-// reused for the lifetime of the handle.
+// Per-handle split-K workspace for the batched F32 router GEMM.  The backend
+// reports the exact split-K workspace for the shape (S * tokens * n_experts);
+// the buffer starts at 256 Ki floats and grows once if a larger chunk needs it.
 struct RouterWsEntry {
     float * ptr = nullptr;
     size_t cap = 0;
@@ -25,11 +24,18 @@ struct RouterWsEntry {
 std::mutex g_router_ws_mu;
 std::unordered_map<GpuHandle *, RouterWsEntry> g_router_ws;
 
-float * router_ws_for(GpuHandle * h, size_t * cap_out) {
+float * router_ws_for(GpuHandle * h, size_t need, size_t * cap_out) {
     std::lock_guard<std::mutex> lk(g_router_ws_mu);
     RouterWsEntry & e = g_router_ws[h];
-    if (e.ptr == nullptr) {
-        const size_t want = 262144;
+    if (e.cap < need) {
+        size_t want = need > 262144 ? need : 262144;
+        if (e.ptr != nullptr) {
+            // Rare growth path: drain compute before releasing the old buffer.
+            gpu_compute_sync(h);
+            gpu_free(h, e.ptr, e.cap * sizeof(float));
+            e.ptr = nullptr;
+            e.cap = 0;
+        }
         e.ptr = static_cast<float *>(gpu_alloc(h, want * sizeof(float)));
         e.cap = e.ptr ? want : 0;
     }
@@ -80,8 +86,10 @@ bool gpu_moe_router_f32(GpuHandle * h, const float * x,
     // GEMM; m == 1 decode and non-F32 types keep the canonical gpu_matmul path.
     bool projected = false;
     if (tokens > 1 && router_weight_type == 0) {
+        const size_t need =
+            si_hip_gfx906_prefill_gemm_f32_ws_floats(n_experts, hidden, tokens);
         size_t ws_cap = 0;
-        float * ws = router_ws_for(h, &ws_cap);
+        float * ws = router_ws_for(h, need, &ws_cap);
         projected = si_hip_gfx906_prefill_gemm_f32_ws_on_stream(
             gpu_compute_stream(h), router_weight, x, logits, ws, ws_cap,
             n_experts, hidden, tokens) == 0;

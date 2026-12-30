@@ -753,17 +753,13 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             const Tensor & rw = *L.moe.router;
             PrefillProf::Scope p_router(prof, 6);
             bool mok = true;
-            // Fixed 32-token router sub-batches keep the F32 GEMM split-K
-            // factor (S=16) independent of the compute chunk size; otherwise
-            // tiny per-token router differences flip near-tie Mode A top-k.
-            for (int off = 0; off < m && mok; off += 32) {
-                const int cnt = std::min(32, m - off);
-                mok = gpu_moe_router_f32(
-                    gpu, b_cur + (size_t)off * hidden, device_tensor(rw), (int)rw.type,
-                    cnt, hidden, n_exp, b_logits + (size_t)off * n_exp,
-                    b_probs + (size_t)off * n_exp, b_rk_ids + (size_t)off * topk,
-                    b_rk_w + (size_t)off * topk, topk, renorm_floor, true);
-            }
+            // The tiled F32 GEMM picks its split-K factor per 32-token tile
+            // (independent of chunk size), so one batched call keeps the same
+            // per-token router numerics as the former 32-token sub-batches.
+            mok = gpu_moe_router_f32(
+                gpu, b_cur, device_tensor(rw), (int)rw.type,
+                m, hidden, n_exp, b_logits, b_probs, b_rk_ids, b_rk_w,
+                topk, renorm_floor, true);
             p_router.end();
             if (!mok) throw std::runtime_error("prefill batch MoE router failed");
 

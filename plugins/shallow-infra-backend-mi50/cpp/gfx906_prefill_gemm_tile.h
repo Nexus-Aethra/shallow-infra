@@ -17,6 +17,23 @@ int si_hip_gfx906_prefill_q8_gemm_tile_on_stream(
     float * ws_dev, size_t ws_floats, int rows, int cols, int m,
     size_t row_bytes);
 
+// BN=128 wide-row variant (same BM=32/BK=32/split-K rule, bit-identical sums).
+int si_hip_gfx906_prefill_q8_gemm_tile128_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    float * ws_dev, size_t ws_floats, int rows, int cols, int m,
+    size_t row_bytes);
+
+// BM=64 / BN=64 and BM=64 / BN=128 variants (same split-K rule).
+int si_hip_gfx906_prefill_q8_gemm_tilebm64_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    float * ws_dev, size_t ws_floats, int rows, int cols, int m,
+    size_t row_bytes);
+
+int si_hip_gfx906_prefill_q8_gemm_tilebm64bn128_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    float * ws_dev, size_t ws_floats, int rows, int cols, int m,
+    size_t row_bytes);
+
 #ifdef __cplusplus
 }
 #endif

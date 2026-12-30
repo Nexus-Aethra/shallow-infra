@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -52,6 +53,9 @@ struct TileCfg {
 };
 
 using CfgBN64_A = TileCfg<128, 4, 4, 2>;   // BM32 BN64, 128 thr, 4x4
+using CfgBN128_A = TileCfg<128, 4, 8, 2>;  // BM32 BN128, 128 thr, 4x8
+using CfgBM64_A = TileCfg<128, 8, 4, 2>;    // BM64 BN64, 128 thr, 8x4
+using CfgBM64BN128_A = TileCfg<128, 8, 8, 2>;  // BM64 BN128, 128 thr, 8x8
 
 template <class C>
 __device__ __forceinline__ void tile_stage_a(
@@ -327,10 +331,12 @@ SplitPick choose_split(int rows, int cols, int m, float * ws,
                        size_t ws_floats) {
     // Match the legacy split-K selection exactly (same split count and kps
     // for a given shape) so fp32 accumulation order and therefore model-level
-    // numerics stay identical to the previous kernel.
+    // numerics stay identical to the previous kernel.  The split rule always
+    // uses the historical BN=64 row-block count, independent of the tile
+    // width selected by C, so BN64 and BN128 tiles produce bit-identical sums.
     int n_split = 1;
     if (cols >= 512) {
-        const int bb = (rows + C::BN - 1) / C::BN;
+        const int bb = (rows + 63) / 64;
         if (bb < 160) {
             const int target = (bb <= 32) ? 512 : 256;
             int s = target / std::max(1, bb);
@@ -392,4 +398,49 @@ extern "C" int si_hip_gfx906_prefill_q8_gemm_tile_on_stream(
     const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
     return launch_tile<CfgBN64_A>(stream, wb, row_bytes, x_dev, y_dev,
                                   ws_dev, ws_floats, rows, cols, m);
+}
+
+extern "C" int si_hip_gfx906_prefill_q8_gemm_tile128_on_stream(
+    void * stream_handle, const void * w_dev, const float * x_dev,
+    float * y_dev, float * ws_dev, size_t ws_floats, int rows, int cols,
+    int m, size_t row_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!stream_handle || !w_dev || !x_dev || !y_dev) return -1001;
+    if (rows <= 0 || cols <= 0 || m <= 1 || (cols & 31) != 0) return -1003;
+    const size_t expect = static_cast<size_t>(cols / 32) * 34;
+    if (row_bytes != expect) return -1003;
+    hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
+    const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
+    return launch_tile<CfgBN128_A>(stream, wb, row_bytes, x_dev, y_dev,
+                                   ws_dev, ws_floats, rows, cols, m);
+}
+
+extern "C" int si_hip_gfx906_prefill_q8_gemm_tilebm64_on_stream(
+    void * stream_handle, const void * w_dev, const float * x_dev,
+    float * y_dev, float * ws_dev, size_t ws_floats, int rows, int cols,
+    int m, size_t row_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!stream_handle || !w_dev || !x_dev || !y_dev) return -1001;
+    if (rows <= 0 || cols <= 0 || m <= 1 || (cols & 31) != 0) return -1003;
+    const size_t expect = static_cast<size_t>(cols / 32) * 34;
+    if (row_bytes != expect) return -1003;
+    hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
+    const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
+    return launch_tile<CfgBM64_A>(stream, wb, row_bytes, x_dev, y_dev,
+                                  ws_dev, ws_floats, rows, cols, m);
+}
+
+extern "C" int si_hip_gfx906_prefill_q8_gemm_tilebm64bn128_on_stream(
+    void * stream_handle, const void * w_dev, const float * x_dev,
+    float * y_dev, float * ws_dev, size_t ws_floats, int rows, int cols,
+    int m, size_t row_bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!stream_handle || !w_dev || !x_dev || !y_dev) return -1001;
+    if (rows <= 0 || cols <= 0 || m <= 1 || (cols & 31) != 0) return -1003;
+    const size_t expect = static_cast<size_t>(cols / 32) * 34;
+    if (row_bytes != expect) return -1003;
+    hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
+    const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
+    return launch_tile<CfgBM64BN128_A>(stream, wb, row_bytes, x_dev, y_dev,
+                                       ws_dev, ws_floats, rows, cols, m);
 }
