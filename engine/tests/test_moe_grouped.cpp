@@ -383,6 +383,10 @@ int run_tests() {
         }
     }
     {
+        SlotPools pq6 = build_pools(12, 16, 1024, 768, rng, true, 14);
+        MoeResult mrq6 = run_moe_case(h, pq6, q_experts, 2, q_topk, rng);
+        std::printf("[MOE] Q6K ODD NB H=1024 F=768 nb=3 max_abs=%.3e scale_rel=%.3e\n",
+                    mrq6.max_abs, mrq6.max_scale_rel);
         SlotPools p = build_pools(13, 8, 1024, 512, rng, true, 12);
         MoeResult mr = run_moe_case(h, p, q_experts, 2, q_topk, rng);
         std::printf("[MOE] FALLBACK MIX Q5_K/Q4_K H=1024 F=512 max_abs=%.3e scale_rel=%.3e\n",
