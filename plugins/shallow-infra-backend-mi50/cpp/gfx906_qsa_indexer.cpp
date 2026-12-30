@@ -390,8 +390,9 @@ __global__ void idx_select_kernel(const float * __restrict__ q,
 
 // ---------------------------------------------------------------------------
 // 5b) Batched prefill fast path (M > 1): LDS-tiled score reuse across
-//     BQ=8 queries x BN=256 pools, and radix select with parallel 256-bin
-//     prefix scans.  Selection semantics match the reference path.
+//     BQ=32 queries x BN=128 pools (DCH=16 dims/tile for multi-block CU
+//     residency), and radix select with parallel 256-bin prefix scans.
+//     Selection semantics match the reference path.
 // ---------------------------------------------------------------------------
 __global__ void idx_score_tiled_opt_kernel(const float * __restrict__ q,
                                            const float * __restrict__ pools,
@@ -401,16 +402,21 @@ __global__ void idx_score_tiled_opt_kernel(const float * __restrict__ q,
                                            int idx_dim, int kpool,
                                            int max_n_pool, int n_pool_stride,
                                            float scale) {
-    // One pool per lane (BN=256 pools/block), BQ=32 queries per block.
+    // One pool per thread (BN=128 pools/block), BQ=32 queries per block.
     // Transposed LDS s_kt[d][p] gives conflict-free lane reads and broadcasts
-    // q across pools without any cross-lane shuffles.
+    // q across pools without any cross-lane shuffles.  DCH=16 keeps LDS at
+    // ~11KB/block (vs 38KB at BN=256/DCH=32) so several blocks are resident
+    // per CU and hide LDS/global latency; the per-query d order stays
+    // 0..idx_dim-1 so scores are unchanged.
     constexpr int BQ = 32;
-    __shared__ float s_kt[32][257];
-    __shared__ __align__(16) float s_q[32][BQ];
-    __shared__ int s_cnt[256];
+    constexpr int BN = 128;
+    constexpr int DCH = 16;
+    __shared__ float s_kt[DCH][BN + 1];
+    __shared__ __align__(16) float s_q[DCH][BQ];
+    __shared__ int s_cnt[BN];
     const int tid = static_cast<int>(threadIdx.x);
     const int m0 = static_cast<int>(blockIdx.y) * BQ;
-    const int p = static_cast<int>(blockIdx.x) * 256 + tid;
+    const int p = static_cast<int>(blockIdx.x) * BN + tid;
     float sc[BQ];
 #pragma unroll
     for (int i = 0; i < BQ; ++i) sc[i] = 0.0f;
@@ -419,22 +425,22 @@ __global__ void idx_score_tiled_opt_kernel(const float * __restrict__ q,
         float acc[BQ];
 #pragma unroll
         for (int i = 0; i < BQ; ++i) acc[i] = 0.0f;
-        for (int d0 = 0; d0 < idx_dim; d0 += 32) {
-            for (int idx = tid; idx < 32 * BQ; idx += 256) {
+        for (int d0 = 0; d0 < idx_dim; d0 += DCH) {
+            for (int idx = tid; idx < DCH * BQ; idx += BN) {
                 const int dl = idx / BQ, ql = idx % BQ;
                 const int m = m0 + ql, d = d0 + dl;
                 s_q[dl][ql] = (m < M && d < idx_dim)
                     ? q[(static_cast<size_t>(m) * n_heads + h) * idx_dim + d] : 0.0f;
             }
-            for (int idx = tid; idx < 256 * 32; idx += 256) {
-                const int pl = idx >> 5, dl = idx & 31;
+            for (int idx = tid; idx < DCH * BN; idx += BN) {
+                const int pl = idx / DCH, dl = idx % DCH;
                 const int pg = p - tid + pl, d = d0 + dl;
                 s_kt[dl][pl] = (pg < max_n_pool && d < idx_dim)
                     ? pools[static_cast<size_t>(pg) * idx_dim + d] : 0.0f;
             }
             __syncthreads();
 #pragma unroll 8
-            for (int dl = 0; dl < 32; ++dl) {
+            for (int dl = 0; dl < DCH; ++dl) {
                 const float kv = s_kt[dl][tid];
 #pragma unroll
                 for (int g = 0; g < BQ; g += 4) {
@@ -463,7 +469,7 @@ __global__ void idx_score_tiled_opt_kernel(const float * __restrict__ q,
     }
     s_cnt[tid] = wrote;
     __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
+    for (int s = BN / 2; s > 0; s >>= 1) {
         if (tid < s) s_cnt[tid] += s_cnt[tid + s];
         __syncthreads();
     }
@@ -787,15 +793,15 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     const bool use_opt = opt_enabled && M > 1 && !all_dense &&
                          max_n_pool_actual > 0 &&
                          max_n_pool_actual <= 98304 && top_pools <= 2048;
-    // The LDS-tiled score kernel has only ceil(M/8)*ceil(n_pool/256) blocks
-    // and wins once the pool prefix is long enough (>= ~8K cells); shorter
-    // prefixes run faster on the grid-trimmed warp-per-pool kernel.
+    // The LDS-tiled score kernel (BQ=32, BN=128) wins once the pool prefix is
+    // long enough (>= ~8K cells); shorter prefixes run faster on the
+    // grid-trimmed warp-per-pool kernel.
     const bool use_tiled_score = use_opt && tiled_enabled && M >= 16 &&
                                  max_n_pool_actual >= 2048;
 
     if (use_tiled_score) {
-        dim3 score_grid((max_n_pool_actual + 255) / 256, (M + 31) / 32);
-        idx_score_tiled_opt_kernel<<<score_grid, kBlock, 0, s>>>(
+        dim3 score_grid((max_n_pool_actual + 127) / 128, (M + 31) / 32);
+        idx_score_tiled_opt_kernel<<<score_grid, 128, 0, s>>>(
             q, pools, scores_out, stats_dev, M, pos0, n_heads, idx_dim, kpool,
             max_n_pool_actual, n_pool_stride, scale);
     } else {

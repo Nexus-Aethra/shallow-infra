@@ -334,13 +334,20 @@ __global__ void __launch_bounds__(kFastBlock) qsa_attn_prefill_group_kernel(
         load_kv_vec<T, DPL>(k_pool + base_idx, kv);
         float vv[DPL];
         load_kv_vec<T, DPL>(v_pool + base_idx, vv);
+        float dot[H];
 #pragma unroll
         for (int hh = 0; hh < H; ++hh) {
-            float dot = 0.0f;
+            float d = 0.0f;
 #pragma unroll
-            for (int k = 0; k < DPL; ++k) dot += qv[hh][k] * kv[k];
-            dot = warp_sum64(dot);
-            const float sc = dot * scale;
+            for (int k = 0; k < DPL; ++k) d += qv[hh][k] * kv[k];
+            dot[hh] = warp_sum64(d);
+        }
+#pragma unroll
+        for (int hh = 0; hh < H; ++hh) {
+            const float sc = dot[hh] * scale;
+            // Uniform across the wave (all lanes hold the same dot): exactly
+            // one expf per (cell, head) and bit-identical to the canonical
+            // 2-expf form (expf(0) == 1.0f exactly).
             float alpha, p;
             if (sc > m_run[hh]) {
                 alpha = expf(m_run[hh] - sc);
@@ -350,10 +357,10 @@ __global__ void __launch_bounds__(kFastBlock) qsa_attn_prefill_group_kernel(
                 alpha = 1.0f;
                 p = expf(sc - m_run[hh]);
             }
-            l_run[hh] = l_run[hh] * alpha + p;
+            l_run[hh] = __fmaf_rn(l_run[hh], alpha, p);
 #pragma unroll
             for (int k = 0; k < DPL; ++k) {
-                acc[hh][k] = acc[hh][k] * alpha + p * vv[k];
+                acc[hh][k] = __fmaf_rn(acc[hh][k], alpha, __fmul_rn(p, vv[k]));
             }
         }
     }
@@ -460,16 +467,23 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
     if (!part_out || !part_ml) num_splits = 1;
 
     // Batched prefill: group H query heads sharing a kv_head in one block so
-    // K/V is loaded once per cell and reused across the GQA group.  Opt-in via
-    // SI_QSA_ATTN_GROUP=2|4|8 (default off: canonical path is the validated
-    // baseline; decode M==1 and split reductions never use the grouped path).
+    // K/V is loaded once per cell and reused across the GQA group.  Numerically
+    // bit-identical to qsa_attn_split_kernel (same cell/warp traversal, merge
+    // order and FMA contraction: acc = fma(acc, alpha, p*v)).  Default: H=4
+    // when the GQA group is a multiple of 4 (H=2 otherwise); override with
+    // SI_QSA_ATTN_GROUP=2|4|8, or 0/1 to force the per-head kernel.  Decode
+    // (M==1) and split reductions never use the grouped path.
     const int group = n_heads / n_kv_heads;
     int gh = 0;
     if (M > 1 && num_splits == 1 && group >= 2) {
         int want = 0;
         const char * e = std::getenv("SI_QSA_ATTN_GROUP");
         if (e && e[0]) want = std::atoi(e);
-        if ((want == 2 || want == 4 || want == 8) && group % want == 0) gh = want;
+        else want = (group % 4 == 0) ? 4 : 2;
+        if (want == 2 || want == 4 || want == 8) {
+            if (group % want == 0) gh = want;
+            else if (want != 2 && (group % 2) == 0) gh = 2;
+        }
     }
     if (gh > 0) {
         int page_shift = -1;
