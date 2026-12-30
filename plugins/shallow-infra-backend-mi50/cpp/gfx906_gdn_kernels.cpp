@@ -41,6 +41,76 @@ __global__ void gdn_conv1d_silu_f32_kernel(
     }
 }
 
+// Parallel depthwise conv1d + SiLU specialized for conv_k == 4 (hist_len == 3).
+// The convolution is causal but not recurrent: each output token only depends
+// on x[t-3..t] (negative indices come from the incoming history), so tokens
+// are distributed across blocks and each thread computes kToks consecutive
+// tokens of one channel reusing the overlapping input window.  A tiny second
+// kernel commits the trailing history after the conv has finished reading it.
+template <int kToks>
+__global__ void gdn_conv1d4_silu_par_kernel(
+    const float * __restrict__ x, int x_row_stride,
+    const float * __restrict__ conv_w,
+    const float * __restrict__ hist, float * __restrict__ out,
+    int out_row_stride, int T, int channels) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    const int t0 = blockIdx.y * kToks;
+    const float * w = conv_w + static_cast<size_t>(ch) * 4;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float buf[kToks + 3];
+    if (t0 >= 3 && t0 + kToks <= T) {
+        #pragma unroll
+        for (int i = 0; i < kToks + 3; ++i)
+            buf[i] = x[static_cast<size_t>(t0 - 3 + i) * x_row_stride + ch];
+    } else {
+        const float * h = hist + static_cast<size_t>(ch) * 3;
+        const float h0 = h[0], h1 = h[1], h2 = h[2];
+        #pragma unroll
+        for (int i = 0; i < kToks + 3; ++i) {
+            const int ti = t0 - 3 + i;
+            if (ti < 0)
+                buf[i] = ti == -3 ? h0 : (ti == -2 ? h1 : h2);
+            else if (ti < T)
+                buf[i] = x[static_cast<size_t>(ti) * x_row_stride + ch];
+            else
+                buf[i] = 0.0f;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < kToks; ++j) {
+        const int t = t0 + j;
+        if (t < T) {
+            const float y = w0 * buf[j] + w1 * buf[j + 1] +
+                            w2 * buf[j + 2] + w3 * buf[j + 3];
+            out[static_cast<size_t>(t) * out_row_stride + ch] =
+                w3::silu_stable_f32(y);
+        }
+    }
+}
+
+__global__ void gdn_conv1d4_hist_update_kernel(
+    const float * __restrict__ x, int x_row_stride,
+    float * __restrict__ hist, int T, int channels) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= channels) return;
+    float * h = hist + static_cast<size_t>(ch) * 3;
+    const float o0 = h[0], o1 = h[1], o2 = h[2];
+    if (T >= 3) {
+        h[0] = x[static_cast<size_t>(T - 3) * x_row_stride + ch];
+        h[1] = x[static_cast<size_t>(T - 2) * x_row_stride + ch];
+        h[2] = x[static_cast<size_t>(T - 1) * x_row_stride + ch];
+    } else if (T == 2) {
+        h[0] = o2;
+        h[1] = x[ch];
+        h[2] = x[static_cast<size_t>(x_row_stride) + ch];
+    } else {
+        h[0] = o1;
+        h[1] = o2;
+        h[2] = x[ch];
+    }
+}
+
 __global__ void gdn_delta_f32_kernel(
     const float * __restrict__ q, const float * __restrict__ k,
     const float * __restrict__ v, const float * __restrict__ beta,
@@ -217,6 +287,18 @@ extern "C" int si_hip_gfx906_gdn_conv1d_silu_f32(
         return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int blocks = (channels - 1) / w3::kBlockThreads + 1;
+    if (conv_k == 4 && hist_len == 3 && T >= 2 && hist != out &&
+        hist != x && hist != conv_w) {
+        constexpr int kToks = 8;
+        const dim3 grid(static_cast<unsigned>(blocks),
+                        static_cast<unsigned>((T + kToks - 1) / kToks));
+        gdn_conv1d4_silu_par_kernel<kToks><<<grid, w3::kBlockThreads, 0, s>>>(
+            x, x_row_stride, conv_w, hist, out, out_row_stride, T, channels);
+        if (hipGetLastError() != hipSuccess) return launch_error(hipGetLastError());
+        gdn_conv1d4_hist_update_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
+            x, x_row_stride, hist, T, channels);
+        return launch_error(hipGetLastError());
+    }
     gdn_conv1d_silu_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         x, x_row_stride, conv_w, hist, out, out_row_stride, T, channels, conv_k, hist_len);
     return launch_error(hipGetLastError());
