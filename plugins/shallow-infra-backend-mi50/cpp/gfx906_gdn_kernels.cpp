@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace {
 
@@ -94,6 +95,70 @@ __global__ void gdn_delta_f32_kernel(
         delta_out[static_cast<size_t>(hv) * v_dim + j] = out_partial * attn_scale;
 }
 
+__device__ __forceinline__ float warp_xor_sum64(float v) {
+    #pragma unroll
+    for (int o = 32; o > 0; o >>= 1) v += __shfl_xor(v, o, 64);
+    return v;
+}
+
+// Fast GDN delta step for qk_dim==128 (64 lanes * float2). Keeps scaled state row
+// and k/q vectors in registers across both passes: state is read once & written
+// once (vs 2R+2W in baseline), and uses warp shuffle reduction with zero
+// __syncthreads() / shared memory. Per-row math is identical to baseline.
+__global__ void __launch_bounds__(256) gdn_delta_fast128_kernel(
+    const float * __restrict__ q, const float * __restrict__ k,
+    const float * __restrict__ v, const float * __restrict__ beta,
+    const float * __restrict__ decay, float * __restrict__ state,
+    float * __restrict__ delta_out, int n_v_heads, int n_k_heads,
+    int v_dim, float attn_scale) {
+    const int lane = threadIdx.x & 63;
+    const int wid = threadIdx.x >> 6;
+    const int task = blockIdx.x * 4 + wid; // 4 rows per 256-thread block, independent waves
+    const int total = n_v_heads * v_dim;
+    if (task >= total) return;
+    const int hv = task / v_dim;
+    const int j = task - hv * v_dim;
+    const int qk_head = hv % n_k_heads;
+    const float2 * __restrict__ k2 = reinterpret_cast<const float2 *>(k + static_cast<size_t>(qk_head) * 128);
+    const float2 * __restrict__ q2 = reinterpret_cast<const float2 *>(q + static_cast<size_t>(qk_head) * 128);
+    float2 * __restrict__ row2 = reinterpret_cast<float2 *>(state + (static_cast<size_t>(hv) * v_dim + j) * 128);
+
+    const float dcy = decay[hv];
+    const float b = beta[hv];
+    const float vk = v[static_cast<size_t>(hv) * v_dim + j];
+    const float2 kv = k2[lane];
+    const float2 qv = q2[lane];
+    float2 r = row2[lane];
+    float2 rs = make_float2(r.x * dcy, r.y * dcy);
+    const float dot = warp_xor_sum64(rs.x * kv.x + rs.y * kv.y);
+    const float d = (vk - dot) * b;
+    rs.x += d * kv.x;
+    rs.y += d * kv.y;
+    row2[lane] = rs;
+    const float outv = warp_xor_sum64(rs.x * qv.x + rs.y * qv.y) * attn_scale;
+    if (lane == 0) delta_out[static_cast<size_t>(hv) * v_dim + j] = outv;
+}
+
+// Fast single-wave gated rmsnorm for v_dim==128 (zero block barriers).
+__global__ void __launch_bounds__(64) gdn_gated_rmsnorm_fast128_kernel(
+    const float * __restrict__ delta, const float * __restrict__ z,
+    const float * __restrict__ norm_w, float * __restrict__ y,
+    float eps, int w_row_stride) {
+    const int hv = blockIdx.x;
+    const int lane = threadIdx.x;
+    const size_t off = static_cast<size_t>(hv) * 128;
+    const float2 * __restrict__ x2 = reinterpret_cast<const float2 *>(delta + off);
+    const float2 * __restrict__ z2 = reinterpret_cast<const float2 *>(z + off);
+    const float2 * __restrict__ w2 = reinterpret_cast<const float2 *>(norm_w + (w_row_stride ? static_cast<size_t>(hv) * w_row_stride : 0));
+    float2 * __restrict__ y2 = reinterpret_cast<float2 *>(y + off);
+    const float2 xv = x2[lane], zv = z2[lane], wv = w2[lane];
+    const float sum = warp_xor_sum64(xv.x * xv.x + xv.y * xv.y);
+    const float inv = rsqrtf(sum / 128.0f + eps);
+    const float y0 = xv.x * inv * wv.x * w3::sigmoid_stable_f32(zv.x);
+    const float y1 = xv.y * inv * wv.y * w3::sigmoid_stable_f32(zv.y);
+    y2[lane] = make_float2(y0, y1);
+}
+
 __global__ void gdn_gated_rmsnorm_f32_kernel(
     const float * __restrict__ delta, const float * __restrict__ z,
     const float * __restrict__ norm_w, float * __restrict__ y,
@@ -118,6 +183,14 @@ __global__ void gdn_gated_rmsnorm_f32_kernel(
 
 int launch_error(hipError_t err) {
     return err == hipSuccess ? 0 : -1000 - static_cast<int>(err);
+}
+
+bool gdn_fast_enabled() {
+    static const bool v = [] {
+        const char * e = std::getenv("SI_GDN_FAST");
+        return !(e && e[0] == '0');
+    }();
+    return v;
 }
 
 }  // namespace
@@ -161,6 +234,14 @@ extern "C" int si_hip_gfx906_gdn_delta_f32(
         !std::isfinite(attn_scale)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int total = n_v_heads * v_dim;
+    if (gdn_fast_enabled() && qk_dim == 128 && state_cols == 128 && state_rows == v_dim &&
+        ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k) |
+          reinterpret_cast<uintptr_t>(state)) & 7u) == 0) {
+        const int fblocks = (total + 3) / 4;
+        gdn_delta_fast128_kernel<<<fblocks, 256, 0, s>>>(
+            q, k, v, beta, decay, state, delta_out, n_v_heads, n_k_heads, v_dim, attn_scale);
+        return launch_error(hipGetLastError());
+    }
     const int blocks = (total - 1) / w3::kWarpsPerBlock + 1;
     gdn_delta_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
         q, k, v, beta, decay, state, delta_out, n_v_heads, n_k_heads,
@@ -175,6 +256,14 @@ extern "C" int si_hip_gfx906_gdn_gated_rmsnorm_f32(
     if (!delta || !z || !norm_w || !y || n_v_heads <= 0 || v_dim <= 0 || eps <= 0.0f ||
         (w_row_stride != 0 && w_row_stride < v_dim)) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    if (gdn_fast_enabled() && v_dim == 128 &&
+        ((reinterpret_cast<uintptr_t>(delta) | reinterpret_cast<uintptr_t>(z) |
+          reinterpret_cast<uintptr_t>(norm_w) | reinterpret_cast<uintptr_t>(y)) & 7u) == 0 &&
+        (w_row_stride % 2 == 0)) {
+        gdn_gated_rmsnorm_fast128_kernel<<<n_v_heads, 64, 0, s>>>(
+            delta, z, norm_w, y, eps, w_row_stride);
+        return launch_error(hipGetLastError());
+    }
     gdn_gated_rmsnorm_f32_kernel<<<n_v_heads, w3::kBlockThreads, 0, s>>>(
         delta, z, norm_w, y, v_dim, eps, w_row_stride);
     return launch_error(hipGetLastError());
