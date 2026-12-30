@@ -25,6 +25,10 @@ int si_hip_gfx906_prefill_gemm_f32_ws_on_stream(
     void * stream, const void * w_dev, const float * x_dev, float * y_dev,
     float * ws_dev, size_t ws_floats, int rows, int cols, int m);
 
+// Workspace floats required by the F32 tiled GEMM for this shape (0 when
+// split-K is not used / not profitable).
+size_t si_hip_gfx906_prefill_gemm_f32_ws_floats(int rows, int cols, int m);
+
 // Q8_0 GEMM with runtime-chosen deterministic split-K for narrow-row shapes.
 // Uses ws_dev [S*m*rows] floats (no atomics/memset) and a reduce kernel when
 // split-K is profitable; otherwise writes y_dev directly. Falls back to S=1 if
