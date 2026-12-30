@@ -4,11 +4,38 @@
 #include "gfx906_moe_ops_abi.h"
 #include "gfx906_moe_shared_expert_abi.h"
 #include "gfx906_vec_abi.h"
+#include "gfx906_prefill_gemm_opt.h"
+
+#include <mutex>
+#include <unordered_map>
 
 namespace si {
 
 namespace {
 bool rc_ok(int rc) { return rc == 0; }
+
+// Small per-handle split-K workspace for the batched F32 router GEMM.
+// 256 Ki floats (1 MiB) covers the worst-case split factor the backend picks
+// (S * tokens * n_experts <= 128*1024*2 floats); allocated lazily once and
+// reused for the lifetime of the handle.
+struct RouterWsEntry {
+    float * ptr = nullptr;
+    size_t cap = 0;
+};
+std::mutex g_router_ws_mu;
+std::unordered_map<GpuHandle *, RouterWsEntry> g_router_ws;
+
+float * router_ws_for(GpuHandle * h, size_t * cap_out) {
+    std::lock_guard<std::mutex> lk(g_router_ws_mu);
+    RouterWsEntry & e = g_router_ws[h];
+    if (e.ptr == nullptr) {
+        const size_t want = 262144;
+        e.ptr = static_cast<float *>(gpu_alloc(h, want * sizeof(float)));
+        e.cap = e.ptr ? want : 0;
+    }
+    *cap_out = e.cap;
+    return e.ptr;
+}
 }  // namespace
 
 bool gpu_moe_softmax_f32(GpuHandle * h, const float * logits, float * probs,
@@ -49,8 +76,18 @@ bool gpu_moe_router_f32(GpuHandle * h, const float * x,
         !topk_weights || tokens <= 0 || hidden <= 0 || n_experts <= 0 ||
         top_k <= 0 || top_k > n_experts) return false;
 
-    if (!gpu_matmul(h, router_weight, router_weight_type, n_experts, hidden,
-                    tokens, x, logits))
+    // Batched prefill (tokens > 1) F32 router weights use the dedicated tiled
+    // GEMM; m == 1 decode and non-F32 types keep the canonical gpu_matmul path.
+    bool projected = false;
+    if (tokens > 1 && router_weight_type == 0) {
+        size_t ws_cap = 0;
+        float * ws = router_ws_for(h, &ws_cap);
+        projected = si_hip_gfx906_prefill_gemm_f32_ws_on_stream(
+            gpu_compute_stream(h), router_weight, x, logits, ws, ws_cap,
+            n_experts, hidden, tokens) == 0;
+    }
+    if (!projected && !gpu_matmul(h, router_weight, router_weight_type, n_experts,
+                                  hidden, tokens, x, logits))
         return false;
     return gpu_moe_router_softmax_topk_f32(h, logits, probs, topk_ids,
                                            topk_weights, tokens, n_experts, top_k,
