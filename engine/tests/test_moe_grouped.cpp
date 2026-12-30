@@ -101,7 +101,7 @@ void fill_quant_matrix(uint8_t * dst, int w_type, int rows, int cols, Rng & rng)
 }
 
 struct SlotPools {
-    int w_type = 0, n_slots = 0, hidden = 0, ff = 0;
+    int w_type = 0, down_w_type = 0, n_slots = 0, hidden = 0, ff = 0;
     size_t stride_gu = 0, stride_d = 0;
     std::vector<uint8_t> gate, up, downb;
     // Dequantized oracle: [slot][rows*cols]
@@ -111,12 +111,14 @@ struct SlotPools {
     size_t d_bytes() const { return stride_d * n_slots; }
 };
 
-SlotPools build_pools(int w_type, int n_slots, int hidden, int ff, Rng & rng, bool dequant) {
+SlotPools build_pools(int w_type, int n_slots, int hidden, int ff, Rng & rng, bool dequant, int down_w_type = 0) {
     SlotPools p;
-    p.w_type = w_type; p.n_slots = n_slots; p.hidden = hidden; p.ff = ff;
+    if (down_w_type <= 0) down_w_type = w_type;
+    p.w_type = w_type; p.down_w_type = down_w_type; p.n_slots = n_slots; p.hidden = hidden; p.ff = ff;
     const GgufType gt = static_cast<GgufType>(w_type);
+    const GgufType gtd = static_cast<GgufType>(down_w_type);
     const size_t rb_gu = type_row_bytes(gt, static_cast<size_t>(hidden));
-    const size_t rb_d = type_row_bytes(gt, static_cast<size_t>(ff));
+    const size_t rb_d = type_row_bytes(gtd, static_cast<size_t>(ff));
     p.stride_gu = static_cast<size_t>(ff) * rb_gu;
     p.stride_d = static_cast<size_t>(hidden) * rb_d;
     p.gate.assign(p.stride_gu * n_slots, 0);
@@ -125,7 +127,7 @@ SlotPools build_pools(int w_type, int n_slots, int hidden, int ff, Rng & rng, bo
     for (int s = 0; s < n_slots; ++s) {
         fill_quant_matrix(p.gate.data() + static_cast<size_t>(s) * p.stride_gu, w_type, ff, hidden, rng);
         fill_quant_matrix(p.up.data() + static_cast<size_t>(s) * p.stride_gu, w_type, ff, hidden, rng);
-        fill_quant_matrix(p.downb.data() + static_cast<size_t>(s) * p.stride_d, w_type, hidden, ff, rng);
+        fill_quant_matrix(p.downb.data() + static_cast<size_t>(s) * p.stride_d, down_w_type, hidden, ff, rng);
     }
     if (dequant) {
         p.dg.resize(static_cast<size_t>(n_slots) * ff * hidden);
@@ -139,7 +141,7 @@ SlotPools build_pools(int w_type, int n_slots, int hidden, int ff, Rng & rng, bo
                                hidden, p.du.data() + (static_cast<size_t>(s) * ff + r) * hidden);
             }
             for (int r = 0; r < hidden; ++r) {
-                dequantize_row(p.downb.data() + s * p.stride_d + static_cast<size_t>(r) * rb_d, gt, ff,
+                dequantize_row(p.downb.data() + s * p.stride_d + static_cast<size_t>(r) * rb_d, gtd, ff,
                                p.dd.data() + (static_cast<size_t>(s) * hidden + r) * ff);
             }
         }
@@ -237,6 +239,7 @@ MoeResult run_moe_case(GpuHandle * h, const SlotPools & p, int n_experts, int n_
     args.gate_slots = gate_d; args.up_slots = up_d; args.down_slots = down_d;
     args.slot_map = map_d; args.token_experts = exp_d; args.token_weights = w_d;
     args.w_type = p.w_type;
+    args.down_w_type = p.down_w_type;
     args.n_tokens = n_tokens; args.top_k = top_k; args.n_slots = p.n_slots; args.n_experts = n_experts;
     args.hidden = p.hidden; args.ff = p.ff;
     args.slot_stride_gate_up = p.stride_gu; args.slot_stride_down = p.stride_d;
@@ -269,9 +272,9 @@ MoeResult run_moe_case(GpuHandle * h, const SlotPools & p, int n_experts, int n_
     // tolerance, plus an absolute floor for near-zero outputs.
     const float tol_abs = std::max(2e-2f, static_cast<float>(scale) * 5e-3f);
     if (!(mr.max_scale_rel <= 5e-3 || mr.max_abs <= tol_abs)) {
-        std::fprintf(stderr, "  MOE MISMATCH %s n_tok=%d topk=%d: max_abs=%.4e scale_rel=%.4e "
+        std::fprintf(stderr, "  MOE MISMATCH %s/%s n_tok=%d topk=%d: max_abs=%.4e scale_rel=%.4e "
                              "scale=%.3f tol_abs=%.3e active=%d skipped=%d\n",
-                     tname(p.w_type), n_tokens, top_k, mr.max_abs, mr.max_scale_rel, scale, tol_abs,
+                     tname(p.w_type), tname(p.down_w_type), n_tokens, top_k, mr.max_abs, mr.max_scale_rel, scale, tol_abs,
                      mr.active, mr.skipped);
         ++g_fail;
     }
@@ -364,6 +367,26 @@ int run_tests() {
                         q_experts, q_topk, q_hidden, q_ff, nt, mr.active, mr.skipped,
                         mr.max_abs, mr.max_scale_rel);
         }
+    }
+
+    // 3b) Mixed gate/up x down K-quant types (model UD-Q4_K_XL combinations:
+    //     gu in {Q4_K, Q5_K}, down in {Q5_K, Q6_K}) plus fallback mix (gu Q5_K,
+    //     down Q4_K, unsupported KindDown=1) to verify clean fallback.
+    for (int gu_t : {12, 13}) {
+        for (int d_t : {13, 14}) {
+            SlotPools p = build_pools(gu_t, 16, q_hidden, q_ff, rng, true, d_t);
+            for (int nt : {1, 4}) {
+                MoeResult mr = run_moe_case(h, p, q_experts, nt, q_topk, rng);
+                std::printf("[MOE] MIX %s/%s H=%d F=%d slots=16 nt=%-2d max_abs=%.3e scale_rel=%.3e\n",
+                            tname(gu_t), tname(d_t), q_hidden, q_ff, nt, mr.max_abs, mr.max_scale_rel);
+            }
+        }
+    }
+    {
+        SlotPools p = build_pools(13, 8, 1024, 512, rng, true, 12);
+        MoeResult mr = run_moe_case(h, p, q_experts, 2, q_topk, rng);
+        std::printf("[MOE] FALLBACK MIX Q5_K/Q4_K H=1024 F=512 max_abs=%.3e scale_rel=%.3e\n",
+                    mr.max_abs, mr.max_scale_rel);
     }
 
     // 4) 256 experts / 32 slots Q8_0 pool (arbitrary slot count + larger pool).

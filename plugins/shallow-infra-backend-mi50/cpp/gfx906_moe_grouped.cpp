@@ -24,6 +24,7 @@
 #include "mi50_card_api.h"
 #include "gfx906_quant_common.h"
 #include "gfx906_moe_grouped_helpers.h"
+#include "gfx906_moe_grouped_fast.h"
 
 #include <hip/hip_runtime.h>
 
@@ -245,6 +246,9 @@ void launch_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
 template <int KindGu, int KindDown>
 void launch_row_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                      size_t rb_gu, size_t rb_d) {
+    if (siw1_fast::launch_fast_pair<KindGu, KindDown>(stream, a, rb_gu, rb_d)) {
+        return;
+    }
     const int n_assign = a.n_tokens * a.top_k;
     const int row_width = quant_row_width_for(KindDown, a.ff);
     const int rows_per_wave = 64 / row_width;
