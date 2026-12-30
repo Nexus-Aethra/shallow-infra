@@ -164,7 +164,12 @@ namespace si {
 
         const std::vector<uint16_t> * predicted = nullptr;
         std::vector<uint16_t> forecast;
-        if (predictor) {
+        // During staged prefill warmup, predictor prefetch is timing-dependent
+        // and would perturb the deterministic expert-pool trajectory shared by
+        // the canonical and batched paths; warmup uses pure demand routing.
+        const bool prefill_no_predictor =
+            prefill_staged_active() && pos < prefill_n_prompt;
+        if (predictor && !prefill_no_predictor) {
             // Capture the prior token's published forecast before feeding this
             // token's router probabilities to the asynchronous sidecar.
             if (predictor->latestLayer(il, forecast)) {
@@ -278,13 +283,35 @@ namespace si {
         { SiTraceSpan sp("moe_shared", "moe");
           (void)run_w3_shared_expert(L, sh_tmp, x_dev, true, &sh_keep); }
         int ready_n = 0;
+        const bool prefill_staged = prefill_staged_active() &&
+            pos < prefill_n_prompt && prefill_chunk > 0 &&
+            il < static_cast<int>(prefill_prob_state.size()) &&
+            prefill_prob_state[static_cast<size_t>(il)] != nullptr;
+        const int prefill_off =
+            prefill_staged ? ((pos - prefill_warm) % prefill_chunk) : 0;
         { SiTraceSpan sp("stepModeAPool", "moe");
-          if (!cache->stepModeAPool(il, probs, &ready_n))
-            throw std::runtime_error("Mode A pool step failed"); }
+          if (prefill_staged) {
+            // Chunk-staged prefill: advance the pool once at each aligned
+            // chunk boundary from the previous chunk's prob aggregate, then
+            // fold this token's probs into the next chunk aggregate below.
+            if (prefill_off == 0) {
+              const float * agg = (pos == prefill_warm)
+                  ? nullptr : prefill_prob_state[static_cast<size_t>(il)];
+              if (!cache->stepModeAPool(il, agg, &ready_n))
+                throw std::runtime_error("Mode A pool step failed");
+            }
+          } else if (!cache->stepModeAPool(il, probs, &ready_n)) {
+            throw std::runtime_error("Mode A pool step failed");
+          } }
         const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
         // Pure compute-stream dependency (hipStreamWaitEvent): no host block.
         if (map_event != 0 && !gpu_event_wait_compute(gpu, map_event))
             throw std::runtime_error("Mode A slot_map stream wait failed");
+        if (prefill_staged &&
+            !gpu_prefill_prob_mean_update_f32(
+                gpu, probs, prefill_prob_state[static_cast<size_t>(il)],
+                1, n_exp, prefill_off))
+            throw std::runtime_error("Mode A prefill prob state update failed");
 
         const int32_t * map_dev = cache->slotMapDevice(il);
         int32_t * tok_exp = const_cast<int32_t *>(cache->tokenExpertsDevice(il));
@@ -362,7 +389,11 @@ namespace si {
                 const char * e = std::getenv("SI_W5_MODE_A_WARMUP");
                 return e ? std::max(1, std::atoi(e)) : 16;
             }();
+            const bool prefill_staged_warmup =
+                prefill_staged_active() && pos < prefill_n_prompt &&
+                pos < prefill_warm;
             if (runtime_->experts()->modeAEnabled() &&
+                !prefill_staged_warmup &&
                 moe_mode_a_seq > static_cast<uint64_t>(mode_a_warmup)) {
                 return moe_forward_mode_a(L, il, x_dev, out_dev, defer_end_step);
             }

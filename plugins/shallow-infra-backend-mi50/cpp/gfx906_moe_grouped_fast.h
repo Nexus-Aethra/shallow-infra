@@ -298,6 +298,7 @@ __global__ void __launch_bounds__(kThreads) moe_gu_v2_kernel(
     const uint8_t * __restrict__ gate_slots, const uint8_t * __restrict__ up_slots,
     const int32_t * __restrict__ slot_map, const int32_t * __restrict__ token_experts,
     const float * __restrict__ x, float * __restrict__ scratch,
+    const int32_t * __restrict__ assign_token,
     int top_k, int n_slots, int n_experts, int hidden, int ff, size_t stride_gu, size_t rb_gu) {
     const int assign = static_cast<int>(blockIdx.y);
     const int warp_id = threadIdx.x >> 6;
@@ -309,7 +310,8 @@ __global__ void __launch_bounds__(kThreads) moe_gu_v2_kernel(
     if (slot < 0 || slot >= n_slots) return;
     extern __shared__ __align__(16) float sh_x[];
     float *sh_xsum = sh_x + hidden;
-    stage_x_lds<true>(x + static_cast<size_t>(assign / top_k) * hidden, hidden, sh_x, sh_xsum);
+    const int tok = assign_token ? assign_token[assign] : (assign / top_k);
+    stage_x_lds<true>(x + static_cast<size_t>(tok) * hidden, hidden, sh_x, sh_xsum);
 
     const uint8_t *grow_base = gate_slots + static_cast<size_t>(slot) * stride_gu;
     const uint8_t *urow_base = up_slots + static_cast<size_t>(slot) * stride_gu;
@@ -336,7 +338,9 @@ __global__ void __launch_bounds__(kThreads) moe_down_v2_kernel(
     const uint8_t * __restrict__ down_slots,
     const int32_t * __restrict__ slot_map, const int32_t * __restrict__ token_experts,
     const float * __restrict__ token_weights, const float * __restrict__ scratch,
-    float * __restrict__ out, int top_k, int n_slots, int n_experts, int hidden, int ff,
+    float * __restrict__ out, float * __restrict__ assign_out,
+    const int32_t * __restrict__ assign_token,
+    int top_k, int n_slots, int n_experts, int hidden, int ff,
     size_t stride_d, size_t rb_d) {
     const int assign = static_cast<int>(blockIdx.y);
     const int warp_id = threadIdx.x >> 6;
@@ -347,7 +351,8 @@ __global__ void __launch_bounds__(kThreads) moe_down_v2_kernel(
     const int slot = (expert >= 0 && expert < n_experts) ? slot_map[expert] : -1;
     if (slot < 0 || slot >= n_slots) return;
     const float weight = token_weights[assign];
-    float *out_t = out + static_cast<size_t>(assign / top_k) * hidden;
+    const int tok = assign_token ? assign_token[assign] : (assign / top_k);
+    float *out_t = out + static_cast<size_t>(tok) * hidden;
     const float *hbuf = scratch + static_cast<size_t>(assign) * ff;
 
     extern __shared__ __align__(16) float sh_x[];
@@ -363,7 +368,10 @@ __global__ void __launch_bounds__(kThreads) moe_down_v2_kernel(
     const float d = down_dot_qk<KindDown, RPW>(drow_base + static_cast<size_t>(rc) * rb_d, nb, lane_in_row, sh_x, sh_xsum);
     const float dr = warp_allreduce_sum_width(d, width);
     if (lane_in_row == 0 && row < hidden) {
-        atomicAdd(out_t + row, dr * weight);
+        if (assign_out)
+            assign_out[static_cast<size_t>(assign) * hidden + row] = dr * weight;
+        else
+            atomicAdd(out_t + row, dr * weight);
     }
 }
 
@@ -428,7 +436,9 @@ __global__ __launch_bounds__(kThreads) void moe_down_q6k_pair_kernel(
     const uint8_t * __restrict__ down_slots,
     const int32_t * __restrict__ slot_map, const int32_t * __restrict__ token_experts,
     const float * __restrict__ token_weights, const float * __restrict__ scratch,
-    float * __restrict__ out, int top_k, int n_slots, int n_experts, int hidden, int ff,
+    float * __restrict__ out, float * __restrict__ assign_out,
+    const int32_t * __restrict__ assign_token,
+    int top_k, int n_slots, int n_experts, int hidden, int ff,
     size_t stride_d, size_t rb_d) {
     const int assign = static_cast<int>(blockIdx.y);
     const int warp_id = threadIdx.x >> 6;
@@ -464,8 +474,14 @@ __global__ __launch_bounds__(kThreads) void moe_down_q6k_pair_kernel(
     const float dval = q6k_pair_down_dot(drow, ff >> 8, lir, sh_x, sh_xsum);
     const float dr = warp_allreduce_sum_width(dval, width);
     if (lir == 0 && row < hidden) {
-        float *out_t = out + static_cast<size_t>(assign / top_k) * hidden;
-        atomicAdd(out_t + row, dr * token_weights[assign]);
+        const float contrib = dr * token_weights[assign];
+        if (assign_out)
+            assign_out[static_cast<size_t>(assign) * hidden + row] = contrib;
+        else {
+            const int tok = assign_token ? assign_token[assign] : (assign / top_k);
+            float *out_t = out + static_cast<size_t>(tok) * hidden;
+            atomicAdd(out_t + row, contrib);
+        }
     }
 }
 
@@ -506,7 +522,11 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
         if (gu_lds > kMaxLds || d_lds > kMaxLds) return false;
 
         // V3 barrier-free kernels (opt-out via SI_MOE_V3_GEMV=0 -> exact V2 path).
-
+        float * assign_out = (a.deterministic && a.assign_out &&
+                              a.assign_out_bytes >=
+                                  static_cast<size_t>(a.n_tokens) * a.top_k *
+                                      a.hidden * sizeof(float))
+                                 ? a.assign_out : nullptr;
 
         constexpr int kRowsPerBlock = kWarpsPerBlock * 4;  // RPW = 4 rows per warp
         const int n_assign = a.n_tokens * a.top_k;
@@ -518,6 +538,7 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                 static_cast<const uint8_t *>(a.gate_slots),
                 static_cast<const uint8_t *>(a.up_slots),
                 a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch),
+                a.sorted_assign ? a.assign_token : nullptr,
                 a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
                 a.slot_stride_gate_up, rb_gu);
         } else {
@@ -525,6 +546,7 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                 static_cast<const uint8_t *>(a.gate_slots),
                 static_cast<const uint8_t *>(a.up_slots),
                 a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch),
+                a.sorted_assign ? a.assign_token : nullptr,
                 a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
                 a.slot_stride_gate_up, rb_gu);
         }
@@ -534,7 +556,8 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                                 static_cast<unsigned>(n_assign));
             siw1_v3::moe_down_q5_v3_kernel<<<dq5_grid, kThreads, d_lds, stream>>>(
                 static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts,
-                a.token_weights, static_cast<const float *>(a.scratch), a.out,
+                a.token_weights, static_cast<const float *>(a.scratch), a.out, assign_out,
+                a.sorted_assign ? a.assign_token : nullptr,
                 a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
                 a.slot_stride_down, rb_d);
             return true;
@@ -547,7 +570,8 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                                   static_cast<unsigned>(n_assign));
                 moe_down_q6k_pair_kernel<<<d_grid, kThreads, d_lds, stream>>>(
                     static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts,
-                    a.token_weights, static_cast<const float *>(a.scratch), a.out,
+                    a.token_weights, static_cast<const float *>(a.scratch), a.out, assign_out,
+                    a.sorted_assign ? a.assign_token : nullptr,
                     a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
                     a.slot_stride_down, rb_d);
                 return true;
@@ -557,7 +581,8 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                           static_cast<unsigned>(n_assign));
         moe_down_v2_kernel<KindDown, 4><<<d_grid, kThreads, d_lds, stream>>>(
             static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts,
-            a.token_weights, static_cast<const float *>(a.scratch), a.out,
+            a.token_weights, static_cast<const float *>(a.scratch), a.out, assign_out,
+            a.sorted_assign ? a.assign_token : nullptr,
             a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
             a.slot_stride_down, rb_d);
         return true;

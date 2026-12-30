@@ -58,6 +58,12 @@ struct GpuHandle {
     // stream-ordered on compute_stream.
     void * moe_scratch = nullptr;
     size_t moe_scratch_cap = 0;
+    // Deterministic MoE combine scratch: n_tokens*top_k*hidden floats.
+    void * moe_assign_scratch = nullptr;
+    size_t moe_assign_scratch_cap = 0;
+    // Expert-sorted assignment metadata scratch for MoE weight locality.
+    void * moe_sort_scratch = nullptr;
+    size_t moe_sort_scratch_cap = 0;
 
     // W7-01: recycled completed hipEvent handles (bounded pool).  The events
     // map keeps live-lease accounting (events_live); pooled handles are parked

@@ -42,6 +42,9 @@
 #include <unordered_set>
 #include <vector>
 
+// Declared with C++ linkage in gfx906_prefill_gemm_opt.h (outside extern "C").
+int si_hip_gfx906_event_elapsed_ms(void * start_ev, void * end_ev, float * ms_out);
+
 namespace si {
 
 namespace sm = ::si::memory;
@@ -218,6 +221,10 @@ void gpu_destroy(GpuHandle * h) {
     h->leases.clear();
     h->moe_scratch = nullptr;
     h->moe_scratch_cap = 0;
+    h->moe_assign_scratch = nullptr;
+    h->moe_assign_scratch_cap = 0;
+    h->moe_sort_scratch = nullptr;
+    h->moe_sort_scratch_cap = 0;
 
     for (auto & kv : h->events) (void)si_hip_gfx906_event_destroy(kv.second);
     h->events.clear();
@@ -508,6 +515,35 @@ uint64_t gpu_compute_marker(GpuHandle * h) {
     return record_event_on(h, h->compute_stream);
 }
 
+bool gpu_event_elapsed_ms(GpuHandle * h, uint64_t ev_a, uint64_t ev_b, double * out_ms) {
+    if (!h || !out_ms || ev_a == 0 || ev_b == 0) return false;
+    auto ia = h->events.find(ev_a);
+    auto ib = h->events.find(ev_b);
+    if (ia == h->events.end() || ib == h->events.end()) return false;
+    float ms = 0.0f;
+    if (si_hip_gfx906_event_elapsed_ms(ia->second, ib->second, &ms) != 0) return false;
+    *out_ms = static_cast<double>(ms);
+    return true;
+}
+
+void * gpu_timed_event_create() {
+    void * ev = nullptr;
+    return si_hip_gfx906_event_create_timed(&ev) == 0 ? ev : nullptr;
+}
+bool gpu_timed_event_record(GpuHandle * h, void * ev) {
+    return h && ev && si_hip_gfx906_event_record(ev, h->compute_stream) == 0;
+}
+bool gpu_timed_event_elapsed_ms(void * ev_a, void * ev_b, double * out_ms) {
+    if (!ev_a || !ev_b || !out_ms) return false;
+    float ms = 0.0f;
+    if (si_hip_gfx906_event_elapsed_ms(ev_a, ev_b, &ms) != 0) return false;
+    *out_ms = static_cast<double>(ms);
+    return true;
+}
+void gpu_timed_event_destroy(void * ev) {
+    if (ev) (void)si_hip_gfx906_event_destroy(ev);
+}
+
 bool gpu_event_wait_compute(GpuHandle * h, uint64_t ev) {
     if (!h || ev == 0) return false;
     auto it = h->events.find(ev);
@@ -712,12 +748,88 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     a.scratch = h->moe_scratch;
     a.scratch_bytes = h->moe_scratch_cap;
 
-    // The MoE kernel atomically accumulates into out; zero it on the same
-    // compute stream before launch (stream ordering makes this race-free).
+    // Deterministic combine (default on): each assignment writes its own
+    // weighted down slice, then a fixed-order reduce overwrites out.  Opt out
+    // with SI_MOE_DETERMINISTIC=0 to return to the atomic-add path.
+    static const bool moe_det = [] {
+        const char * e = std::getenv("SI_MOE_DETERMINISTIC");
+        return !(e && e[0] == '0');
+    }();
     const size_t out_bytes =
         static_cast<size_t>(args.n_tokens) * static_cast<size_t>(args.hidden) * sizeof(float);
-    if (si_hip_gfx906_mem_memset(args.out, 0, out_bytes, h->compute_stream) != 0)
-        return false;
+    const size_t assign_bytes =
+        static_cast<size_t>(args.n_tokens) * static_cast<size_t>(args.top_k) *
+        static_cast<size_t>(args.hidden) * sizeof(float);
+    if (moe_det) {
+        if (assign_bytes > h->moe_assign_scratch_cap) {
+            if (h->moe_assign_scratch) {
+                if (!gpu_compute_sync(h)) return false;
+                gpu_free(h, h->moe_assign_scratch, h->moe_assign_scratch_cap);
+                h->moe_assign_scratch = nullptr;
+                h->moe_assign_scratch_cap = 0;
+            }
+            void * ap = gpu_alloc(h, assign_bytes);
+            if (!ap) return false;
+            h->moe_assign_scratch = ap;
+            h->moe_assign_scratch_cap = assign_bytes;
+        }
+        a.assign_out = static_cast<float *>(h->moe_assign_scratch);
+        a.assign_out_bytes = h->moe_assign_scratch_cap;
+        a.deterministic = 1;
+        // Sort assignments by expert id so per-assignment blocks for the same
+        // expert run back-to-back and share its weight rows through L2,
+        // amortizing expert HBM reads across the chunk's tokens.  Deterministic
+        // reduce still sums original k order via assign_inverse.
+        static const bool moe_sort = [] {
+            const char * e = std::getenv("SI_MOE_SORT");
+            return !(e && e[0] == '0');
+        }();
+        const size_t n_assign = static_cast<size_t>(args.n_tokens) *
+                                static_cast<size_t>(args.top_k);
+        if (moe_sort && n_assign > 1) {
+            auto align256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+            const size_t a4 = align256(n_assign * sizeof(int32_t));
+            const size_t e4 = align256(static_cast<size_t>(args.n_experts) *
+                                       sizeof(int32_t));
+            const size_t need_sort = a4 * 4 + e4 * 2;
+            if (need_sort > h->moe_sort_scratch_cap) {
+                if (h->moe_sort_scratch) {
+                    if (!gpu_compute_sync(h)) return false;
+                    gpu_free(h, h->moe_sort_scratch, h->moe_sort_scratch_cap);
+                    h->moe_sort_scratch = nullptr;
+                    h->moe_sort_scratch_cap = 0;
+                }
+                void * sp = gpu_alloc(h, need_sort);
+                if (!sp) return false;
+                h->moe_sort_scratch = sp;
+                h->moe_sort_scratch_cap = need_sort;
+            }
+            uint8_t * base = static_cast<uint8_t *>(h->moe_sort_scratch);
+            int32_t * se = reinterpret_cast<int32_t *>(base);
+            int32_t * st = reinterpret_cast<int32_t *>(base + a4);
+            float * sw = reinterpret_cast<float *>(base + a4 * 2);
+            int32_t * inv = reinterpret_cast<int32_t *>(base + a4 * 3);
+            int32_t * cnt = reinterpret_cast<int32_t *>(base + a4 * 4);
+            int32_t * off = reinterpret_cast<int32_t *>(base + a4 * 4 + e4);
+            const int32_t * orig_te = args.token_experts;
+            if (si_hip_gfx906_moe_group_sort_on_stream(
+                    h->compute_stream, orig_te, args.token_weights,
+                    args.n_tokens, args.top_k, args.n_experts,
+                    se, st, sw, inv, cnt, off) != 0)
+                return false;
+            a.token_experts = se;
+            a.token_weights = sw;
+            a.assign_token = st;
+            a.assign_inverse = inv;
+            a.orig_token_experts = orig_te;
+            a.sorted_assign = 1;
+        }
+    } else {
+        // The atomic path accumulates into out; zero it on the same compute
+        // stream before launch (stream ordering makes this race-free).
+        if (si_hip_gfx906_mem_memset(args.out, 0, out_bytes, h->compute_stream) != 0)
+            return false;
+    }
 
     const int rc = si_hip_gfx906_moe_grouped_on_stream(h->compute_stream, &a);
     if (rc != 0) return false;

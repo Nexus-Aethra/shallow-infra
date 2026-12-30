@@ -72,6 +72,7 @@ int si_hip_gfx906_device_sync(void);
 // --- Events -----------------------------------------------------------------
 // blocking_sync != 0 creates an event with blocking host sync semantics.
 int si_hip_gfx906_event_create(void ** out_event, int blocking_sync); // 0 = ok
+int si_hip_gfx906_event_create_timed(void ** out_event); // timing-enabled event
 int si_hip_gfx906_event_destroy(void * event);
 int si_hip_gfx906_event_record(void * event, void * stream);  // stream NULL = default stream
 int si_hip_gfx906_event_wait(void * event, void * stream);    // stream waits for event

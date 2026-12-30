@@ -254,6 +254,7 @@ int gdn_conv_channels () const ;
 int ple_hist_len () const ;
 
 int prefill_batch_run (const std::vector<int> & prompt_ids, int n_prompt) ;
+bool ensure_prefill_prob_state () ;
 
 
     bool dump_enabled = false;
@@ -334,6 +335,19 @@ bool qsa_dump_on () const ;
     double prefill_total_ms = 0.0;
     uint64_t prefill_batch_tokens = 0;
     uint64_t prefill_batch_chunks = 0;
+
+    // Chunk-staged prefill Mode A pool alignment.  During prompt prefill the
+    // canonical per-token path and the batched chunk path advance the expert
+    // pool at identical aligned chunk boundaries with the same per-chunk
+    // router-prob aggregate, giving one deterministic READY slot-map
+    // trajectory for both paths.
+    int prefill_n_prompt = 0;
+    int prefill_chunk = 0;
+    int prefill_warm = 0;
+    std::vector<float *> prefill_prob_state;  // [n_layer] device states [n_exp]
+    bool prefill_staged_active() const {
+        return prefill_n_prompt > 0 && !prefill_prob_state.empty();
+    }
 
     bool w4_sources_configured = false;
 

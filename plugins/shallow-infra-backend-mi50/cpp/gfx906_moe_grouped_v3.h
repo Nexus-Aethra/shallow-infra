@@ -195,6 +195,7 @@ __global__ void __launch_bounds__(kThreads) moe_gu_v3_kernel(
     const uint8_t * __restrict__ gate_slots, const uint8_t * __restrict__ up_slots,
     const int32_t * __restrict__ slot_map, const int32_t * __restrict__ token_experts,
     const float * __restrict__ x, float * __restrict__ scratch,
+    const int32_t * __restrict__ assign_token,
     int top_k, int n_slots, int n_experts, int hidden, int ff, size_t stride_gu, size_t rb_gu) {
     const int assign = static_cast<int>(blockIdx.y);
     const int warp_id = threadIdx.x >> 6;
@@ -204,7 +205,8 @@ __global__ void __launch_bounds__(kThreads) moe_gu_v3_kernel(
     if (slot < 0 || slot >= n_slots) return;
     extern __shared__ __align__(16) float sh_x[];
     float *sh_xsum = sh_x + hidden;
-    const float *src = x + static_cast<size_t>(assign / top_k) * hidden;
+    const int tok = assign_token ? assign_token[assign] : (assign / top_k);
+    const float *src = x + static_cast<size_t>(tok) * hidden;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) sh_x[i] = src[i];
     __syncthreads();
     const int nsum = hidden >> 4;
@@ -236,7 +238,9 @@ __global__ void __launch_bounds__(kThreads) moe_down_q5_v3_kernel(
     const uint8_t * __restrict__ down_slots,
     const int32_t * __restrict__ slot_map, const int32_t * __restrict__ token_experts,
     const float * __restrict__ token_weights, const float * __restrict__ scratch,
-    float * __restrict__ out, int top_k, int n_slots, int n_experts, int hidden, int ff,
+    float * __restrict__ out, float * __restrict__ assign_out,
+    const int32_t * __restrict__ assign_token,
+    int top_k, int n_slots, int n_experts, int hidden, int ff,
     size_t stride_d, size_t rb_d) {
     const int assign = static_cast<int>(blockIdx.y);
     const int warp_id = threadIdx.x >> 6;
@@ -245,7 +249,8 @@ __global__ void __launch_bounds__(kThreads) moe_down_q5_v3_kernel(
     const int slot = (expert >= 0 && expert < n_experts) ? slot_map[expert] : -1;
     if (slot < 0 || slot >= n_slots) return;
     const float weight = token_weights[assign];
-    float *out_t = out + static_cast<size_t>(assign / top_k) * hidden;
+    const int tok = assign_token ? assign_token[assign] : (assign / top_k);
+    float *out_t = out + static_cast<size_t>(tok) * hidden;
     const float *hbuf = scratch + static_cast<size_t>(assign) * ff;
     extern __shared__ __align__(16) float sh_x[];
     float *sh_xsum = sh_x + ff;
@@ -310,7 +315,12 @@ __global__ void __launch_bounds__(kThreads) moe_down_q5_v3_kernel(
         acc_min = fmaf(dmin * m1, sh_xsum[bh >> 4], acc_min);
     }
     const float dr = warp_allreduce_sum_width(acc_main - acc_min, width);
-    if (lir == 0 && row < hidden) atomicAdd(out_t + row, dr * weight);
+    if (lir == 0 && row < hidden) {
+        if (assign_out)
+            assign_out[static_cast<size_t>(assign) * hidden + row] = dr * weight;
+        else
+            atomicAdd(out_t + row, dr * weight);
+    }
 }
 
 } // namespace siw1_v3

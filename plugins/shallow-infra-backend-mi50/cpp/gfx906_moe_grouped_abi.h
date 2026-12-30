@@ -54,9 +54,34 @@ typedef struct SiGfxMoeGroupedArgs {
     // Nullptr means the kernel uses dynamic shared memory.
     void * scratch;
     size_t scratch_bytes;
+
+    // Optional deterministic combine: when deterministic != 0 and assign_out
+    // holds n_tokens*top_k*hidden floats, down kernels store each weighted
+    // assignment into its own slice instead of atomicAdd into out, and a final
+    // reduce kernel sums k=0..top_k-1 in fixed order into out (overwrite).
+    float * assign_out;
+    size_t assign_out_bytes;
+    int deterministic;
+
+    // Optional expert-sorted assignment metadata (engine-side GPU sort):
+    //   token_experts/token_weights refer to sorted positions;
+    //   assign_token[sorted_pos] gives the owning token index;
+    //   assign_inverse[orig_pos] gives the sorted position of original (t,k);
+    //   orig_token_experts is the original unsorted token_experts array.
+    const int32_t * assign_token;
+    const int32_t * assign_inverse;
+    const int32_t * orig_token_experts;
+    int sorted_assign;
 } SiGfxMoeGroupedArgs;
 
 int si_hip_gfx906_moe_grouped_on_stream(void * stream, const SiGfxMoeGroupedArgs * args);
+
+// Counting-sort (token,top_k) assignments by expert id on the stream.
+int si_hip_gfx906_moe_group_sort_on_stream(
+    void * stream, const int32_t * token_experts, const float * token_weights,
+    int n_tokens, int top_k, int n_experts,
+    int32_t * sorted_experts, int32_t * sorted_token, float * sorted_weights,
+    int32_t * inverse, int32_t * counts, int32_t * offsets);
 
 #ifdef __cplusplus
 }

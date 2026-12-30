@@ -271,6 +271,34 @@ __global__ void prefill_hc_combine_kernel(
     res[idx] += block[t * hidden + d] * gain;
 }
 
+// Deterministic per-row running mean used to build a chunk-level router-prob
+// aggregate shared by the canonical and batched prefill paths.  Canonical
+// calls it with m=1, start_count=pos%C; batched calls it with m=chunk rows and
+// start_count=0.  Both execute the exact same per-element operation order:
+//   row 0                -> s = rows[0]
+//   row t (1-based count k) -> s += (rows[t] - s) / k
+// so the resulting aggregate is bit-identical across the two paths.
+__global__ void prefill_prob_mean_update_kernel(
+    const float * __restrict__ rows, float * __restrict__ state,
+    int m, int n, int start_count) {
+    const int j = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    float s;
+    int t = 0;
+    if (start_count == 0) {
+        s = rows[j];
+        t = 1;
+    } else {
+        s = state[j];
+    }
+    for (; t < m; ++t) {
+        const float x = rows[static_cast<size_t>(t) * n + j];
+        const float k = static_cast<float>(start_count + t + 1);
+        s += (x - s) / k;
+    }
+    state[j] = s;
+}
+
 __global__ void prefill_mean_rows_kernel(
     const float * __restrict__ src, float * __restrict__ dst, int m, int n) {
     const int j = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -369,6 +397,18 @@ extern "C" int si_hip_gfx906_prefill_hc_combine_batch_f32(
     const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
     prefill_hc_combine_kernel<<<blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         res, block, inject, m, hc, hidden);
+    return hipGetLastError() == hipSuccess ? 0 : -1000;
+}
+
+extern "C" int si_hip_gfx906_prefill_prob_mean_update_f32(
+    void * stream, const float * rows, float * state,
+    int m, int n, int start_count) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!stream || !rows || !state || m <= 0 || n <= 0 || start_count < 0)
+        return -1001;
+    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
+    prefill_prob_mean_update_kernel<<<blocks, 256, 0,
+        reinterpret_cast<hipStream_t>(stream)>>>(rows, state, m, n, start_count);
     return hipGetLastError() == hipSuccess ? 0 : -1000;
 }
 

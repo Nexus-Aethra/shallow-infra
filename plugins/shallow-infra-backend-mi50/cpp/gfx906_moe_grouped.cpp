@@ -44,6 +44,14 @@ constexpr int kGateRowsPerBlock = kWarpsPerBlock * kGateRowsPerWarp;
 constexpr int kDownRowsPerWarp = 4;
 constexpr int kDownRowsPerBlock = kWarpsPerBlock * kDownRowsPerWarp;
 
+inline float * det_assign_out(const SiGfxMoeGroupedArgs & a) {
+    if (!a.deterministic || !a.assign_out) return nullptr;
+    const size_t need = static_cast<size_t>(a.n_tokens) *
+                        static_cast<size_t>(a.top_k) *
+                        static_cast<size_t>(a.hidden) * sizeof(float);
+    return a.assign_out_bytes >= need ? a.assign_out : nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Legacy fused one-block-per-assignment kernel (fallback without scratch)
 // ---------------------------------------------------------------------------
@@ -57,6 +65,8 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
     const float * __restrict__ token_weights,
     const float * __restrict__ x,
     float * __restrict__ out,
+    float * __restrict__ assign_out,
+    const int32_t * __restrict__ assign_token,
     float * __restrict__ scratch,
     int n_tokens,
     int top_k,
@@ -79,7 +89,7 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
     const int slot = slot_map[expert];
     if (slot < 0 || slot >= n_slots) return;
 
-    const int t = assign / top_k;
+    const int t = assign_token ? assign_token[assign] : (assign / top_k);
     const float weight = token_weights[assign];
     const float * x_t = x + static_cast<size_t>(t) * hidden;
     float * out_t = out + static_cast<size_t>(t) * hidden;
@@ -112,7 +122,10 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_fused_kernel(
         float d = dot_quant_row<KindDown>(drow, hbuf, ff, lane);
         d = warp_allreduce_sum(d);
         if (lane == 0) {
-            atomicAdd(out_t + r, d * weight);
+            if (assign_out)
+                assign_out[static_cast<size_t>(assign) * hidden + r] = d * weight;
+            else
+                atomicAdd(out_t + r, d * weight);
         }
     }
 }
@@ -128,6 +141,7 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_gate_up_kernel(
     const int32_t * __restrict__ token_experts,
     const float * __restrict__ x,
     float * __restrict__ scratch,
+    const int32_t * __restrict__ assign_token,
     int n_tokens,
     int top_k,
     int n_slots,
@@ -145,7 +159,7 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_gate_up_kernel(
     const int slot = slot_map[expert];
     if (slot < 0 || slot >= n_slots) return;
 
-    const int t = assign / top_k;
+    const int t = assign_token ? assign_token[assign] : (assign / top_k);
     const float * x_t = x + static_cast<size_t>(t) * hidden;
     const uint8_t * gate_base = gate_slots + static_cast<size_t>(slot) * stride_gu;
     const uint8_t * up_base = up_slots + static_cast<size_t>(slot) * stride_gu;
@@ -187,6 +201,8 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_down_kernel(
     const float * __restrict__ token_weights,
     const float * __restrict__ scratch,
     float * __restrict__ out,
+    float * __restrict__ assign_out,
+    const int32_t * __restrict__ assign_token,
     int n_tokens,
     int top_k,
     int n_slots,
@@ -206,7 +222,7 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_down_kernel(
     const int slot = slot_map[expert];
     if (slot < 0 || slot >= n_slots) return;
 
-    const int t = assign / top_k;
+    const int t = assign_token ? assign_token[assign] : (assign / top_k);
     const float weight = token_weights[assign];
     float * out_t = out + static_cast<size_t>(t) * hidden;
     const uint8_t * down_base = down_slots + static_cast<size_t>(slot) * stride_d;
@@ -223,7 +239,10 @@ __global__ void __launch_bounds__(kThreads) moe_grouped_down_kernel(
     float d = dot_quant_row_width<KindDown>(drow, hbuf, ff, lane_in_row, row_width);
     d = warp_allreduce_sum_width(d, row_width);
     if (lane_in_row == 0 && row < hidden) {
-        atomicAdd(out_t + row_clamped, d * weight);
+        if (assign_out)
+            assign_out[static_cast<size_t>(assign) * hidden + row_clamped] = d * weight;
+        else
+            atomicAdd(out_t + row_clamped, d * weight);
     }
 }
 
@@ -239,8 +258,10 @@ void launch_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
     moe_grouped_fused_kernel<KindGu, KindDown><<<n_assign, kThreads, lds_bytes, stream>>>(
         static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
         static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts, a.token_weights,
-        a.x, a.out, scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff,
-        a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
+        a.x, a.out, det_assign_out(a),
+        a.sorted_assign ? a.assign_token : nullptr,
+        scratch, a.n_tokens, a.top_k, a.n_slots, a.n_experts,
+        a.hidden, a.ff, a.slot_stride_gate_up, a.slot_stride_down, rb_gu, rb_d, use_lds);
 }
 
 template <int KindGu, int KindDown>
@@ -257,7 +278,8 @@ void launch_row_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                          static_cast<unsigned>(n_assign));
     moe_grouped_gate_up_kernel<KindGu><<<gate_grid, kThreads, 0, stream>>>(
         static_cast<const uint8_t *>(a.gate_slots), static_cast<const uint8_t *>(a.up_slots),
-        a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch), a.n_tokens, a.top_k,
+        a.slot_map, a.token_experts, a.x, static_cast<float *>(a.scratch),
+        a.sorted_assign ? a.assign_token : nullptr, a.n_tokens, a.top_k,
         a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_gate_up, rb_gu);
 
     const int rows_per_block = kWarpsPerBlock * rows_per_wave;
@@ -266,9 +288,10 @@ void launch_row_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                          static_cast<unsigned>(n_assign));
     moe_grouped_down_kernel<KindDown><<<down_grid, kThreads, 0, stream>>>(
         static_cast<const uint8_t *>(a.down_slots), a.slot_map, a.token_experts,
-        a.token_weights, static_cast<const float *>(a.scratch), a.out, a.n_tokens, a.top_k,
-        a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_down, rb_d, row_width,
-        rows_per_wave);
+        a.token_weights, static_cast<const float *>(a.scratch), a.out, det_assign_out(a),
+        a.sorted_assign ? a.assign_token : nullptr,
+        a.n_tokens, a.top_k, a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_down,
+        rb_d, row_width, rows_per_wave);
 }
 
 inline int launch_kind(
@@ -300,7 +323,111 @@ inline int launch_kind(
     return err == hipSuccess ? 0 : -1000 - static_cast<int>(err);
 }
 
+// Deterministic combine: sum the per-assignment weighted down outputs in
+// fixed k order into out (overwrites; invalid assignments contribute 0).
+// With expert-sorted assignments, original (t,k) maps to sorted position via
+// assign_inverse while validity is checked against orig_token_experts, so the
+// summation order stays k=0..top_k-1 exactly as in the unsorted layout.
+__global__ void __launch_bounds__(256) moe_grouped_reduce_kernel(
+    const float * __restrict__ assign_out,
+    const int32_t * __restrict__ slot_map,
+    const int32_t * __restrict__ token_experts,
+    float * __restrict__ out,
+    const int32_t * __restrict__ assign_inverse,
+    const int32_t * __restrict__ orig_token_experts,
+    int sorted_assign,
+    int n_tokens, int top_k, int n_slots, int n_experts, int hidden) {
+    const size_t total = static_cast<size_t>(n_tokens) * hidden;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int t = static_cast<int>(idx / hidden);
+    const int row = static_cast<int>(idx % hidden);
+    const int32_t * earr = (sorted_assign && orig_token_experts)
+                               ? orig_token_experts : token_experts;
+    float sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int orig = t * top_k + k;
+        const int expert = earr[orig];
+        if (expert < 0 || expert >= n_experts) continue;
+        const int slot = slot_map[expert];
+        if (slot < 0 || slot >= n_slots) continue;
+        const int pos = (sorted_assign && assign_inverse) ? assign_inverse[orig] : orig;
+        sum += assign_out[static_cast<size_t>(pos) * hidden + row];
+    }
+    out[idx] = sum;
+}
+
+// Counting sort of (token, top_k) assignments by expert id.
+__global__ void moe_sort_clear_counts_kernel(int32_t * counts, int n_experts) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_experts) counts[i] = 0;
+}
+
+__global__ void moe_sort_count_kernel(const int32_t * __restrict__ token_experts,
+                                      int32_t * __restrict__ counts,
+                                      int n_assign, int n_experts) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_assign) return;
+    const int e = token_experts[i];
+    if (e >= 0 && e < n_experts) atomicAdd(&counts[e], 1);
+}
+
+__global__ void moe_sort_prefix_kernel(const int32_t * __restrict__ counts,
+                                       int32_t * __restrict__ offsets, int n_experts) {
+    if (threadIdx.x != 0) return;
+    int sum = 0;
+    for (int e = 0; e < n_experts; ++e) {
+        offsets[e] = sum;
+        sum += counts[e];
+    }
+}
+
+__global__ void moe_sort_scatter_kernel(
+    const int32_t * __restrict__ token_experts,
+    const float * __restrict__ token_weights,
+    int32_t * __restrict__ offsets,
+    int32_t * __restrict__ sorted_experts,
+    int32_t * __restrict__ sorted_token,
+    float * __restrict__ sorted_weights,
+    int32_t * __restrict__ inverse,
+    int n_assign, int top_k, int n_experts) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_assign) return;
+    const int e = token_experts[i];
+    if (e < 0 || e >= n_experts) return;
+    const int pos = atomicAdd(&offsets[e], 1);
+    sorted_experts[pos] = e;
+    sorted_token[pos] = i / top_k;
+    sorted_weights[pos] = token_weights[i];
+    inverse[i] = pos;
+}
+
 }  // namespace
+
+extern "C" int si_hip_gfx906_moe_group_sort_on_stream(
+    void * stream_handle, const int32_t * token_experts,
+    const float * token_weights, int n_tokens, int top_k, int n_experts,
+    int32_t * sorted_experts, int32_t * sorted_token, float * sorted_weights,
+    int32_t * inverse, int32_t * counts, int32_t * offsets) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!stream_handle || !token_experts || !token_weights || n_tokens <= 0 ||
+        top_k <= 0 || n_experts <= 0 || !sorted_experts || !sorted_token ||
+        !sorted_weights || !inverse || !counts || !offsets)
+        return -1001;
+    hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
+    const int n_assign = n_tokens * top_k;
+    const unsigned cblocks = static_cast<unsigned>((n_experts + 255) / 256);
+    moe_sort_clear_counts_kernel<<<cblocks, 256, 0, stream>>>(counts, n_experts);
+    const unsigned ablocks = static_cast<unsigned>((n_assign + 255) / 256);
+    moe_sort_count_kernel<<<ablocks, 256, 0, stream>>>(
+        token_experts, counts, n_assign, n_experts);
+    moe_sort_prefix_kernel<<<1, 32, 0, stream>>>(counts, offsets, n_experts);
+    moe_sort_scatter_kernel<<<ablocks, 256, 0, stream>>>(
+        token_experts, token_weights, offsets, sorted_experts, sorted_token,
+        sorted_weights, inverse, n_assign, top_k, n_experts);
+    const hipError_t err = hipGetLastError();
+    return err == hipSuccess ? 0 : -1000 - static_cast<int>(err);
+}
 
 extern "C" int si_hip_gfx906_moe_grouped_on_stream(
     void * stream_handle, const SiGfxMoeGroupedArgs * a) {
@@ -350,9 +477,23 @@ extern "C" int si_hip_gfx906_moe_grouped_on_stream(
 
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
 
-    // The accumulation output is zeroed by the engine layer through the
-    // gfx906_memory C ABI (si_hip_gfx906_mem_memset) on the same compute
-    // stream before this launch; these kernels only perform the atomic combine.
-    return launch_kind(stream, kind_gu, kind_down, *a, rb_gu, rb_d, launch_lds,
-                       use_lds, row_parallel);
+    // Atomic mode: the engine zeroes out before this launch.  Deterministic
+    // mode: down kernels write per-assignment slices and this reduce overwrites
+    // out in fixed k order (no memset needed).
+    const int rc = launch_kind(stream, kind_gu, kind_down, *a, rb_gu, rb_d,
+                               launch_lds, use_lds, row_parallel);
+    if (rc != 0) return rc;
+    float * aout = det_assign_out(*a);
+    if (aout) {
+        const size_t total = static_cast<size_t>(a->n_tokens) *
+                             static_cast<size_t>(a->hidden);
+        const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
+        moe_grouped_reduce_kernel<<<blocks, 256, 0, stream>>>(
+            aout, a->slot_map, a->token_experts, a->out,
+            a->assign_inverse, a->orig_token_experts, a->sorted_assign,
+            a->n_tokens, a->top_k, a->n_slots, a->n_experts, a->hidden);
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) return -1000 - static_cast<int>(err);
+    }
+    return 0;
 }

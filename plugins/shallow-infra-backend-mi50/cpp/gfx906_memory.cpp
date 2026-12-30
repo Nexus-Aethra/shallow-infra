@@ -310,6 +310,16 @@ int si_hip_gfx906_event_create(void ** out_event, int blocking_sync) {
     return 0;
 }
 
+int si_hip_gfx906_event_create_timed(void ** out_event) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (out_event == nullptr) return -1;
+    hipEvent_t e = nullptr;
+    const hipError_t err = hipEventCreateWithFlags(&e, 0);
+    if (err != hipSuccess) return hip_rc(err);
+    *out_event = reinterpret_cast<void *>(e);
+    return 0;
+}
+
 int si_hip_gfx906_event_destroy(void * event) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (event == nullptr) return 0;

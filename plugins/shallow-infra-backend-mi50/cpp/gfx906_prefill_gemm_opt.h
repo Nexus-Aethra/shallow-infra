@@ -46,6 +46,10 @@ int si_hip_gfx906_prefill_hc_combine_batch_f32(
 int si_hip_gfx906_prefill_mean_rows_f32(
     void * stream, const float * src, float * dst, int m, int n);
 
+int si_hip_gfx906_prefill_prob_mean_update_f32(
+    void * stream, const float * rows, float * state,
+    int m, int n, int start_count);
+
 int si_hip_gfx906_prefill_expand_hc_f32(
     void * stream, const float * emb, float * res, int m, int hidden, int hc);
 

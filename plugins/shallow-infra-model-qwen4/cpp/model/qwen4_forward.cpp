@@ -39,6 +39,9 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             q.idx_dense_fast_queries = 0;
             q.idx_sparse_select_queries = 0;
         }
+        prefill_n_prompt = 0;
+        prefill_chunk = 0;
+        prefill_warm = 0;
         ple_hist.assign((size_t)hc_dim * ple_hist_len(), 0.0f);
         mixed_.assign((size_t)hc_dim, 0.0f);
         history.clear();

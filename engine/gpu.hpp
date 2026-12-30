@@ -100,6 +100,14 @@ bool gpu_event_wait_copy(GpuHandle * h, uint64_t ev);
 bool gpu_event_ready(GpuHandle * h, uint64_t ev);        // non-blocking query
 bool gpu_event_sync(GpuHandle * h, uint64_t ev);         // host blocks until ev completes
 void gpu_event_release(GpuHandle * h, uint64_t ev);
+// Elapsed GPU time between two recorded event ids (both already completed).
+bool gpu_event_elapsed_ms(GpuHandle * h, uint64_t ev_a, uint64_t ev_b, double * out_ms);
+// Timing-enabled event helpers for profiling only (default paths use pooled
+// timing-disabled events).  All recorded on the compute stream.
+void * gpu_timed_event_create();
+bool gpu_timed_event_record(GpuHandle * h, void * ev);
+bool gpu_timed_event_elapsed_ms(void * ev_a, void * ev_b, double * out_ms);
+void gpu_timed_event_destroy(void * ev);
 
 // ---------------------------------------------------------------------------
 // Scratch workspace (bump arena; reset at token / verify-block boundaries)

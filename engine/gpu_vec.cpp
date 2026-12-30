@@ -160,6 +160,14 @@ bool gpu_prefill_hc_combine_batch_f32(GpuHandle * h, float * res,
         gpu_compute_stream(h), res, block, inject, m, hc, hidden));
 }
 
+bool gpu_prefill_prob_mean_update_f32(GpuHandle * h, const float * rows,
+                                      float * state, int m, int n,
+                                      int start_count) {
+    if (!h || !rows || !state || m <= 0 || n <= 0 || start_count < 0) return false;
+    return ok(si_hip_gfx906_prefill_prob_mean_update_f32(
+        gpu_compute_stream(h), rows, state, m, n, start_count));
+}
+
 bool gpu_prefill_mean_rows_f32(GpuHandle * h, const float * src, float * dst,
                               int m, int n) {
     if (!h || !src || !dst || m <= 0 || n <= 0) return false;
