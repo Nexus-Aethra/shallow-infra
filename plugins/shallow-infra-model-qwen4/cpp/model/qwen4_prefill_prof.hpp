@@ -70,6 +70,43 @@ public:
         Scope & operator=(const Scope &) = delete;
     };
 
+    // Record a nested GPU span whose duration is moved from sub_cat to
+    // add_cat (e.g. a launch triggered from inside another category's scope
+    // that should be attributed to the launch's own category).
+    struct Adjust {
+        int add_cat = 0, sub_cat = 0;
+        void * s = nullptr;
+        void * e = nullptr;
+    };
+    struct AdjustScope {
+        PrefillProf * p = nullptr;
+        int add_cat = 0, sub_cat = 0;
+        void * s = nullptr;
+        AdjustScope(PrefillProf & prof, int add_c, int sub_c)
+            : p(&prof), add_cat(add_c), sub_cat(sub_c) {
+            if (!p->on || !p->active || !p->gpu_) { p = nullptr; return; }
+            s = p->acquire_event();
+            if (s && !gpu_timed_event_record(p->gpu_, s)) {
+                p->free_evs_.push_back(s);
+                s = nullptr;
+                p = nullptr;
+            }
+        }
+        void end() {
+            if (p && s) {
+                void * e = p->acquire_event();
+                if (e && gpu_timed_event_record(p->gpu_, e))
+                    p->adjusts_.push_back({add_cat, sub_cat, s, e});
+                else if (e) p->free_evs_.push_back(e);
+                s = nullptr;
+            }
+            p = nullptr;
+        }
+        ~AdjustScope() { end(); }
+        AdjustScope(const AdjustScope &) = delete;
+        AdjustScope & operator=(const AdjustScope &) = delete;
+    };
+
     void finish_chunk(bool active, int tokens) {
         if (!active) return;
         if (!gpu_compute_sync(gpu_)) return;
@@ -83,6 +120,16 @@ public:
             }
             pairs[c].clear();
         }
+        for (auto & a : adjusts_) {
+            double ms = 0.0;
+            if (gpu_timed_event_elapsed_ms(a.s, a.e, &ms)) {
+                sum_ms[a.add_cat] += ms;
+                sum_ms[a.sub_cat] -= ms;
+            }
+            free_evs_.push_back(a.s);
+            free_evs_.push_back(a.e);
+        }
+        adjusts_.clear();
         ++chunks;
         tokens_sum += tokens;
         active = false;
@@ -108,6 +155,7 @@ public:
     GpuHandle * gpu_ = nullptr;
     std::vector<void *> free_evs_;
     std::vector<std::pair<void *, void *>> pairs[kCats];
+    std::vector<Adjust> adjusts_;
     double sum_ms[kCats] = {};
     int chunks = 0;
     long long tokens_sum = 0;

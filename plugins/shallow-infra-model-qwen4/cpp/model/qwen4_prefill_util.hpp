@@ -95,6 +95,40 @@ struct BtRing {
     }
 };
 
+template <typename Layers, typename Runtime>
+inline void init_bt_rings(const Layers & layers, int n_layer, Runtime * runtime,
+                          GpuHandle * gpu, BatchScratch & sc,
+                          std::vector<BtRing> & bt_rings,
+                          PinnedHostBuf & bt_pin_slab) {
+    bt_rings.resize((size_t)n_layer);
+    size_t bt_total_ints = 0;
+    std::vector<size_t> bt_layer_off((size_t)n_layer, 0);
+    for (int il = 0; il < n_layer; ++il) {
+        if (!layers[(size_t)il].recr) {
+            auto * pm = runtime->pageManagerForLayer(il);
+            const size_t n = (size_t)pm->config().max_logical_pages;
+            bt_layer_off[(size_t)il] = bt_total_ints;
+            bt_total_ints += (size_t)kBtRingSlots * n;
+            bt_rings[(size_t)il].n = n;
+            bt_rings[(size_t)il].gpu = gpu;
+        }
+    }
+    int32_t * bt_dev_slab = static_cast<int32_t *>(sc.alloc(bt_total_ints * sizeof(int32_t)));
+    bt_pin_slab.gpu = gpu;
+    bt_pin_slab.bytes = ((bt_total_ints * sizeof(int32_t)) + 4095u) & ~size_t(4095u);
+    if (posix_memalign(&bt_pin_slab.p, 4096, bt_pin_slab.bytes ? bt_pin_slab.bytes : 4096) != 0)
+        throw std::runtime_error("prefill batch bt pin alloc failed");
+    std::memset(bt_pin_slab.p, 0, bt_pin_slab.bytes);
+    bt_pin_slab.reg = (gpu_host_register(bt_pin_slab.p, bt_pin_slab.bytes) == 0);
+    for (int il = 0; il < n_layer; ++il) {
+        BtRing & r = bt_rings[(size_t)il];
+        if (r.n > 0) {
+            r.dev = bt_dev_slab + bt_layer_off[(size_t)il];
+            r.pin = static_cast<int32_t *>(bt_pin_slab.p) + bt_layer_off[(size_t)il];
+        }
+    }
+}
+
 struct PleRing {
     float * pin = nullptr;
     size_t cap = 0;
@@ -238,6 +272,14 @@ inline void debug_dump(GpuHandle * gpu, const char * stage, int il,
     std::snprintf(path, sizeof(path), "%s/pos%d_%s_%d.bin", dir, position, stage, il);
     FILE * f = std::fopen(path, "wb");
     if (f) { std::fwrite(host.data(), sizeof(float), n, f); std::fclose(f); }
+}
+
+inline void debug_rows(GpuHandle * gpu, const char * stage, int il, int position,
+                       const float * base, int rows, int stride) {
+    if (!std::getenv("SI_PREFILL_DEBUG_DIR")) return;
+    for (int i = 0; i < rows; ++i)
+        debug_dump(gpu, stage, il, position + i,
+                   base + (size_t)i * (size_t)stride, (size_t)stride);
 }
 
 }  // namespace pfutil
