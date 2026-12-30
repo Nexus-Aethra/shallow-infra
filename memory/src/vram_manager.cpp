@@ -16,6 +16,8 @@
 #include <stdexcept>
 #include <limits>
 #include <map>
+#include <set>
+#include <vector>
 #include <mutex>
 #include <utility>
 
@@ -90,6 +92,11 @@ struct VramManager::Impl {
     IMemoryBackend * backend = nullptr;
     std::vector<Pool> pools;
     std::map<uint64_t, LeaseRec> leases; // live + retired, keyed by lease id
+    // Exact incremental indexes so poll_transitions / poll_reap do not scan all
+    // live leases on every poll() call. Both keep ascending lease-id order,
+    // identical to iterating `leases` (std::map) directly.
+    std::set<uint64_t> pending_ids; // live && has_pending
+    std::set<uint64_t> dead_ids;    // !live (retired, awaiting reap)
     uint64_t next_lease_id = 1;
     uint64_t generation_counter = 0;
 
@@ -134,6 +141,8 @@ struct VramManager::Impl {
             p.base = nullptr;
         }
         pools.clear();
+        pending_ids.clear();
+        dead_ids.clear();
         initialized = false;
     }
 
@@ -143,6 +152,8 @@ struct VramManager::Impl {
         rec.has_fence = has_fence;
         rec.fence_event = fence_event;
         rec.has_pending = false;
+        pending_ids.erase(rec.info.id);
+        dead_ids.insert(rec.info.id);
         rec.pinned = false;
         rec.info.state = ResidencyState::Evicting;
         p.retired_bytes += rec.info.bytes;
@@ -183,6 +194,8 @@ struct VramManager::Impl {
         else p.retired_bytes = 0;
         rec.info.state = ResidencyState::Free;
         ++generation_bumps;
+        pending_ids.erase(rec.info.id);
+        dead_ids.erase(rec.info.id);
         leases.erase(rec.info.id);
     }
 
@@ -496,13 +509,14 @@ size_t VramManager::poll_reap(const std::function<bool(uint64_t)> & event_ready)
     if (!impl_->initialized) return 0;
     ++impl_->reap_calls;
     std::vector<uint64_t> reap;
-    for (auto & kv : impl_->leases) {
-        const LeaseRec & rec = kv.second;
-        if (rec.live) continue;
+    for (uint64_t id : impl_->dead_ids) {
+        auto it = impl_->leases.find(id);
+        if (it == impl_->leases.end() || it->second.live) continue;
+        const LeaseRec & rec = it->second;
         if (!rec.has_fence || rec.fence_event == 0) {
-            reap.push_back(kv.first);
+            reap.push_back(id);
         } else if (!event_ready || event_ready(rec.fence_event)) {
-            reap.push_back(kv.first);
+            reap.push_back(id);
         }
     }
     for (uint64_t id : reap) {
@@ -601,6 +615,7 @@ bool VramManager::begin_load(uint64_t lease_id, uint64_t dma_event) {
     if (rec.has_pending) return false;
     rec.info.state = ResidencyState::Loading;
     rec.has_pending = true;
+    impl_->pending_ids.insert(rec.info.id);
     rec.pending_event = dma_event;
     rec.pending_target = ResidencyState::Ready;
     return true;
@@ -615,27 +630,35 @@ bool VramManager::begin_spill(uint64_t lease_id, uint64_t dma_event) {
     if (rec.has_pending) return false;
     rec.info.state = ResidencyState::Spilling;
     rec.has_pending = true;
+    impl_->pending_ids.insert(rec.info.id);
     rec.pending_event = dma_event;
     rec.pending_target = ResidencyState::Ready;
     return true;
 }
 
 size_t VramManager::poll_transitions(const std::function<bool(uint64_t)> & event_ready) {
-    if (!impl_->initialized) return 0;
-    size_t completed = 0;
-    for (auto & kv : impl_->leases) {
-        LeaseRec & rec = kv.second;
-        if (!rec.live || !rec.has_pending) continue;
+    if (!impl_->initialized || impl_->pending_ids.empty()) return 0;
+    std::vector<uint64_t> done;
+    done.reserve(impl_->pending_ids.size());
+    for (uint64_t id : impl_->pending_ids) {
+        auto it = impl_->leases.find(id);
+        if (it == impl_->leases.end() || !it->second.live || !it->second.has_pending) continue;
+        const LeaseRec & rec = it->second;
         const bool ready = (!event_ready) || (rec.pending_event == 0) || event_ready(rec.pending_event);
-        if (!ready) continue;
+        if (ready) done.push_back(id);
+    }
+    for (uint64_t id : done) {
+        auto it = impl_->leases.find(id);
+        if (it == impl_->leases.end()) continue;
+        LeaseRec & rec = it->second;
         const bool was_spilling = (rec.info.state == ResidencyState::Spilling);
         rec.info.state = rec.pending_target;
         rec.has_pending = false;
         rec.pending_event = 0;
         if (was_spilling) rec.info.dirty = false; // writeback completed
-        ++completed;
+        impl_->pending_ids.erase(id);
     }
-    return completed;
+    return done.size();
 }
 
 bool VramManager::poll_transition(uint64_t lease_id,
@@ -652,6 +675,7 @@ bool VramManager::poll_transition(uint64_t lease_id,
     rec.has_pending = false;
     rec.pending_event = 0;
     if (was_spilling) rec.info.dirty = false; // writeback completed
+    impl_->pending_ids.erase(lease_id);
     return true;
 }
 
