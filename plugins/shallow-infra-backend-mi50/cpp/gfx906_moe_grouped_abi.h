@@ -71,6 +71,12 @@ typedef struct SiGfxMoeGroupedArgs {
     const int32_t * assign_token;
     const int32_t * assign_inverse;
     const int32_t * orig_token_experts;
+    // Expert-sorted segment metadata (device): assign_counts[e] is the number
+    // of sorted assignments routed to expert e and assign_ends[e] is the end
+    // (start + count).  Optional; when null the backend falls back to the
+    // per-assignment row-parallel kernels.
+    const int32_t * assign_counts;
+    const int32_t * assign_ends;
     int sorted_assign;
 } SiGfxMoeGroupedArgs;
 

@@ -501,6 +501,19 @@ inline bool fast_pair_env_enabled() {
     return enabled != 0;
 }
 
+// Expert-segment grouped kernels are opt-in: the chunk-32 per-expert segment
+// is short (~2.5 tokens on average), and on gfx906 the register/LDS cost of
+// multi-token register tiling outweighed the reduced weight traffic in
+// measurements, so the default path stays on the validated V3 kernels.
+inline bool grouped_env_enabled() {
+    const char *v = getenv("SI_MOE_GROUPED");
+    return v != nullptr && v[0] == '1';
+}
+inline bool grouped_sub_env_enabled(const char *name) {
+    const char *v = getenv(name);
+    return !(v != nullptr && v[0] == '0');
+}
+
 template <int KindGu, int KindDown>
 bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                       size_t rb_gu, size_t rb_d) {
@@ -530,6 +543,50 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
 
         constexpr int kRowsPerBlock = kWarpsPerBlock * 4;  // RPW = 4 rows per warp
         const int n_assign = a.n_tokens * a.top_k;
+
+        // Expert-segment grouped path: sorted assignments for one expert are
+        // contiguous, so each block reuses every decoded weight block across a
+        // tile of T tokens instead of re-decoding per assignment.
+        const bool grouped_ok = a.sorted_assign && assign_out &&
+                                a.assign_token && a.assign_counts && a.assign_ends;
+        constexpr int kTGu = 2;
+        constexpr int kTDown = 4;
+        const size_t gu_lds_g =
+            static_cast<size_t>(kTGu) * (a.hidden + a.hidden / 16) * sizeof(float);
+        const size_t d_lds_g =
+            static_cast<size_t>(kTDown) * (a.ff + a.ff / 16) * sizeof(float);
+        const bool do_gu = grouped_ok && grouped_env_enabled() &&
+                           grouped_sub_env_enabled("SI_MOE_GROUPED_GU") &&
+                           gu_lds_g <= kMaxLds;
+        const bool do_down = grouped_ok && grouped_env_enabled() &&
+                             grouped_sub_env_enabled("SI_MOE_GROUPED_DOWN") &&
+                             d_lds_g <= kMaxLds;
+        if (do_gu) {
+            const dim3 gg(static_cast<unsigned>((a.ff + kRowsPerBlock - 1) / kRowsPerBlock),
+                          static_cast<unsigned>(a.n_experts));
+            siw1_v3::moe_gu_grouped_kernel<KindGu, kTGu>
+                <<<gg, kThreads, gu_lds_g, stream>>>(
+                    static_cast<const uint8_t *>(a.gate_slots),
+                    static_cast<const uint8_t *>(a.up_slots),
+                    a.slot_map, a.assign_counts, a.assign_ends,
+                    a.x, static_cast<float *>(a.scratch), a.assign_token,
+                    a.n_slots, a.n_experts, a.hidden, a.ff,
+                    a.slot_stride_gate_up, rb_gu);
+        }
+        if (do_down) {
+            constexpr int kRowsDownG = kWarpsPerBlock * 8;  // 8 lanes/row
+            const dim3 dg(static_cast<unsigned>((a.hidden + kRowsDownG - 1) / kRowsDownG),
+                          static_cast<unsigned>(a.n_experts));
+            siw1_v3::moe_down_grouped_kernel<KindDown, kTDown>
+                <<<dg, kThreads, d_lds_g, stream>>>(
+                    static_cast<const uint8_t *>(a.down_slots), a.slot_map,
+                    a.assign_counts, a.assign_ends, a.token_weights,
+                    static_cast<const float *>(a.scratch), a.out, assign_out,
+                    a.assign_token, a.n_slots, a.n_experts, a.hidden, a.ff,
+                    a.slot_stride_down, rb_d);
+        }
+        if (do_gu && do_down) return true;
+
         const dim3 gu_grid(static_cast<unsigned>((a.ff + kRowsPerBlock - 1) / kRowsPerBlock),
                            static_cast<unsigned>(n_assign));
         const bool use_v3 = siw1_v3::v3_env_enabled();
