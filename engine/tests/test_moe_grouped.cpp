@@ -371,7 +371,7 @@ int run_tests() {
 
     // 3b) Mixed gate/up x down K-quant types (model UD-Q4_K_XL combinations:
     //     gu in {Q4_K, Q5_K}, down in {Q5_K, Q6_K}) plus fallback mix (gu Q5_K,
-    //     down Q4_K) on a non-256-multiple hidden to verify clean fallback.
+    //     down Q4_K, unsupported KindDown=1) to verify clean fallback.
     for (int gu_t : {12, 13}) {
         for (int d_t : {13, 14}) {
             SlotPools p = build_pools(gu_t, 16, q_hidden, q_ff, rng, true, d_t);

@@ -194,10 +194,13 @@ __device__ __forceinline__ float down_dot_qk(
             const float d = fp16_to_f32(blk.d);
             const uint8_t *qlptr = blk.ql + half * 64 + ((quarter & 1) ? 32 : 0);
             const uint8_t *qhptr = blk.qh + half * 32;
-            const uint4 qlv0 = *reinterpret_cast<const uint4 *>(qlptr);
-            const uint4 qlv1 = *reinterpret_cast<const uint4 *>(qlptr + 16);
-            const uint4 qhv0 = *reinterpret_cast<const uint4 *>(qhptr);
-            const uint4 qhv1 = *reinterpret_cast<const uint4 *>(qhptr + 16);
+            // BlockQ6K size is 210 B (2 B aligned only); memcpy 16 B chunks is
+            // UB-free and lowers to a single global_load_dwordx4 on gfx906.
+            uint4 qlv0, qlv1, qhv0, qhv1;
+            __builtin_memcpy(&qlv0, qlptr, sizeof(uint4));
+            __builtin_memcpy(&qlv1, qlptr + 16, sizeof(uint4));
+            __builtin_memcpy(&qhv0, qhptr, sizeof(uint4));
+            __builtin_memcpy(&qhv1, qhptr + 16, sizeof(uint4));
             const uint32_t qlw[8] = {qlv0.x, qlv0.y, qlv0.z, qlv0.w, qlv1.x, qlv1.y, qlv1.z, qlv1.w};
             const uint32_t qhw[8] = {qhv0.x, qhv0.y, qhv0.z, qhv0.w, qhv1.x, qhv1.y, qhv1.z, qhv1.w};
             const float ds0 = d * static_cast<float>(blk.scales[half * 8 + quarter * 2 + 0]);
