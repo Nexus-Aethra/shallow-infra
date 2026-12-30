@@ -11,7 +11,8 @@
 [![Qwen4 MoE](https://img.shields.io/badge/Qwen4--35B--A3B-MoE-0b1324?style=flat-square&logoColor=59f7b0)](#)
 [![Clevis](https://img.shields.io/badge/Clevis-v11%20plugins-0b1324?style=flat-square&logoColor=39d5ff)](#)
 [![Virtual VRAM](https://img.shields.io/badge/Virtual%20VRAM-UlaCache-0b1324?style=flat-square&logoColor=ffb25e)](#)
-[![Status](https://img.shields.io/badge/Stage%203-In%20Progress-0b1324?style=flat-square&logoColor=59f7b0)](#roadmap)
+[![Mode A](https://img.shields.io/badge/Mode%20A-Resident%20Experts-0b1324?style=flat-square&logoColor=59f7b0)](#inference-capabilities)
+[![Decode](https://img.shields.io/badge/Decode-51.5%20TPS%20Measured-0b1324?style=flat-square&logoColor=ffb25e)](#measured-performance-on-one-mi50)
 
 *Own the engine. Own the memory. Own the path to the silicon.*
 
@@ -46,9 +47,9 @@ Qwen4-35B-A3B's Q4_K_XL weights alone are **33.74 GiB**; its 256-expert MoE rout
 | **MoE** | **256 experts, top-8** · expert / shared FFN width 512 |
 | **PLE table** | 10.73 GiB vocabulary-side embedding table — kept on the host side, looked up by CPU |
 | **North-star target** | **≥ 60 tok/s decode** on one MI50 with GPU-resident execution + predictor-driven swapping |
-| **Current baseline** | Stage 2 legacy host-centric path: ~2.5 tok/s — Stage 3 is the bridge |
+| **Measured decode (one MI50)** | **51.5 tok/s** full 340-token wall-clock mean (**19.42 ms/token**); **~58 tok/s** steady-state decode window (**~17.2 ms/token**) — Mode A GPU-resident expert pool |
 
-<sub>*The 60+ tok/s figure is a design target for the continuous-execution path, not a measured claim. Verification gates live in [`docs/design/06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md`](docs/design/06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md).*</sub>
+<sub>*Measured on one MI50 with clean wall-clock timing (no trace hooks, no `LD_PRELOAD`, `MEAS_TOKENS=340`, `SI_W5_POSITIONS=512`), greedy batch=1 decode. **60+ tok/s** sustained full-run decode remains the active north-star target (steady-state windows are already near 58 tok/s). Verification gates live in [`docs/design/06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md`](docs/design/06_TEST_ACCEPTANCE_AND_BENCHMARK_GATES.md).*</sub>
 
 ---
 
@@ -68,21 +69,90 @@ Qwen4-35B-A3B's Q4_K_XL weights alone are **33.74 GiB**; its 256-expert MoE rout
 
 ---
 
-## Continuous GPU execution — the target dataflow
+## Continuous GPU execution — Mode A on the live path
 
 <div align="center">
   <img src="docs/assets/readme/pipeline.svg" alt="Continuous GPU execution target dataflow" width="100%">
 </div>
 
-The goal is simple to state and hard to build: **run an entire token without bouncing decisions through the host.**
+Mode A (**resident-only GPU inference with device-side masked top-8**) is live on the default plugin `step` path. The guiding rule is simple: **run the layer on the experts that are already resident in HBM — never bounce a miss back to the CPU mid-layer.**
 
-- **Compute stream:** HC mix → GDN / QSA attention → router top-8 → grouped MoE + shared expert → HC combine → ×40 layers → LM head.
-- **State stays paged and device-addressable:** KV, GDN state, and QSA indexer state live behind device page tables; the active table is frozen for a token and swapped at token boundaries.
-- **Experts stay resident-only:** the GPU computes with the experts currently in its active segment table. No per-layer CPU miss request, no synchronous expert H2D rescue.
-- **CPU overlaps instead of waiting:** the predictor sidecar guesses the next expert set, the copy stream fills inactive slots, and a token-boundary fence publishes the next table generation.
-- **Target:** layer-local host sync = **0**; one host-visible sync per token for logits / sampling and boundary bookkeeping.
+- **Compute stream:** HC mix → GDN / QSA attention → router → masked top-8 over READY slots → grouped MoE + shared expert → HC combine → ×40 layers → LM head.
+- **State stays paged and device-addressable:** KV, GDN state, and QSA indexer state live behind device page tables; active tables are published through explicit fences and refreshed at token boundaries.
+- **Experts stay resident-only:** the GPU computes with the experts currently in its active slot map (`mode_a_enabled=true`, `cpu_matvec_calls=0`, `blocking_loads=0` on the hot path). There is no per-layer CPU miss request and no synchronous expert H2D rescue.
+- **CPU overlaps instead of waiting:** the predictor sidecar proposes next-round expert candidates, async copy streams fill slots through a `Free / Loading / Ready / InUse` state machine, and a token-boundary fence publishes the next generation.
 
-> Some parts of this dataflow are shipped and verified (GPU kernels, QSA indexer cross-checks, expert slot cache, memory swap interfaces); wiring the *default* forward path to device-resident tables is the active Stage 3 work. See [`docs/design/03_CONTINUOUS_GPU_EXECUTION_AND_DEVICE_ROUTING.md`](docs/design/03_CONTINUOUS_GPU_EXECUTION_AND_DEVICE_ROUTING.md).
+> Honest scope note: expert weights and activations stay on GPU inside the layer, but QSA `PageManager` page-table maintenance and one token-boundary `downloadSync` (logits + residual) still touch the host boundary once per layer/token respectively. Speculative decoding (MTP) is implemented and correctness-verified, and is deliberately scheduled for the **final optimization stage** rather than enabled by default today.
+
+---
+
+## Inference capabilities
+
+### Model, attention & MoE support
+
+| Capability | Supported in Shallow Infra |
+| --- | --- |
+| **Model family** | **Qwen4-35B-A3B** (`qwen4exp` GGUF; tested checkpoint `UD-Q4_K_XL`, 33.74 GiB on disk). Shapes are read from runtime `ModelSpec` / config, not hardcoded model constants. |
+| **Layer composition** | **40 trunk layers**: **30 GDN linear-attention** (recurrent delta-rule state + gated RMSNorm) + **10 QSA full-attention** layers, interleaved with **Hyper-Connection (HC)** low-rank mixing (`hc_mix`). |
+| **Sparse attention** | QSA learned indexer with pool compression (`kpool`), dense fast-path for short prefixes, sparse top-pool selection for longer contexts; paged KV lookup via `block_table` on GPU. |
+| **MoE routing** | **256 experts, top-8 active** per token + **1 shared expert**; expert / shared FFN width **512**. Router, top-k selection, slot-map gather and combine execute on GPU. |
+| **PLE table** | **10.73 GiB** vocabulary-side embedding lookup table kept in host mmap/page cache (`HostMmap`), read by CPU, fused into preamble — keeps HBM free for expert residency. |
+| **Non-expert weights** | Embedding, attention projections, norms, router and LM head pinned in HBM at startup; Q8_0 / Q6_K projections backed by custom bandwidth-optimized gfx906 kernels. |
+| **Speculative decoding (MTP)** | `blk.40` + `nextn.*` tensors loaded; standalone GPU-MTP path (`generate_greedy_mtp`) implements draft/verify with transactional snapshot/COW rollback and greedy-equivalent output. **Not wired into the default Mode A plugin `step` loop** — deferred to the final stage by roadmap decision. |
+| **Sampling & tokenizer** | In-house C++ GGUF parser and tokenizer (zero `llama.cpp` / `ggml` linkage); authoritative **greedy decoding** (`temp=0`) verified token-for-token across runs. |
+
+### Quantization & native gfx906 operator support
+
+| GGUF format | `w_type` | Non-expert GEMV (`m=1`) | Non-expert GEMM (`m>1`) | MoE grouped expert GEMV | Measured notes on MI50 |
+| --- | --- | --- | --- | --- | --- |
+| **Q8_0** | 8 (`kind=0`) | ✅ Dedicated optimized kernel (lane-pair SWAR + conflict-free LDS swizzle, `SI_Q8_FAST_GEMV=0` rollback) | ✅ Multi-token GEMM templates (`TM=2/4/8`) | ✅ Supported (gate/up) | **644 GB/s** @ 12,288×2,048; up to **681 GB/s** on wide shapes |
+| **Q4_K** | 12 (`kind=1`) | ✅ Native `qgemv` kernel | ✅ Multi-token GEMM templates | ✅ Supported (GU main format, V2/V3 fast kernels) | Real Q4_K expert blocks verified via CPU oracle (`relL2` ~1e-8) |
+| **Q5_K** | 13 (`kind=2`) | ✅ Native `qgemv` kernel | ✅ Multi-token GEMM templates | ✅ Supported (GU & down; V3 batch-load Q5 down path) | Q5K down V3 microbenchmark **+13.2%** over V2 |
+| **Q6_K** | 14 (`kind=3`) | ✅ Dedicated optimized kernel (pair-factorized SWAR + LDS bank swizzle, `SI_Q6K_FAST_GEMV=0` rollback) | ✅ Multi-token GEMM templates | ✅ Supported (down pair kernel) | **604–612 GB/s** @ 248,320×2,048 (`lm_head`, 2.72× over baseline) |
+
+All quantization decoding and dot products run as **native HIP kernels compiled for `gfx906`** in `shallow-infra-backend-mi50` — no external BLAS/ggml fallback on the hot path. Unaligned 34B/144B/210B quant blocks use safe byte-wise (`memcpy`) loads with UB-sanitizer verification.
+
+### Runtime, memory & observability capabilities
+
+| Feature | Status | How it works / knobs |
+| --- | --- | --- |
+| **Mode A resident expert pool** | ✅ **Default in plugin `step`** | GPU computes top-8 restricted to READY slots via device-side mask; CPU never issues a per-layer miss rescue (`demand_miss.blocking_loads=0`). |
+| **Asynchronous expert slot management** | ✅ | Slot state machine `FREE / LOADING / READY / IN_USE`; admission/retire planner overlaps with compute; async H2D prefetch on copy streams, only `READY && !IN_USE` slots evictable. |
+| **Dynamic expert slots per layer** | ✅ | Slot budget derived from remaining HBM (`SI_GPU_EXPERT_CACHE_MB`, `SI_GPU_EXPERT_SLOTS_PER_LAYER`); shared pools and generation-tracked slot maps. |
+| **Paged KV cache & COW** | ✅ | `PageManager` logical→physical page tables (`page_tokens` from config), double-buffered device tables + pinned ring option (`SI_W5_BT_COMPUTE_RING`), COW/tentative rollback for MTP. |
+| **GDN & QSA state residency** | ✅ | Recurrent GDN state, convolution state, QSA indexer pools and KV pools device-resident via paged views (`gpu_qsa_attention`, `gdn_*` kernels); non-expert intermediates stay in preallocated VRAM slots. |
+| **Host sync profile** | Measured | **0 demand-rescue stalls** on GPU forward; host syncs happen at explicit boundaries (QSA `PageManager` event waits + one token-boundary `head_downloadSync`). |
+| **Virtual VRAM & NexusDB tiers** | ✅ | NexusDB `vram_engine` logical-page authority + `shallow-infra-memory` HBM adapter (`promote`/`demote`, segment `beginLoad`/`retire`, generation/lease/fence guards). |
+| **Timeline observability platform** | ✅ Built-in (opt-in) | CPU phase spans + optional GPU kernel/copy tracks with flow/parent-child relationships; exports Chrome/Perfetto JSON and ships a zoomable track viewer. Off by default with negligible cost when disabled. Enable with `SI_TIMELINE_TRACE=/path.json`, windowed capture via `SI_TIMELINE_START_POS` / `SI_TIMELINE_TOKENS`, GPU tracks via `SI_TIMELINE_GPU_KERNELS=1` / `SI_TIMELINE_GPU_COPIES=1`. |
+| **Plugin runtime & multi-card pin** | ✅ | Pure C++ **Clevis HostApi v11 / ABI v6**: one `engine` owner plugin, `model-qwen4` adapter, per-card `backend-mi50` plugin. Hot path goes through **pure C ABI direct calls** after load-time checks (`card=<n>` / `SI_MI50_CARD_INDEX` pinning). |
+
+### Measured performance on one MI50
+
+<div align="center">
+  <img src="docs/assets/readme/perf-benchmarks.png" alt="Measured decode throughput and kernel gains on a single MI50" width="100%">
+</div>
+
+**End-to-end greedy decode (`Qwen4-35B-A3B UD-Q4_K_XL`, batch=1, one MI50 16 GB):**
+
+| Run / configuration | Mean ms / token | Throughput (TPS) | Measurement basis |
+| --- | --- | --- | --- |
+| Stage 2 legacy host-centric decode (historical) | ~400 | ~2.5 | Pre-Stage 3 architecture reference |
+| Mode A before this bandwidth campaign | ~22.2 | **45.15** | Same clean wall-clock harness, pre-PR #44–#47 baseline |
+| `lm_head` Q6_K kernel (PR #44) in isolated 3×3 lock A/B | 21.10 → 19.78 | 47.41 → **50.55** | In-lock interleaved A/B (3×3), baseline A vs candidate B |
+| Non-expert Q8_0 GEMV (PR #47) in isolated 5×5 lock A/B | 22.41 → 21.35 | 44.63 → **46.85** | Same window A1B1…A5B5 (5×5), kernel alone −1.06 ms/tok |
+| **Current official `main` (PR #44–#48 merged)** | **19.42** | **51.48 (~51.5)** | 340-token clean wall-clock (`ms_per_generated_token`), zero trace hooks |
+| Steady-state decode window on that build | **17.22** | **~58.1** | 30 consecutive steady `forward` calls (excluding prefill & initial pool warm-up) |
+
+<sub>*Full-run and isolated A/B numbers come from separate lock windows — compare within a row (A vs B measured in the same lock window) rather than across rows when machine clock drift matters. Raw JSONs and scripts are recorded in the PR reports under [`docs/reports/`](docs/reports/).*</sub>
+
+**Kernel-level measurements behind those numbers:**
+
+| Kernel / operator | Baseline | Optimized (`main`) | Evidence |
+| --- | --- | --- | --- |
+| `lm_head` Q6_K GEMV `248320×2048` | 1.875 ms (**222.5 GB/s**) | **0.682–0.690 ms (604–612 GB/s)** | PR #44 · 2.72× speedup, 340 greedy IDs identical |
+| Non-expert Q8_0 GEMV `12288×2048` | 0.0596 ms (**448.4 GB/s**) | **0.0415 ms (643.6 GB/s)** | PR #47 · 1.44× speedup; narrow shapes still under active tuning |
+| GDN delta fast-128 update | 15.45 µs | **9.94 µs (−36%)** | PR #46 · microbenchmark, 15/15 runs 340 IDs identical |
+| `VramManager::poll` index lookup | Full `std::map` tree scan per poll (~550 µs/call hot spots) | **Exact pending/dead index (O(pending+dead))** | PR #48 · 5×5 clean lock A/B saved **0.93 ms/token (+4.71% TPS)** |
 
 ---
 
@@ -119,7 +189,9 @@ The memory system is deliberately split into **mechanism here, policy outside**.
 | **Native Qwen4 engine** | Real GGUF loading, quantization, tokenizer, 40-layer forward + MTP; CPU and GPU greedy outputs match token-for-token on 16 / 32-token tests. No ggml / llama.cpp linked. |
 | **QSA sparse indexer** | Real-tensor binding, boundary tests through 4096, and a 2246-token cross-check against a read-only CPU oracle: 10/10 layers match at the dense boundary, 6/6 positions match logits argmax. |
 | **Predictor-driven expert cache** | Dynamic GPU slots, `Free / Loading / Ready / InUse` state machine, current ∪ next protection, async copy-stream completion, external predictor injection; LRU only as a fallback tie-break. |
-| **MTP speculative decoding** | `blk.40` + `nextn.*`; transactional snapshot / rollback; greedy-equivalent with D=3/4. Correctness-first — batching is still needed before it accelerates. |
+| **Mode A production decode loop** | Resident-only expert pool + device-side masked top-8 on the default plugin `step` path; zero per-layer CPU miss rescue; measured **51.5 TPS** full-run and **~58 TPS** steady decode on one MI50. |
+| **Timeline observability platform** | Opt-in CPU span + GPU kernel/copy timeline with nesting/flow tracks and a browser viewer (`SI_TIMELINE_TRACE`). Fixed coordinate/ruler alignment; hot-path off switch. |
+| **MTP speculative decoding** | `blk.40` + `nextn.*`; transactional snapshot / rollback; greedy-equivalent standalone path. Batch-1 speedup negative — **deferred to the final optimization stage**. |
 | **Clevis integration** | Pure C++ plugins on strict HostApi v11 / ABI v6; single engine plugin + Qwen4 model plugin + per-card MI50 backend plugin; E2E RPC generates 16 tokens matching the CPU baseline. |
 | **Virtual VRAM core** | NexusDB `vram_engine` (Rust, `si_vram_*` C ABI) + `shallow-infra-memory` (C++ HBM adapter, `si_*` C ABI): page promote/demote, segment load/retire, device PTE / segment tables, cross-DSO single-instance gate. |
 | **Design archive** | 10 stage-3 design documents (`docs/design/00`–`09`) consolidated into `main`, plus reproducible reports and evidence under `docs/reports/`. |
@@ -172,7 +244,7 @@ cd engine
 bash memory/build_memory.sh build/memory
 ```
 
-Useful knobs for the GPU expert cache: `SI_GPU_EXPERT_CACHE_MB`, `SI_GPU_EXPERT_SLOTS_PER_LAYER`, `SI_GPU_ASYNC_PREFETCH`, `SI_EXPERT_PREDICT_FILE`. See [`docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md`](docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md) for the measured modes and their exact semantics.
+Useful knobs for the GPU expert cache: `SI_GPU_EXPERT_CACHE_MB`, `SI_GPU_EXPERT_SLOTS_PER_LAYER`, `SI_GPU_ASYNC_PREFETCH`, `SI_EXPERT_PREDICT_FILE`. Rollback/perf switches for fast kernels: `SI_Q6K_FAST_GEMV=0`, `SI_Q8_FAST_GEMV=0`, `SI_GDN_FAST=0`, `SI_MOE_V3_GEMV=0`. See [`docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md`](docs/reports/DYNAMIC_EXPERT_CACHE_20261227.md) for the measured modes and their exact semantics.
 
 ---
 
@@ -221,12 +293,15 @@ Related projects: **[NexusDB](https://github.com/Nexus-Aethra/NexusDB)** — emb
 - [x] Pure C++ Clevis v11 plugins + E2E verification
 - [x] NexusDB `vram_engine` (Rust) and HBM↔Host swap memory core (C++ ABI) merged
 - [x] Stage 3 design documents consolidated and stale branches archived
-- [ ] Default forward path consumes device PTE / segment tables end-to-end
-- [ ] Eliminate layer-local host synchronization and wire explicit swap into live inference
-- [ ] CPU predictor sidecar prefetch + double-buffered active tables on the production path
-- [ ] MTP batched verification and real speedup
+- [x] Mode A default forward path: resident-only expert pool + device-side masked top-8 (zero demand-rescue on GPU)
+- [x] Paged KV / GDN / indexer state wired into live inference with token-boundary synchronization
+- [x] Predictor-side async expert management and slot state machine on the production path
+- [x] Bandwidth campaign wave 1: `lm_head` Q6_K (604 GB/s), non-expert Q8_0 wide shapes (644 GB/s), fast GDN delta, `VramManager` poll index
+- [x] Opt-in timeline observability platform (CPU spans + GPU kernel/copy tracks, Perfetto-compatible JSON + track viewer)
+- [ ] Narrow-shape Q8_0 GEMV bandwidth (HC `260×8192`, narrow `cols` shapes) and intra-layer small-kernel fusion *(in progress)*
+- [ ] Wire MTP batched verification into the Mode A plugin path *(deferred to the final optimization stage)*
 - [ ] Remove legacy `VramManager` compatibility object from the engine plugin
-- [ ] Hit the **60+ tok/s** single-MI50 decode target (and prove it with repeatable benchmarks)
+- [ ] Reach **60+ tok/s sustained full-run decode** (steady-state decode already ~58 tok/s) on one MI50 with repeatable clean wall-clock benchmarks
 
 ---
 
