@@ -1,8 +1,8 @@
 // CPU-only tests for the MI50 backend automation adapter.  Raw gfx906 kernel
 // symbols are replaced by recording stubs; no HIP runtime or GPU is needed.
-#include "gfx906_automation.hpp"
+#include "automation/gfx906_automation.hpp"
 
-#include "gfx906_moe_grouped_abi.h"
+#include "moe/gfx906_moe_grouped_abi.h"
 
 #include <cstdio>
 #include <cstring>

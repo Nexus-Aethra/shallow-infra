@@ -5,7 +5,7 @@
 // manager through gpu_set_vram_manager().  This lane exists so frozen W1-W3
 // test executables can still call gpu_create_hip() without a production
 // file-static fallback inside gpu_hip.cpp.
-#include "gfx906_memory_abi.h"
+#include "core/gfx906_memory_abi.h"
 #include "shallow_infra/memory/vram_manager.hpp"
 
 #include <cstdio>

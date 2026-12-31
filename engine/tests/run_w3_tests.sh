@@ -24,18 +24,18 @@ bash "$PLUGIN_DIR/build_hip_gfx906.sh" "$HIP_DIR"
 echo "==> Compiling frozen gpu_hip.cpp object (thin C ABI + si::memory wrapper)"
 g++ -O3 -fPIC -std=c++17 \
   -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
-  -c "$ENGINE_DIR/gpu_hip.cpp" -o "$BUILD_DIR/gpu_hip.o"
+  -c "$ENGINE_DIR/gpu/gpu_hip.cpp" -o "$BUILD_DIR/gpu_hip.o"
 g++ -O2 -fPIC -std=c++17 \
   -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT_DIR/memory/include" \
   -c "$ENGINE_DIR/tests/gpu_test_vram_lane.cpp" -o "$BUILD_DIR/gpu_test_vram_lane.o"
 
 ENGINE_SRCS=(
-  "$ENGINE_DIR/gpu_vec.cpp"
-  "$ENGINE_DIR/gpu_gdn.cpp"
-  "$ENGINE_DIR/gpu_moe_ops.cpp"
-  "$ENGINE_DIR/gpu_ple.cpp"
-  "$ENGINE_DIR/gpu_matmul_ops.cpp"
-  "$ENGINE_DIR/model_spec.cpp"
+  "$ENGINE_DIR/gpu/gpu_vec.cpp"
+  "$ENGINE_DIR/gpu/gpu_gdn.cpp"
+  "$ENGINE_DIR/gpu/gpu_moe_ops.cpp"
+  "$ENGINE_DIR/gpu/gpu_ple.cpp"
+  "$ENGINE_DIR/gpu/gpu_matmul_ops.cpp"
+  "$ENGINE_DIR/model/model_spec.cpp"
   "$ROOT_DIR/memory/src/vram_manager.cpp"
 )
 

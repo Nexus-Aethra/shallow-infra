@@ -1,7 +1,7 @@
 // Standalone correctness tests for the QSA block indexer selection and the
 // LRU expert-slot policy. No GGUF/HIP/model required:
 //   g++ -O2 -std=c++17 -I.. test_qsa_indexer.cpp -o /tmp/test_qsa && /tmp/test_qsa
-#include "../qsa_indexer.hpp"
+#include "../model/qsa_indexer.hpp"
 
 #include <cmath>
 #include <cstdio>

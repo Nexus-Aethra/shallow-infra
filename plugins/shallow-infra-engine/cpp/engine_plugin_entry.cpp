@@ -9,12 +9,12 @@
 #include "shallow_infra_engine.hpp"
 
 #include "../../common/cpp/clevis_plugin.hpp"
-#include "../../shallow-infra-model-qwen4/cpp/model_qwen4_api.h"
-#include "../../shallow-infra-backend-mi50/cpp/mi50_card_api.h"
-#include "engine_runtime.hpp"
-#include "timeline_trace_c.h"
-#include "gpu.hpp"
-#include "gguf.hpp"
+#include "../../shallow-infra-model-qwen4/cpp/plugin/model_qwen4_api.h"
+#include "../../shallow-infra-backend-mi50/cpp/core/mi50_card_api.h"
+#include "runtime/engine_runtime.hpp"
+#include "runtime/timeline_trace_c.h"
+#include "gpu/gpu.hpp"
+#include "model/gguf.hpp"
 
 #include <algorithm>
 #include <chrono>

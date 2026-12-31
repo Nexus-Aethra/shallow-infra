@@ -14,13 +14,13 @@
 // implementation (gfx906_memory.cpp does not exist yet); this suite drives
 // the exact same si::memory::VramManager state machine with the shipped fake
 // backend and the host mock ICopyBackend.
-#include "../expert_cache.hpp"
-#include "../kv_page_store.hpp"
-#include "../page_manager.hpp"
-#include "../session_state.hpp"
-#include "../vram_lease.hpp"
-#include "../vram_plan_builder.hpp"
-#include "../vram_pool_names.hpp"
+#include "../expert/expert_cache.hpp"
+#include "../session/kv_page_store.hpp"
+#include "../session/page_manager.hpp"
+#include "../session/session_state.hpp"
+#include "../session/vram_lease.hpp"
+#include "../session/vram_plan_builder.hpp"
+#include "../session/vram_pool_names.hpp"
 
 #include "fake_backend.hpp"
 #include "w4_test_util.hpp"
@@ -330,7 +330,7 @@ void test_qwen4_geometry_400k() {
 
     const LayerLayout * l3 = L.find(3); // first attention layer
     W4_CHECK(l3);
-    W4_CHECK_EQ(l3->kv_page_bytes, size_t(65536));
+    W4_CHECK_EQ(l3->kv_page_bytes, size_t(32768)); // FP16 KV default in Qwen4 preset
     W4_CHECK_EQ(l3->indexer_total_bytes, size_t(51202048));
     const LayerLayout * l0 = L.find(0);
     W4_CHECK_EQ(l0->gdn_state_bytes + l0->gdn_conv_bytes, size_t(2195456));

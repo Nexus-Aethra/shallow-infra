@@ -1,7 +1,7 @@
 // D-037 unit tests: flushSlotMapIfUnchanged skip/dirty semantics,
 // legacy flushSlotMapAsync double-buffer contract, map_host pin lifecycle.
-#include "../expert_cache.hpp"
-#include "../kv_page_store.hpp"
+#include "../expert/expert_cache.hpp"
+#include "../session/kv_page_store.hpp"
 #include "w4_test_util.hpp"
 
 #include <memory>

@@ -3,15 +3,15 @@
 // skip contract, double-buffered slot_map, token assignments and
 // GpuMoeGroupedArgs filling.  When built with W4_GPU_TEST=1 the same binary
 // also runs a small real-MI50 smoke test (must be wrapped in the GPU flock).
-#include "../expert_cache.hpp"
-#include "../gpu.hpp"
-#include "../gpu_vram_inject.hpp"
-#include "../kv_page_store.hpp"
-#include "../page_manager.hpp"
-#include "../session_state.hpp"
-#include "../vram_plan_builder.hpp"
+#include "../expert/expert_cache.hpp"
+#include "../gpu/gpu.hpp"
+#include "../gpu/gpu_vram_inject.hpp"
+#include "../session/kv_page_store.hpp"
+#include "../session/page_manager.hpp"
+#include "../session/session_state.hpp"
+#include "../session/vram_plan_builder.hpp"
 
-#include "gfx906_memory_abi.h"
+#include "core/gfx906_memory_abi.h"
 #include "shallow_infra/memory/vram_manager.hpp"
 
 #include "w4_test_util.hpp"

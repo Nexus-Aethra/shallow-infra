@@ -17,8 +17,7 @@ REPO="$(cd "$ROOT/../.." && pwd)"
 OUT_DIR="${1:-$ROOT/build/hip-gfx906}"
 mkdir -p "$OUT_DIR"
 export HIPCC="${HIPCC:-hipcc}"
-shopt -s nullglob
-SRCS=("$ROOT"/cpp/gfx906_*.cpp)
+mapfile -t SRCS < <(find "$ROOT/cpp" -type f -name 'gfx906_*.cpp' | sort)
 if [[ ${#SRCS[@]} -eq 0 ]]; then
   echo "no cpp/gfx906_*.cpp sources found under $ROOT" >&2
   exit 1

@@ -32,32 +32,32 @@ run_suite() {
 
   "$CXX" "${flags[@]}" -I"$ROOT/engine" -I"$ROOT/memory/include" -I"$ROOT/memory/tests" \
     "$ROOT/engine/tests/test_model_memory_service.cpp" \
-    "$ROOT/engine/model_memory_service.cpp" \
+    "$ROOT/engine/memory/model_memory_service.cpp" \
     "$ROOT/memory/src/vram_manager.cpp" "$ROOT/memory/src/nexusdb_adapter.cpp" \
     -o "$dir/test_model_memory_service"
   "$dir/test_model_memory_service"
 
   "$CXX" "${flags[@]}" -I"$ROOT/engine" \
-    "$ROOT/engine/tests/test_model_slots.cpp" "$ROOT/engine/model_slot.cpp" \
+    "$ROOT/engine/tests/test_model_slots.cpp" "$ROOT/engine/memory/model_slot.cpp" \
     -o "$dir/test_model_slots"
   "$dir/test_model_slots"
 
   "$CXX" "${flags[@]}" -I"$ROOT/engine" \
-    "$ROOT/engine/tests/test_backend_automation.cpp" "$ROOT/engine/model_slot.cpp" \
+    "$ROOT/engine/tests/test_backend_automation.cpp" "$ROOT/engine/memory/model_slot.cpp" \
     -o "$dir/test_backend_automation"
   "$dir/test_backend_automation"
 
   "$CXX" "${flags[@]}" -I"$ROOT/engine" -I"$ROOT/plugins/shallow-infra-backend-mi50/cpp" \
     "$ROOT/plugins/shallow-infra-backend-mi50/tests/test_gfx906_automation.cpp" \
-    "$ROOT"/plugins/shallow-infra-backend-mi50/cpp/gfx906_automation*.cpp \
+    "$ROOT"/plugins/shallow-infra-backend-mi50/cpp/automation/gfx906_automation*.cpp \
     -o "$dir/test_gfx906_automation"
   "$dir/test_gfx906_automation"
 
   if [[ -n "$NEXUSDB_REAL_LIB" ]]; then
     "$CXX" "${flags[@]}" -I"$ROOT/engine" -I"$ROOT/memory/include" -I"$ROOT/memory/tests" \
       "$ROOT/engine/tests/test_nexusdb_model_slot_authority.cpp" \
-      "$ROOT/engine/nexusdb_model_slot_authority.cpp" \
-      "$ROOT/engine/model_slot.cpp" "$ROOT/engine/model_memory_service.cpp" \
+      "$ROOT/engine/memory/nexusdb_model_slot_authority.cpp" \
+      "$ROOT/engine/memory/model_slot.cpp" "$ROOT/engine/memory/model_memory_service.cpp" \
       "$ROOT/memory/src/vram_manager.cpp" "$ROOT/memory/src/nexusdb_adapter.cpp" -ldl \
       -o "$dir/test_nexusdb_model_slot_authority"
     NEXUSDB_LIB="$NEXUSDB_REAL_LIB" "$dir/test_nexusdb_model_slot_authority"

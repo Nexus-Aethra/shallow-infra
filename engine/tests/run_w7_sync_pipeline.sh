@@ -47,10 +47,10 @@ fi
 
 CXXFLAGS="-O2 -std=c++17 -Wall -Wextra $INC"
 echo "== compile engine objects =="
-g++ $CXXFLAGS -c gpu_hip.cpp            -o "$BUILD_DIR/gpu_hip.o"            2>&1 | tee "$LOG_DIR/gpu_hip.log"
-g++ $CXXFLAGS -c gpu_sync_pipeline.cpp -o "$BUILD_DIR/gpu_sync_pipeline.o" 2>&1 | tee "$LOG_DIR/gpu_sync_pipeline.log"
-g++ $CXXFLAGS -c gpu_matmul_ops.cpp     -o "$BUILD_DIR/gpu_matmul_ops.o"     2>&1 | tee "$LOG_DIR/gpu_matmul_ops.log"
-g++ $CXXFLAGS -c model_spec.cpp         -o "$BUILD_DIR/model_spec.o"         2>&1 | tee "$LOG_DIR/model_spec.log"
+g++ $CXXFLAGS -c gpu/gpu_hip.cpp            -o "$BUILD_DIR/gpu_hip.o"            2>&1 | tee "$LOG_DIR/gpu_hip.log"
+g++ $CXXFLAGS -c gpu/gpu_sync_pipeline.cpp -o "$BUILD_DIR/gpu_sync_pipeline.o" 2>&1 | tee "$LOG_DIR/gpu_sync_pipeline.log"
+g++ $CXXFLAGS -c gpu/gpu_matmul_ops.cpp     -o "$BUILD_DIR/gpu_matmul_ops.o"     2>&1 | tee "$LOG_DIR/gpu_matmul_ops.log"
+g++ $CXXFLAGS -c model/model_spec.cpp         -o "$BUILD_DIR/model_spec.o"         2>&1 | tee "$LOG_DIR/model_spec.log"
 g++ $CXXFLAGS -c tests/gpu_test_vram_lane.cpp -o "$BUILD_DIR/gpu_test_vram_lane.o" 2>&1 | tee "$LOG_DIR/lane.log"
 
 echo "== link test_w7_sync_pipeline =="

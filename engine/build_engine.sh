@@ -59,27 +59,26 @@ g++ -O3 -fPIC -std=c++17 -I"$WT_ROOT/memory/include" \
 g++ -O3 -fPIC -std=c++17 -I"$WT_ROOT/memory/include" \
   -c "$WT_ROOT/memory/src/nexusdb_adapter.cpp" -o "$OBJ/mem_vram_adapter.o"
 OBJS=()
-shopt -s nullglob
-for src in *.cpp; do
-  name="${src%.cpp}"
+while IFS= read -r src; do
+  name="$(basename "${src%.cpp}")"
   obj="$OBJ/$name.o"
   rm -f "$obj"
-  if [[ "$src" == "gpu_hip.cpp" ]]; then
+  if [[ "$name" == "gpu_hip" ]]; then
     "${HIPCC:-hipcc}" -O3 -fPIC -std=c++17 -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
     g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
       -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   fi
   OBJS+=("$obj")
-done
-for src in "$MODEL_SRC"/qwen4*.cpp; do
+done < <(find "$ENG_DIR" -mindepth 2 -type f -name '*.cpp' ! -path "$ENG_DIR/tests/*" | sort)
+while IFS= read -r src; do
   name="$(basename "${src%.cpp}")"
   obj="$OBJ/$name.o"
   rm -f "$obj"
   g++ -O3 -march=native -funroll-loops -fopenmp -std=c++17 -Wall -Wextra \
     -I. -I"$MODEL_SRC" -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   OBJS+=("$obj")
-done
+done < <(find "$MODEL_SRC" -type f -name 'qwen4*.cpp' | sort)
 g++ -O3 -fopenmp "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" "$OBJ/mem_vram_adapter.o" \
     -Wl,--no-as-needed -L"$MEM_LIB_DIR" -lshallow_infra_memory \
     -L"$HIP_RT" -lshallow_infra_hip_gfx906 \

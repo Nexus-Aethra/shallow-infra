@@ -6,8 +6,8 @@
 //   * SI_W7_SYNC=0 rollback switch
 //
 // Build/run via engine/tests/run_w7_sync_pipeline.sh (GPU under shared flock).
-#include "../gpu.hpp"
-#include "../gpu_sync_pipeline.hpp"
+#include "../gpu/gpu.hpp"
+#include "../gpu/gpu_sync_pipeline.hpp"
 
 #include <cstdint>
 #include <cstdio>

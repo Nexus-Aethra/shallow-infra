@@ -41,32 +41,32 @@ fi
 
 echo "==> compiling gpu_hip.cpp (thin C ABI + si::memory wrapper, g++)"
 g++ -O3 -fPIC -std=c++17 -I. -I"$WT_ROOT/memory/include" -I"$KERNEL_INC" \
-  -c gpu_hip.cpp -o "$GPU_OBJ"
+  -c gpu/gpu_hip.cpp -o "$GPU_OBJ"
 
 W4_SRCS=(
-  kv_page_store.cpp
-  page_manager.cpp
-  page_manager_tentative.cpp
-  session_state.cpp
-  session_state_layout.cpp
-  session_state_alloc.cpp
-  session_state_tentative.cpp
-  expert_cache.cpp
-  expert_mode_a.cpp
-  gpu_h2d_workers.cpp
-  expert_slot_pool.cpp
-  expert_slot_pool_load.cpp
-  expert_slot_map.cpp
-  expert_assignment.cpp
-  expert_slot_stats.cpp
-  predictor_bridge.cpp
-  timeline_trace.cpp
-  predictor_sources.cpp
-  model_spec.cpp
-  vram_lease.cpp
-  vram_plan_builder.cpp
-  vram_host_backing.cpp
-  gpu_matmul_ops.cpp
+  session/kv_page_store.cpp
+  session/page_manager.cpp
+  session/page_manager_tentative.cpp
+  session/session_state.cpp
+  session/session_state_layout.cpp
+  session/session_state_alloc.cpp
+  session/session_state_tentative.cpp
+  expert/expert_cache.cpp
+  expert/expert_mode_a.cpp
+  expert/gpu_h2d_workers.cpp
+  expert/expert_slot_pool.cpp
+  expert/expert_slot_pool_load.cpp
+  expert/expert_slot_map.cpp
+  expert/expert_assignment.cpp
+  expert/expert_slot_stats.cpp
+  predictor/predictor_bridge.cpp
+  runtime/timeline_trace.cpp
+  predictor/predictor_sources.cpp
+  model/model_spec.cpp
+  session/vram_lease.cpp
+  session/vram_plan_builder.cpp
+  session/vram_host_backing.cpp
+  gpu/gpu_matmul_ops.cpp
 )
 
 # test_vram_w4_integration drives the real si::memory::VramManager state

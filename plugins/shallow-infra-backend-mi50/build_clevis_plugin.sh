@@ -47,10 +47,9 @@ add_job() {
   CMDS+=("$qcmd")
 }
 add_job "$TMP_OBJ/entry.o" g++ -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden \
-  -I"$ROOT/generated/cpp" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
+  -I"$ROOT/generated/cpp" -I"$ROOT/cpp" -c "$ROOT/cpp/core/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
 
-shopt -s nullglob
-SRCS=("$ROOT"/cpp/gfx906_*.cpp)
+mapfile -t SRCS < <(find "$ROOT/cpp" -type f -name 'gfx906_*.cpp' | sort)
 if [[ ${#SRCS[@]} -eq 0 ]]; then
   echo "no gfx906 sources found" >&2; exit 1
 fi

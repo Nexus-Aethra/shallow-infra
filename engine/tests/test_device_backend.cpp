@@ -3,9 +3,9 @@
 // workspace arena, stats accounting and alloc/free zeroing.
 //
 // Build via engine/tests/run_w1_tests.sh (GPU tests under the shared flock).
-#include "../gpu.hpp"
-#include "../quant.hpp"
-#include "../../plugins/shallow-infra-backend-mi50/cpp/gfx906_gemm_abi.h"
+#include "../gpu/gpu.hpp"
+#include "../model/quant.hpp"
+#include "../../plugins/shallow-infra-backend-mi50/cpp/gemm/gfx906_gemm_abi.h"
 
 #include <algorithm>
 #include <cmath>

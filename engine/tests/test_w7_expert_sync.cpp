@@ -9,10 +9,10 @@
 //          reserve (capped at 8 GiB), instead of the old forced 16 slots.
 //   W7-08  a failed event wait fails closed (throws) instead of silently
 //          letting compute read an in-flight expert slot.
-#include "../expert_cache.hpp"
-#include "../kv_page_store.hpp"
-#include "../vram_lease.hpp"
-#include "../vram_plan_builder.hpp"
+#include "../expert/expert_cache.hpp"
+#include "../session/kv_page_store.hpp"
+#include "../session/vram_lease.hpp"
+#include "../session/vram_plan_builder.hpp"
 #include "w4_test_util.hpp"
 
 #include <cstring>

@@ -1,6 +1,6 @@
 // W3 PLE gate/normalization/depthwise-conv/history tests over multiple steps.
-#include "../gpu_ple.hpp"
-#include "../gpu_vec.hpp"
+#include "../gpu/gpu_ple.hpp"
+#include "../gpu/gpu_vec.hpp"
 #include "w3_test_util.hpp"
 
 #include <chrono>

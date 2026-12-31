@@ -4,7 +4,7 @@
 #
 # What it does:
 #   1. builds the gfx906 HIP helper .so (all cpp/gfx906_*.cpp, incl. QSA);
-#   2. compiles engine/gpu_hip.cpp with hipcc into gpu_hip.o (frozen W1 file,
+#   2. compiles engine/gpu/gpu_hip.cpp with hipcc into gpu_hip.o (frozen W1 file,
 #      only compiled, never modified);
 #   3. compiles the two W2 g++ test binaries (-Wall -Wextra) against the
 #      engine wrappers + model_spec.cpp + helper .so + libamdhip64;
@@ -117,7 +117,7 @@ done
 echo "== [build] gpu_hip.o"
 hipcc -O3 -fPIC -std=c++17 \
   -I. -I"$PLUGIN_DIR/cpp" "${VM_INCLUDES[@]+"${VM_INCLUDES[@]}"}" \
-  -c gpu_hip.cpp -o "$BUILD_DIR/gpu_hip.o"
+  -c gpu/gpu_hip.cpp -o "$BUILD_DIR/gpu_hip.o"
 g++ -O2 -std=c++17 -Wall -Wextra \
   -I. -I"$PLUGIN_DIR/cpp" "${VM_INCLUDES[@]+"${VM_INCLUDES[@]}"}" \
   -c tests/gpu_test_vram_lane.cpp -o "$BUILD_DIR/gpu_test_vram_lane.o"
@@ -137,10 +137,10 @@ ENGINE_OBJS=(
   "$BUILD_DIR/gpu_hip.o"
   "$BUILD_DIR/gpu_test_vram_lane.o"
   ${VM_OBJS[@]+"${VM_OBJS[@]}"}
-  gpu_qsa_indexer.cpp
-  gpu_qsa_attention.cpp
-  gpu_matmul_ops.cpp
-  model_spec.cpp
+  gpu/gpu_qsa_indexer.cpp
+  gpu/gpu_qsa_attention.cpp
+  gpu/gpu_matmul_ops.cpp
+  model/model_spec.cpp
 )
 LINKFLAGS=(
   -L"$HELPER_DIR" -lshallow_infra_hip_gfx906

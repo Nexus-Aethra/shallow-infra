@@ -1,6 +1,6 @@
 // ModelMemoryService composition-root tests: backend driver -> VramManager ->
 // VramBackendAdapter (NexusDB si_vram_backend_ops_t).  CPU-only fake driver.
-#include "model_memory_service.hpp"
+#include "memory/model_memory_service.hpp"
 #include "fake_driver.hpp"
 
 #include <cstdio>

@@ -1,5 +1,5 @@
 // W3 vector + HC operator tests.  Uses only temporary device buffers.
-#include "../gpu_vec.hpp"
+#include "../gpu/gpu_vec.hpp"
 #include "w3_test_util.hpp"
 
 #include <chrono>

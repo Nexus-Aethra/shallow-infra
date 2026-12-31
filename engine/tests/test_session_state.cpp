@@ -2,10 +2,10 @@
 // layout + lifecycle (attach PMs, alloc, isolation, tentative rollback/commit,
 // reset/destroy) and Qwen4 preset layout/budget cross-checks without
 // allocating the huge Qwen4 device state.
-#include "../model_spec.hpp"
-#include "../page_manager.hpp"
-#include "../quant.hpp"
-#include "../session_state.hpp"
+#include "../model/model_spec.hpp"
+#include "../session/page_manager.hpp"
+#include "../model/quant.hpp"
+#include "../session/session_state.hpp"
 
 #include "w4_test_util.hpp"
 
@@ -82,7 +82,7 @@ void test_qwen4_layout_and_budget(const std::string & cfg_dir) {
     for (int i = 0; i < 10; ++i) W4_CHECK_EQ(L.attention_layers[i], 3 + 4 * i);
 
     const LayerLayout * a3 = L.find(3);
-    W4_CHECK_EQ(a3->kv_page_bytes, size_t(16 * 2 * 512 * 4)); // 65536
+    W4_CHECK_EQ(a3->kv_page_bytes, size_t(16 * 2 * 512 * 2)); // 32768 (FP16 KV default)
     W4_CHECK_EQ(a3->indexer_raw_tail_bytes, size_t(4 * 128 * 4)); // 2048
     W4_CHECK_EQ(a3->indexer_pool_capacity, 100000); // ceil(400000/4)
     W4_CHECK_EQ(a3->indexer_pool_bytes, size_t(100000 * 128 * 4));

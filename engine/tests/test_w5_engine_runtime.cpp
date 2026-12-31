@@ -4,9 +4,9 @@
 // exercises EngineRuntime -> VramManager -> GpuHandle -> W1 matmul / W3 vec /
 // W4 session+page COW.  Full GGUF/Qwen4 output comparison is driven by
 // run_w5_tests.sh.
-#include "../engine_runtime.hpp"
-#include "../gpu_runner.hpp"
-#include "../gpu_vec.hpp"
+#include "../runtime/engine_runtime.hpp"
+#include "../gpu/gpu_runner.hpp"
+#include "../gpu/gpu_vec.hpp"
 
 #include <cmath>
 #include <cstdint>

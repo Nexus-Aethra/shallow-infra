@@ -18,7 +18,7 @@
     "indexer_top_k": 2048,
     "compress_ratio": 4,
     "page_tokens": 16,
-    "kv_dtype": 0
+    "kv_dtype": 1
   },
   "recurrent": {
     "n_v_heads": 32,
@@ -50,7 +50,7 @@
     "eos_id": 248044
   },
   "mtp": { "enabled": true, "n_blocks": 1, "first_block": 40, "eh_proj_streams": 4 },
-  "quant": { "weight_type": 12, "activation_dtype": 0, "kv_dtype": 0, "row_alignment": 32 },
+  "quant": { "weight_type": 12, "activation_dtype": 0, "kv_dtype": 1, "row_alignment": 32 },
   "layers": [
     { "kind": "recurrent" },
     { "kind": "recurrent", "has_ple": true },

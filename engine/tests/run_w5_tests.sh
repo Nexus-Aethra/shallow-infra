@@ -39,17 +39,19 @@ mkdir -p "$BIN_DIR" "$LOG_DIR" "$(dirname "$LOCK")"
 cd "$ROOT"
 
 echo "== [static] W6 final-audit guards =="
-if grep -nE 'poll_reap\(nullptr\)' engine/gpu_hip.cpp; then
+if grep -nE 'poll_reap\(nullptr\)' engine/gpu/gpu_hip.cpp; then
   echo "FAIL: gpu_hip.cpp must not bypass fences with poll_reap(nullptr)"
   exit 30
 fi
-if grep -RInE 'Purpose::TestScratch' engine/*.cpp engine/*.hpp \
-     "$QWEN_PLUGIN_DIR/cpp" "$QWEN_PLUGIN_DIR/tests" 2>/dev/null; then
+if grep -RInE 'Purpose::TestScratch' "$ENGINE_DIR" \
+     --include='*.cpp' --include='*.hpp' --include='*.h' --exclude-dir=tests 2>/dev/null || \
+   grep -RInE 'Purpose::TestScratch' "$QWEN_PLUGIN_DIR/cpp" "$QWEN_PLUGIN_DIR/tests" \
+     --include='*.cpp' --include='*.hpp' --include='*.h' 2>/dev/null; then
   echo "FAIL: production engine/plugin code must not use Purpose::TestScratch"
   exit 31
 fi
 MODEL_SRC="$ROOT/plugins/shallow-infra-model-qwen4/cpp/model"
-LEGACY_INCLUDES="$(grep -RIl 'gpu_legacy_compat.hpp' "$MODEL_SRC"/qwen4_*.cpp | sort || true)"
+LEGACY_INCLUDES="$(find "$MODEL_SRC" -type f -name 'qwen4_*.cpp' -print0 | xargs -0 grep -Il 'gpu_legacy_compat.hpp' | sort || true)"
 if printf '%s\n' "$LEGACY_INCLUDES" | grep -vE 'qwen4_legacy_(matvec|expert)\.cpp$' | grep -q .; then
   echo "FAIL: gpu_legacy_compat.hpp is only allowed in legacy compatibility TUs"
   printf '%s\n' "$LEGACY_INCLUDES"
@@ -67,8 +69,8 @@ needs_helper_rebuild() {
   [[ "$PLUGIN_DIR/build_hip_gfx906.sh" -nt "$HELPER" ]] && return 0
   find "$ROOT/memory/include" -type f \( -name '*.h' -o -name '*.hpp' \) \
        -newer "$HELPER" -print -quit | grep -q . && return 0
-  find "$ENGINE_DIR" -maxdepth 1 -type f \( -name '*.h' -o -name '*.hpp' \) \
-       -newer "$HELPER" -print -quit | grep -q . && return 0
+  find "$ENGINE_DIR" -type f \( -name '*.h' -o -name '*.hpp' \) \
+       ! -path "$ENGINE_DIR/tests/*" -newer "$HELPER" -print -quit | grep -q . && return 0
   return 1
 }
 if needs_helper_rebuild; then
@@ -78,11 +80,9 @@ bash "$ENGINE_DIR/build_engine.sh" 2>&1 | tee "$LOG_DIR/engine_build.log"
 
 echo "== [build] test_w5_engine_runtime =="
 ENGINE_SRCS=()
-for src in "$ENGINE_DIR"/*.cpp; do
-  base="$(basename "$src" .cpp)"
-  [[ "$base" == "main" ]] && continue
+while IFS= read -r src; do
   ENGINE_SRCS+=("$src")
-done
+done < <(find "$ENGINE_DIR" -mindepth 2 -type f -name '*.cpp' ! -path "$ENGINE_DIR/tests/*" ! -path "$ENGINE_DIR/app/main.cpp" | sort)
 g++ -O2 -std=c++17 -Wall -Wextra \
   -I"$ENGINE_DIR" -I"$PLUGIN_DIR/cpp" -I"$ROOT/memory/include" \
   "$ENGINE_DIR/tests/test_w5_engine_runtime.cpp" "${ENGINE_SRCS[@]}" \

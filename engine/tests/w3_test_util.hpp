@@ -3,7 +3,7 @@
 // production ops themselves never synchronize or copy.
 #pragma once
 
-#include "../gpu.hpp"
+#include "../gpu/gpu.hpp"
 
 #include <algorithm>
 #include <cmath>

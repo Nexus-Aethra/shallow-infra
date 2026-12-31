@@ -76,18 +76,17 @@ add_job "$OBJ/mem_legacy_vram_manager.o" g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
 add_job "$OBJ/mem_vram_adapter.o" g++ -O3 -fPIC -std=c++17 -I"$MEM_INC" \
   -c "$WT_ROOT/memory/src/nexusdb_adapter.cpp" -o "$OBJ/mem_vram_adapter.o"
 
-for src in *.cpp; do
-  [[ "$src" == main.cpp ]] && continue
-  name="${src%.cpp}"
+while IFS= read -r src; do
+  name="$(basename "${src%.cpp}")"
   obj="$OBJ/$name.o"
-  if [[ "$src" == "gpu_hip.cpp" ]]; then
+  if [[ "$name" == "gpu_hip" ]]; then
     add_job "$obj" "$HIPCC" -O3 -fPIC -std=c++17 -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   else
     add_job "$obj" g++ -O3 -fPIC -std=c++17 -Wall -Wextra -Wno-unused-parameter \
       -I. -I"$MEM_INC" -I"$KERNEL_INC" -c "$src" -o "$obj"
   fi
   OBJS+=("$obj")
-done
+done < <(find "$ENG_DIR" -mindepth 2 -type f -name '*.cpp' ! -path "$ENG_DIR/tests/*" ! -path "$ENG_DIR/app/main.cpp" | sort)
 si_parallel_run "$JOBS" "$TMP_LOG" CMDS
 g++ -shared -O3 -fopenmp -o "$OUT_DIR/libshallow_infra_engine_core.so" \
   "${OBJS[@]}" "$OBJ/mem_legacy_vram_manager.o" "$OBJ/mem_vram_adapter.o" \
