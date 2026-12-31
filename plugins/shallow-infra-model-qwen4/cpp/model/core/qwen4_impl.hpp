@@ -712,14 +712,33 @@ const std::vector<float> & forward (int token_id) ;
     // / GPU copy events are intentionally NOT snapshotted: they are a rebuildable
     // residency layer and are numerically transparent (CPU fallback equals slot
     // GEMV), so rolling back token state must not invalidate slot bookkeeping.
+    //
+    // On the device-activation GPU path the authoritative GDN/PLE/QSA KV state
+    // lives in the device SessionManager + PageManager and is rolled back by
+    // the W4 tentative COW transaction; only host metadata mutated by forward()
+    // is copied here. The CPU/reference path (or dev_act-disabled debug paths)
+    // keeps the full host-state copy.
     struct TargetSnapshot {
+        bool device_path = false;
+        // Full host copies (only populated when device_path == false).
         std::vector<GdnState> gdn;
         std::vector<QsaState> qsa;
         std::vector<float> ple_hist;
-        std::vector<int> history;
+        // Host metadata mutated by forward() (always populated).
+        struct QsaMeta {
+            uint64_t idx_queries = 0;
+            uint64_t idx_selected_cells_total = 0;
+            uint64_t idx_pools_total = 0;
+            uint64_t idx_pools_available_total = 0;
+            uint64_t idx_dense_fast_queries = 0;
+            uint64_t idx_sparse_select_queries = 0;
+            int64_t w2_kv_pos = -1;
+        };
+        std::vector<QsaMeta> qsa_meta;
+        size_t history_len = 0;
+        size_t res_hist_len = 0;
         std::vector<float> logits;
         int pos = 0;
-        std::vector<std::vector<float>> res_hist;
     };
 
 
@@ -727,6 +746,26 @@ TargetSnapshot snapshot_target () const ;
 
 
 void restore_target (const TargetSnapshot & s) ;
+
+    // Transaction around a target forward that may be rolled back (single-token
+    // verify today; the batch verify path will open one transaction for a whole
+    // candidate block). Owns the host metadata snapshot and the optional W4
+    // SessionManager tentative transaction (device buffers + paged KV COW).
+    struct TargetTxn {
+        TargetSnapshot snap;
+        SessionManager * sessions = nullptr;
+        int sid = -1;
+        bool tx_open = false;
+    };
+
+
+TargetTxn begin_target_txn () ;
+
+
+void commit_target_txn (TargetTxn & t) ;
+
+
+void rollback_target_txn (TargetTxn & t) ;
 
 // One MTP draft step, dispatched to the GPU adapter (when enabled/available)
 // or the CPU reference. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:

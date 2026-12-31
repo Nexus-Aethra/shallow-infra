@@ -32,24 +32,75 @@ static std::string mtp_gpu_mode() {
 
     Qwen4Engine::Impl::TargetSnapshot Qwen4Engine::Impl::snapshot_target() const {
         TargetSnapshot s;
-        s.gdn = gdn_states;
-        s.qsa = qsa_states;
-        s.ple_hist = ple_hist;
-        s.history = history;
+        s.device_path = device_activation_enabled() && runtime_ && chain &&
+                        runtime_->sessions() && runtime_->sessionId() >= 0;
+        if (s.device_path) {
+            s.qsa_meta.resize(qsa_states.size());
+            for (size_t i = 0; i < qsa_states.size(); ++i) {
+                const QsaState & q = qsa_states[i];
+                TargetSnapshot::QsaMeta & m = s.qsa_meta[i];
+                m.idx_queries = q.idx_queries;
+                m.idx_selected_cells_total = q.idx_selected_cells_total;
+                m.idx_pools_total = q.idx_pools_total;
+                m.idx_pools_available_total = q.idx_pools_available_total;
+                m.idx_dense_fast_queries = q.idx_dense_fast_queries;
+                m.idx_sparse_select_queries = q.idx_sparse_select_queries;
+                m.w2_kv_pos = q.w2_kv_pos;
+            }
+        } else {
+            s.gdn = gdn_states;
+            s.qsa = qsa_states;
+            s.ple_hist = ple_hist;
+        }
+        s.history_len = history.size();
+        s.res_hist_len = trunk_res_hist.size();
         s.logits = logits;
         s.pos = pos;
-        s.res_hist = trunk_res_hist;
         return s;
     }
 
     void Qwen4Engine::Impl::restore_target(const TargetSnapshot & s) {
-        gdn_states = s.gdn;
-        qsa_states = s.qsa;
-        ple_hist = s.ple_hist;
-        history = s.history;
+        if (s.device_path) {
+            for (size_t i = 0; i < qsa_states.size() && i < s.qsa_meta.size(); ++i) {
+                QsaState & q = qsa_states[i];
+                const TargetSnapshot::QsaMeta & m = s.qsa_meta[i];
+                q.idx_queries = m.idx_queries;
+                q.idx_selected_cells_total = m.idx_selected_cells_total;
+                q.idx_pools_total = m.idx_pools_total;
+                q.idx_pools_available_total = m.idx_pools_available_total;
+                q.idx_dense_fast_queries = m.idx_dense_fast_queries;
+                q.idx_sparse_select_queries = m.idx_sparse_select_queries;
+                q.w2_kv_pos = m.w2_kv_pos;
+            }
+        } else {
+            gdn_states = s.gdn;
+            qsa_states = s.qsa;
+            ple_hist = s.ple_hist;
+        }
+        history.resize(s.history_len);
+        trunk_res_hist.resize(s.res_hist_len);
         logits = s.logits;
         pos = s.pos;
-        trunk_res_hist = s.res_hist;
+    }
+
+    Qwen4Engine::Impl::TargetTxn Qwen4Engine::Impl::begin_target_txn() {
+        TargetTxn t;
+        t.snap = snapshot_target();
+        t.sessions = runtime_ ? runtime_->sessions() : nullptr;
+        t.sid = runtime_ ? runtime_->sessionId() : -1;
+        t.tx_open = t.sessions && t.sid >= 0 && t.sessions->beginTentative(t.sid);
+        return t;
+    }
+
+    void Qwen4Engine::Impl::commit_target_txn(TargetTxn & t) {
+        if (t.tx_open && t.sessions) t.sessions->commitTentative(t.sid);
+        t.tx_open = false;
+    }
+
+    void Qwen4Engine::Impl::rollback_target_txn(TargetTxn & t) {
+        if (t.tx_open && t.sessions) t.sessions->rollbackTentative(t.sid);
+        t.tx_open = false;
+        restore_target(t.snap);
     }
 
     // CPU reference MTP step (private host QSA cache + CPU experts).  The MTP
@@ -301,17 +352,12 @@ static std::string mtp_gpu_mode() {
             // mismatch rolls that feed back and restores the host target
             // snapshot.  Accepted prefix pages therefore stay canonical and a
             // rejected tail leaves no dirty/COW page behind.
-            std::vector<TargetSnapshot> snaps;
-            snaps.reserve((size_t)D);
             std::vector<int> outs;
             outs.reserve((size_t)D);
             int feed_tok = y0;
             int a = 0;
             for (int j = 1; j <= D; ++j) {
-                snaps.push_back(snapshot_target());
-                SessionManager * sessions = runtime_ ? runtime_->sessions() : nullptr;
-                const int sid = runtime_ ? runtime_->sessionId() : -1;
-                bool tx_open = sessions && sid >= 0 && sessions->beginTentative(sid);
+                TargetTxn txn = begin_target_txn();
 
                 const double t0 = now_ms();
                 const std::vector<float> & lg = forward(feed_tok);
@@ -323,10 +369,9 @@ static std::string mtp_gpu_mode() {
 
                 if (match) {
                     ++a;
-                    if (tx_open) sessions->commitTentative(sid);
+                    commit_target_txn(txn);
                 } else {
-                    if (tx_open) sessions->rollbackTentative(sid);
-                    restore_target(snaps.back());
+                    rollback_target_txn(txn);
                     break;
                 }
                 if (j < D) feed_tok = drafts[(size_t)(j - 1)];
