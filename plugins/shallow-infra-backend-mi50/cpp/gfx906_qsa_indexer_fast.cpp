@@ -14,6 +14,7 @@
 #include "gfx906_qsa_device_common.cuh"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -139,6 +140,156 @@ __global__ void __launch_bounds__(128 * QHG) idx_score_k256_kernel(
                 acc[h][2][1] += qv.z * pv.y;
                 acc[h][3][0] += qv.w * pv.x;
                 acc[h][3][1] += qv.w * pv.y;
+            }
+        }
+        __syncthreads();
+    }
+
+    int wrote = 0;
+    const bool align2 = ((n_pool_stride & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(scores) & 7u) == 0);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int m = m0 + g0 + g;
+        const int np_m = (m < M) ? ((pos0 + m + 1) / kpool) : 0;
+        const int p0 = p_base + p0l;
+        if (p0 + 2 <= np_m && align2) {
+            float sc0 = 0.0f, sc1 = 0.0f;
+#pragma unroll
+            for (int h = 0; h < NH; ++h) {
+                sc0 += fmaxf(acc[h][g][0], 0.0f);
+                sc1 += fmaxf(acc[h][g][1], 0.0f);
+            }
+            *reinterpret_cast<float2 *>(
+                scores + static_cast<size_t>(m) * n_pool_stride + p0) =
+                make_float2(sc0 * scale, sc1 * scale);
+            wrote += 2;
+        } else {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int p = p0 + r;
+                if (p < np_m) {
+                    float sc = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < NH; ++h) sc += fmaxf(acc[h][g][r], 0.0f);
+                    scores[static_cast<size_t>(m) * n_pool_stride + p] = sc * scale;
+                    wrote++;
+                }
+            }
+        }
+    }
+    const int wid = tid >> 6;
+    const float wsum = wave_sum(static_cast<float>(wrote));
+    __shared__ int s_wcnt[2 * QHG];
+    if ((tid & 63) == 0) s_wcnt[wid] = static_cast<int>(wsum);
+    __syncthreads();
+    if (tid == 0 && stats) {
+        int tot = 0;
+#pragma unroll
+        for (int w = 0; w < 2 * QHG; ++w) tot += s_wcnt[w];
+        if (tot > 0)
+            atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]),
+                      static_cast<unsigned long long>(tot));
+    }
+}
+
+// FP16 dot2 variant of the score kernel: same tiling/thread mapping, but
+// q and pool tiles are converted to half2 on the shared-memory store and the
+// inner d loop accumulates d-pairs with v_dot2_f32_f16 (~2x FMA throughput,
+// half the LDS traffic).  Operands are rounded to fp16, so scores are close
+// to but not bit-identical with the F32 path; the F32 path stays available
+// via SI_QSA_IDX_SCORE_F16=0.
+template <int NH, int QHG>
+__global__ void __launch_bounds__(128 * QHG) idx_score_f16_kernel(
+    const float * __restrict__ q, const float * __restrict__ pools,
+    float * __restrict__ scores, int64_t * __restrict__ stats,
+    int M, int pos0, int n_heads, int idx_dim, int kpool,
+    int max_n_pool, int n_pool_stride, float scale) {
+    (void)n_heads;
+    constexpr int BQ = 4 * QHG;
+    constexpr int THREADS = 128 * QHG;
+    constexpr int BN = 256;
+    constexpr int DCH = 16;
+    constexpr int DH = DCH / 2;
+    constexpr int PS = (QHG == 4) ? (BN + 2) : BN;
+    __shared__ __align__(16) __half2 s_kt[DH][PS];
+    __shared__ __align__(16) __half2 s_q[NH][DH][BQ];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int m0 = static_cast<int>(blockIdx.y) * BQ;
+    const int p_base = static_cast<int>(blockIdx.x) * BN;
+    const int pt = tid & 127;
+    const int qh = tid >> 7;
+    const int p0l = pt * 2;
+    const int g0 = qh * 4;
+    float acc[NH][4][2];
+#pragma unroll
+    for (int h = 0; h < NH; ++h)
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+#pragma unroll
+            for (int r = 0; r < 2; ++r) acc[h][g][r] = 0.0f;
+
+    for (int d0 = 0; d0 < idx_dim; d0 += DCH) {
+#pragma unroll
+        for (int k = 0; k < 8 / QHG; ++k) {
+            const int j = tid + k * THREADS;
+            const int pl = j >> 2;
+            const int d4 = (j & 3) << 2;
+            const int pg = p_base + pl;
+            const int d = d0 + d4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (pg < max_n_pool) {
+                if (d + 3 < idx_dim) {
+                    v = *reinterpret_cast<const float4 *>(
+                        pools + static_cast<size_t>(pg) * idx_dim + d);
+                } else if (d < idx_dim) {
+                    const float * src = pools + static_cast<size_t>(pg) * idx_dim + d;
+                    v.x = src[0];
+                    if (d + 1 < idx_dim) v.y = src[1];
+                    if (d + 2 < idx_dim) v.z = src[2];
+                }
+            }
+            s_kt[(d4 >> 1) + 0][pl] = __floats2half2_rn(v.x, v.y);
+            s_kt[(d4 >> 1) + 1][pl] = __floats2half2_rn(v.z, v.w);
+        }
+        if (tid < 64 * QHG) {
+            const int d4 = (tid & 3) << 2;
+            const int g = (tid >> 2) & (BQ - 1);
+            const int h = tid / (4 * BQ);
+            const int m = m0 + g;
+            const int d = d0 + d4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m < M) {
+                if (d + 3 < idx_dim) {
+                    v = *reinterpret_cast<const float4 *>(
+                        q + (static_cast<size_t>(m) * n_heads + h) * idx_dim + d);
+                } else if (d < idx_dim) {
+                    const float * src = q + (static_cast<size_t>(m) * n_heads + h) * idx_dim + d;
+                    v.x = src[0];
+                    if (d + 1 < idx_dim) v.y = src[1];
+                    if (d + 2 < idx_dim) v.z = src[2];
+                }
+            }
+            s_q[h][(d4 >> 1) + 0][g] = __floats2half2_rn(v.x, v.y);
+            s_q[h][(d4 >> 1) + 1][g] = __floats2half2_rn(v.z, v.w);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int dl = 0; dl < DH; ++dl) {
+            __half2 pv[2];
+            __builtin_memcpy(pv, &s_kt[dl][p0l], sizeof(pv));
+#pragma unroll
+            for (int h = 0; h < NH; ++h) {
+                __half2 qv[4];
+                __builtin_memcpy(qv, &s_q[h][dl][g0], sizeof(qv));
+                acc[h][0][0] = __builtin_amdgcn_fdot2(qv[0], pv[0], acc[h][0][0], 0);
+                acc[h][0][1] = __builtin_amdgcn_fdot2(qv[0], pv[1], acc[h][0][1], 0);
+                acc[h][1][0] = __builtin_amdgcn_fdot2(qv[1], pv[0], acc[h][1][0], 0);
+                acc[h][1][1] = __builtin_amdgcn_fdot2(qv[1], pv[1], acc[h][1][1], 0);
+                acc[h][2][0] = __builtin_amdgcn_fdot2(qv[2], pv[0], acc[h][2][0], 0);
+                acc[h][2][1] = __builtin_amdgcn_fdot2(qv[2], pv[1], acc[h][2][1], 0);
+                acc[h][3][0] = __builtin_amdgcn_fdot2(qv[3], pv[0], acc[h][3][0], 0);
+                acc[h][3][1] = __builtin_amdgcn_fdot2(qv[3], pv[1], acc[h][3][1], 0);
             }
         }
         __syncthreads();
@@ -589,13 +740,23 @@ int si_gfx906_qsa_idx_score_k256_launch(
         if (!e || !e[0]) return 1;
         return std::atoi(e) != 0 ? 1 : 0;
     }();
+    static const int score_f16_env = [] {
+        const char * e = std::getenv("SI_QSA_IDX_SCORE_F16");
+        if (!e || !e[0]) return 1;
+        return std::atoi(e) != 0 ? 1 : 0;
+    }();
     // BQ16/512-thread wins once the pool grid is large enough to fill both
     // blocks per CU (~>= 8K pools); smaller contexts keep the 256-thread path.
     if (score512_env && M >= 16 && max_n_pool >= 8192) {
         dim3 grid((max_n_pool + 255) / 256, (M + 15) / 16);
-        idx_score_k256_kernel<4, 4><<<grid, 512, 0, s>>>(
-            q, pools, scores, stats, M, pos0, n_heads, idx_dim, kpool,
-            max_n_pool, n_pool_stride, scale);
+        if (score_f16_env)
+            idx_score_f16_kernel<4, 4><<<grid, 512, 0, s>>>(
+                q, pools, scores, stats, M, pos0, n_heads, idx_dim, kpool,
+                max_n_pool, n_pool_stride, scale);
+        else
+            idx_score_k256_kernel<4, 4><<<grid, 512, 0, s>>>(
+                q, pools, scores, stats, M, pos0, n_heads, idx_dim, kpool,
+                max_n_pool, n_pool_stride, scale);
     } else {
         dim3 grid((max_n_pool + 255) / 256, (M + 7) / 8);
         idx_score_k256_kernel<4, 2><<<grid, 256, 0, s>>>(
