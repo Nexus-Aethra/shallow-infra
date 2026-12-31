@@ -246,8 +246,9 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
             const int v = std::atoi(e);
             return (v == 0 || v == 1 || v == 2) ? v : -1;
         }();
-        const int q8_sdot =
-            (q8_sdot_env >= 0) ? q8_sdot_env : ((m >= 128) ? 2 : 0);
+        // Default stays off (opt-in via SI_PREFILL_Q8_SDOT=2) until the
+        // two-level accuracy gate is validated on full-model A/B.
+        const int q8_sdot = (q8_sdot_env >= 0) ? q8_sdot_env : 0;
         if (dot_mode != 0) {
             int rc;
             if (dot_mode == 2)

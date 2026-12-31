@@ -7,9 +7,9 @@
 // converted to fp32 once per block.  Activations are quantized per (token,
 // 32-column block):
 //   s1 = maxabs/127, q_hi = round(x/s1) in [-127,127], r = x - s1*q_hi,
-//   q_lo = round(r * 128/s1) in [-64,64]
-// so x ~= s1*(q_hi + q_lo/128).  The 32-wide int8 dots use 8 sdot4 each; per
-// block the sums fold as (sh*128 + sl) and scale once by d_row * s1/128 into
+//   q_lo = round(r * 254/s1) in [-127,127]
+// so x ~= s1*(q_hi + q_lo/254).  The 32-wide int8 dots use 8 sdot4 each; per
+// block the sums fold as (sh*254 + sl) and scale once by d_row * s1/254 into
 // FP32 accumulators.  Quantization uses 4 threads per token (8 columns each,
 // two width-4 shuffles for maxabs) and IEEE float magic rounding (adding
 // 1.5*2^23 leaves the signed integer in the low byte), so each element costs
@@ -104,7 +104,7 @@ __device__ __forceinline__ void sdot_quant_8(
                                 pack_round_bytes(rh4, rh5, rh6, rh7));
     __builtin_memcpy(&ahi[t * stride + kl], &ph, 8);
     if constexpr (TwoLevel) {
-        const float inv2 = 128.0f * inv1;
+        const float inv2 = 254.0f * inv1;
         const float ns1 = -s1;
         float rl0 = fmaf(fmaf(ns1, rh0 - kMagic, v0.x), inv2, kMagic);
         float rl1 = fmaf(fmaf(ns1, rh1 - kMagic, v0.y), inv2, kMagic);
@@ -117,7 +117,7 @@ __device__ __forceinline__ void sdot_quant_8(
         const uint2 pl = make_uint2(pack_round_bytes(rl0, rl1, rl2, rl3),
                                     pack_round_bytes(rl4, rl5, rl6, rl7));
         __builtin_memcpy(&alo[t * stride + kl], &pl, 8);
-        s1h[t] = s1 * (1.0f / 128.0f);
+        s1h[t] = s1 * (1.0f / 254.0f);
     } else {
         s1h[t] = s1;
     }
@@ -161,7 +161,7 @@ __global__ void prefill_q8_sdot_quant_kernel(
                                 pack_round_bytes(rh4, rh5, rh6, rh7));
     __builtin_memcpy(qhi + xoff, &ph, 8);
     if constexpr (TwoLevel) {
-        const float inv2 = 128.0f * inv1;
+        const float inv2 = 254.0f * inv1;
         const float ns1 = -s1;
         float rl0 = fmaf(fmaf(ns1, rh0 - kMagic, v0.x), inv2, kMagic);
         float rl1 = fmaf(fmaf(ns1, rh1 - kMagic, v0.y), inv2, kMagic);
@@ -175,7 +175,7 @@ __global__ void prefill_q8_sdot_quant_kernel(
                                     pack_round_bytes(rl4, rl5, rl6, rl7));
         __builtin_memcpy(qlo + xoff, &pl, 8);
         if (c == 0)
-            s1h[static_cast<size_t>(t) * nb + b] = s1 * (1.0f / 128.0f);
+            s1h[static_cast<size_t>(t) * nb + b] = s1 * (1.0f / 254.0f);
     } else {
         if (c == 0) s1h[static_cast<size_t>(t) * nb + b] = s1;
     }
@@ -340,7 +340,7 @@ __device__ __forceinline__ void sdot_compute(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int32_t comb = sh[i][j];
-            if constexpr (TwoLevel) comb = comb * 128 + sl[i][j];
+            if constexpr (TwoLevel) comb = comb * 254 + sl[i][j];
             acc[i][j] = fmaf(d[j] * s1[i], static_cast<float>(comb), acc[i][j]);
         }
     }
@@ -409,30 +409,41 @@ __global__ __launch_bounds__(kThreads) void prefill_q8_sdot_kernel(
         __syncthreads();
         int buf = 0;
         for (int k0 = k_start; k0 < k_end; k0 += kBK) {
-            sdot_compute<TwoLevel>(
-                acc, &s_ahi[buf * kABuf], &s_alo[buf * kABuf],
-                &s_s1h[buf * kBM], &s_bs[buf * kBBuf],
-                &s_bd[buf * kBN], c_tx, c_ty);
             const int kn = k0 + kBK;
-            if (kn < k_end) {
-                const int nb = buf ^ 1;
-                if constexpr (PreQuant) {
+            const bool more = (kn < k_end);
+            if constexpr (PreQuant) {
+                if (more)
                     sdot_stage_load_pre(wb, row_bytes, qhi, qlo, qs1, rows, m,
                                         cols, row0, tok0, kn, tid, regs);
+                sdot_compute<TwoLevel>(
+                    acc, &s_ahi[buf * kABuf], &s_alo[buf * kABuf],
+                    &s_s1h[buf * kBM], &s_bs[buf * kBBuf],
+                    &s_bd[buf * kBN], c_tx, c_ty);
+                if (more) {
+                    const int nb = buf ^ 1;
                     sdot_stage_store_pre<TwoLevel>(
                         &s_ahi[nb * kABuf], &s_alo[nb * kABuf],
                         &s_s1h[nb * kBM], &s_bs[nb * kBBuf],
                         &s_bd[nb * kBN], tid, regs);
-                } else {
+                    __syncthreads();
+                    buf = nb;
+                }
+            } else {
+                sdot_compute<TwoLevel>(
+                    acc, &s_ahi[buf * kABuf], &s_alo[buf * kABuf],
+                    &s_s1h[buf * kBM], &s_bs[buf * kBBuf],
+                    &s_bd[buf * kBN], c_tx, c_ty);
+                if (more) {
+                    const int nb = buf ^ 1;
                     sdot_stage_load_onfly(wb, row_bytes, x, rows, m, cols,
                                           row0, tok0, kn, tid, regs);
                     sdot_stage_store_onfly<TwoLevel>(
                         &s_ahi[nb * kABuf], &s_alo[nb * kABuf],
                         &s_s1h[nb * kBM], &s_bs[nb * kBBuf],
                         &s_bd[nb * kBN], tid, regs);
+                    __syncthreads();
+                    buf = nb;
                 }
-                __syncthreads();
-                buf = nb;
             }
         }
     }
