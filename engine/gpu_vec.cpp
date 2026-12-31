@@ -183,6 +183,34 @@ bool gpu_prefill_expand_hc_f32(GpuHandle * h, const float * emb, float * res,
 }
 
 
+
+bool gpu_prefill_shared_gate_up_f32(GpuHandle * h, const float * x,
+                                    const void * gate_w, const void * up_w,
+                                    float * hidden_ff, float * ws,
+                                    size_t ws_floats, int hidden, int ff, int m) {
+    if (!h || !x || !gate_w || !up_w || !hidden_ff || hidden <= 0 || ff <= 0 ||
+        m <= 0 || (hidden & 31) != 0 || (ff & 31) != 0)
+        return false;
+    const size_t row_bytes = static_cast<size_t>(hidden / 32) * 34;
+    return ok(si_hip_gfx906_prefill_shared_gate_up_f32(
+        gpu_compute_stream(h), x, gate_w, up_w, hidden_ff, ws, ws_floats,
+        hidden, ff, m, row_bytes));
+}
+
+bool gpu_prefill_shared_down_f32(GpuHandle * h, const void * down_w,
+                                 const float * hidden_ff, float * out,
+                                 float * ws, size_t ws_floats, int hidden,
+                                 int ff, int m) {
+    if (!h || !down_w || !hidden_ff || !out || hidden <= 0 || ff <= 0 ||
+        m <= 0 || (ff & 31) != 0)
+        return false;
+    const size_t row_bytes = static_cast<size_t>(ff / 32) * 34;
+    return ok(si_hip_gfx906_prefill_shared_down_f32(
+        gpu_compute_stream(h), down_w, hidden_ff, out, ws, ws_floats, hidden,
+        ff, m, row_bytes));
+}
+
+
 bool gpu_prefill_gemm_q8(GpuHandle * h, const void * w_dev, const float * x,
                          float * y, float * ws, size_t ws_floats,
                          int rows, int cols, int m) {

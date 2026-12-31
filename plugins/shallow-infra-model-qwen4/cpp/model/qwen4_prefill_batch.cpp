@@ -13,7 +13,6 @@ namespace {
 extern "C" int si_hip_gfx906_device_meminfo(size_t * free_bytes, size_t * total_bytes);
 }  // namespace
 using namespace pfutil;
-
 bool Qwen4Engine::Impl::ensure_prefill_prob_state() {
     if (!prefill_prob_state.empty()) return true;
     if (!gpu || cfg.n_layer <= 0 || cfg.n_experts <= 0) return false;
@@ -764,11 +763,10 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             const float * gate_inp = static_cast<const float *>(
                 chain->constant(L.moe.shexp_gate_inp, (size_t)hidden * 4));
             if (!gate_inp ||
-                !gemm_q8(L.moe.gate_shexp, b_cur, b_sh_g, m) ||
-                !gemm_q8(L.moe.up_shexp, b_cur, b_sh_u, m) ||
-                !gpu_swiglu_f32(gpu, b_sh_g, b_sh_u, b_sh_h, m * ff) ||
-                !gemm_q8(L.moe.down_shexp, b_sh_h, b_sh_d, m) ||
-                !gpu_moe_shared_gate_f32(gpu, b_cur, gate_inp, b_sh_sg, m, hidden))
+                !prefill_shared_expert(gpu, L.moe.gate_shexp, L.moe.up_shexp,
+                    L.moe.down_shexp, gate_inp, b_cur, b_sh_g, b_sh_u, b_sh_h,
+                    b_sh_d, b_sh_sg, b_gemm_ws, ws_cap_floats, hidden, ff, m,
+                    gemm_q8, [&](const Tensor * t) { return device_tensor(*t); }))
                 throw std::runtime_error("prefill batch shared expert failed");
             p_sh.end();
             if (moe_batch_windows) moe_batch.begin_layer();

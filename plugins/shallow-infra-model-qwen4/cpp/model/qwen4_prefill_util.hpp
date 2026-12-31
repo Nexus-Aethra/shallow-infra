@@ -282,5 +282,36 @@ inline void debug_rows(GpuHandle * gpu, const char * stage, int il, int position
                    base + (size_t)i * (size_t)stride, (size_t)stride);
 }
 
+// Shared expert for one prefill chunk.  Fused Q8_0 path (gate/up+SwiGLU one
+// call, occupancy-tuned split-K) with SI_PREFILL_SHARED_FUSED=0 fallback to
+// the separate generic GEMM + SwiGLU sequence.
+template <typename GemmFn, typename DevFn>
+inline bool prefill_shared_expert(GpuHandle * gpu, const Tensor * gate_w,
+                                  const Tensor * up_w, const Tensor * down_w,
+                                  const float * gate_inp, const float * x,
+                                  float * g_tmp, float * u_tmp, float * h_tmp,
+                                  float * d_tmp, float * sg_tmp, float * ws,
+                                  size_t ws_floats, int hidden, int ff, int m,
+                                  GemmFn && gemm, DevFn && dev) {
+    static const bool fused = [] {
+        const char * e = std::getenv("SI_PREFILL_SHARED_FUSED");
+        return !(e && e[0] == '0');
+    }();
+    if (fused) {
+        if (gpu_prefill_shared_gate_up_f32(gpu, x, dev(gate_w), dev(up_w),
+                                           h_tmp, ws, ws_floats, hidden, ff,
+                                           m) &&
+            gpu_prefill_shared_down_f32(gpu, dev(down_w), h_tmp, d_tmp, ws,
+                                        ws_floats, hidden, ff, m) &&
+            gpu_moe_shared_gate_f32(gpu, x, gate_inp, sg_tmp, m, hidden))
+            return true;
+    }
+    if (!gemm(gate_w, x, g_tmp, m) || !gemm(up_w, x, u_tmp, m) ||
+        !gpu_swiglu_f32(gpu, g_tmp, u_tmp, h_tmp, m * ff) ||
+        !gemm(down_w, h_tmp, d_tmp, m))
+        return false;
+    return gpu_moe_shared_gate_f32(gpu, x, gate_inp, sg_tmp, m, hidden);
+}
+
 }  // namespace pfutil
 }  // namespace si
