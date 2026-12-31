@@ -64,6 +64,16 @@ int si_hip_gfx906_prefill_prob_mean_update_f32(
 int si_hip_gfx906_prefill_expand_hc_f32(
     void * stream, const float * emb, float * res, int m, int hidden, int hc);
 
+// Fused Q8_0 shared-expert prefill kernels (gate/up+SwiGLU and down).
+int si_hip_gfx906_prefill_shared_gate_up_f32(
+    void * stream, const float * x, const void * gate_w, const void * up_w,
+    float * hidden_ff, float * ws, size_t ws_floats,
+    int hidden, int ff, int m, size_t row_bytes);
+
+int si_hip_gfx906_prefill_shared_down_f32(
+    void * stream, const void * down_w, const float * hidden_ff, float * out,
+    float * ws, size_t ws_floats, int hidden, int ff, int m, size_t row_bytes);
+
 #ifdef __cplusplus
 }
 int si_hip_gfx906_event_elapsed_ms(void * start_ev, void * end_ev, float * ms_out);

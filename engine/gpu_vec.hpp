@@ -123,6 +123,14 @@ bool gpu_hc_mix_f32(GpuHandle * h,
 // Batch-prefill Q8_0 weight-reuse GEMM (m > 1).  Optional caller workspace ws
 // enables deterministic split-K on narrow-row shapes without extra host sync.
 // Falls back or returns false cleanly on unsupported shape/type.
+bool gpu_prefill_shared_gate_up_f32(GpuHandle * h, const float * x,
+                                    const void * gate_w, const void * up_w,
+                                    float * hidden_ff, float * ws,
+                                    size_t ws_floats, int hidden, int ff, int m);
+bool gpu_prefill_shared_down_f32(GpuHandle * h, const void * down_w,
+                                 const float * hidden_ff, float * out,
+                                 float * ws, size_t ws_floats, int hidden,
+                                 int ff, int m);
 bool gpu_prefill_gemm_q8(GpuHandle * h, const void * w_dev, const float * x,
                          float * y, float * ws, size_t ws_floats,
                          int rows, int cols, int m);
