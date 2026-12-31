@@ -23,6 +23,9 @@
 #include "gfx906_moe_grouped_helpers.h"
 #include "gfx906_moe_grouped_v4.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdlib>
@@ -728,6 +731,33 @@ inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
         a.slot_stride_down, rb_d);
 }
 
+inline bool v4q_down2_layer_active(const SiGfxMoeGroupedArgs & a) {
+    // Optional per-layer mask for down 2-stage: comma-separated layer list
+    // ("0,2,4") or an integer/hex bitmask ("0x55"); unset/empty selects all
+    // layers.  Unknown layer (-1) falls back to the unmasked behavior.
+    const char * e = getenv("SI_MOE_V4Q_DOWN2_MASK");
+    if (!e || !e[0]) return true;
+    if (a.layer < 0) return true;
+    if (strchr(e, ',') != nullptr) {
+        const char * p = e;
+        while (*p) {
+            while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+            if (!*p) break;
+            char * end = nullptr;
+            const long v = strtol(p, &end, 0);
+            if (end == p) return true;
+            if (v == static_cast<long>(a.layer)) return true;
+            p = end;
+            while (*p && *p != ',') ++p;
+        }
+        return false;
+    }
+    char * end = nullptr;
+    const unsigned long long mask = strtoull(e, &end, 0);
+    if (end == e) return true;
+    return a.layer < 64 && ((mask >> a.layer) & 1ULL) != 0ULL;
+}
+
 template <int KindGu, int KindDown>
 inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                                size_t rb_gu, size_t rb_d, float * assign_out) {
@@ -751,31 +781,51 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
         const int tgu = v4q_env_int("SI_MOE_V4Q_T_GU", avg16 ? 16 : 8);
         // Down T16 lowers occupancy (VPR 82->90 drops 3->2 waves/SIMD); keep T8.
         const int tdn = v4q_env_int("SI_MOE_V4Q_T_DN", 8);
-        // Down 2-stage is opt-in only (SI_MOE_V4Q_DOWN2=1 all / q only Q5_K);
-        // default keeps 3-stage to preserve long-context accuracy budget.
+        // Down 2-stage is enabled by default for chunk>=128 (SI_MOE_V4Q_DOWN2=0
+        // disables; "q" limits it to Q5_K); SI_MOE_V4Q_DOWN2_MASK selects layers.
         const char * d2e = getenv("SI_MOE_V4Q_DOWN2");
-        const bool use_d2 = d2e && (d2e[0] == '1' || (d2e[0] == 'q' && KindDown == 2));
+        const bool d2_req = !(d2e && d2e[0] == '0') &&
+            (!d2e || !d2e[0] || d2e[0] == '1' ||
+             (d2e[0] == 'q' && KindDown == 2));
         static const int chunk_env = []() -> int {
             const char * e = getenv("SI_PREFILL_CHUNK_TOKENS");
             return (e && e[0]) ? atoi(e) : 0;
         }();
+        // Down2 follows the default GU2 activation gate so short chunk32 paths
+        // keep the 3-stage + 3-stage kernels bit-for-bit.
+        const bool d2_gate = (chunk_env >= 128) ? (a.n_tokens >= 16)
+                                                : (a.n_tokens >= 128);
+        const bool use_d2 = d2_req && d2_gate && v4q_down2_layer_active(a);
         const char * g2e = getenv("SI_MOE_V4Q_GU2");
+        // GU2 is on for chunk>=128 (including tiny tail windows) and only for
+        // n_tokens>=128 on short chunk paths, so chunk32 stays 3-stage+3-stage.
+        const bool gu_gate = (chunk_env >= 128) ? true : (a.n_tokens >= 128);
         bool use_gu2;
         if (g2e && g2e[0] == '0') use_gu2 = false;
-        else if (g2e && g2e[0] == '1') use_gu2 = true;
-        else if (chunk_env >= 128) use_gu2 = (a.n_tokens >= 16);
-        else use_gu2 = (a.n_tokens >= 128);
-        // GU2 and down2 are mutually exclusive by default; explicit GU2=1 wins.
-        if (use_d2 && !(g2e && g2e[0] == '1')) use_gu2 = false;
+        else if (g2e && g2e[0] == '1') use_gu2 = gu_gate;
+        else use_gu2 = gu_gate;
+        // Explicit DOWN2=1 now combines with GU2 (instead of forcing GU2 off);
+        // GU2=0 still selects the GU-3-stage + down2 path.
         if (use_gu2 && tdn >= 8) {
             // Down T16 halves weight/staging amortization; MB3 keeps 3 waves/SIMD
             // (Q5_K VPR 84 with 2 spills, Q6_K 73) for both down kinds.
-            if (tgu >= 16)
-                launch_v4q_t<KindGu, KindDown, 16, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
-            else if (tgu >= 8)
-                launch_v4q_t<KindGu, KindDown, 8, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
-            else
-                launch_v4q_t<KindGu, KindDown, 4, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+            // Optional 2-stage down (SI_MOE_V4Q_DOWN2) pairs with GU2.
+            if (tgu >= 16) {
+                if (use_d2)
+                    launch_v4q_t<KindGu, KindDown, 16, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                else
+                    launch_v4q_t<KindGu, KindDown, 16, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+            } else if (tgu >= 8) {
+                if (use_d2)
+                    launch_v4q_t<KindGu, KindDown, 8, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                else
+                    launch_v4q_t<KindGu, KindDown, 8, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+            } else {
+                if (use_d2)
+                    launch_v4q_t<KindGu, KindDown, 4, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                else
+                    launch_v4q_t<KindGu, KindDown, 4, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+            }
         } else if (tgu >= 16) {
             if (use_d2)
                 launch_v4q_t<KindGu, KindDown, 16, 8, 2>(stream, a, rb_gu, rb_d, assign_out);

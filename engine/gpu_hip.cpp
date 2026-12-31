@@ -729,6 +729,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     a.slot_stride_down = args.slot_stride_down;
     a.x = args.x;
     a.out = args.out;
+    a.layer = args.layer;
 
     const size_t h_bytes = static_cast<size_t>(args.ff) * sizeof(float);
     const size_t need = static_cast<size_t>(args.n_tokens) * args.top_k * h_bytes;

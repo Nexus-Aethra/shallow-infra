@@ -113,6 +113,7 @@ void ExpertCache::buildMoeArgs(int layer, int n_tokens, const float * x_dev,
     const LayerPool * p = pool(layer);
     if (!p) throw std::invalid_argument("ExpertCache: unknown layer " + std::to_string(layer));
     out = GpuMoeGroupedArgs{};
+    out.layer = layer;
     out.gate_slots = p->gate_dev;
     out.up_slots = p->up_dev;
     out.down_slots = p->down_dev;
