@@ -20,8 +20,13 @@
 // on the fly (and reuse the same code for small-row shapes where the extra
 // launch would not pay off).
 //
-// LDS is double buffered (2x ~5 KiB) so only one __syncthreads is needed per
-// K block.  Split-K is deterministic into caller workspace with a fixed-order
+// LDS is double buffered so only one __syncthreads is needed per K block.
+// For long-K large-row shapes (reff=1, cols>=1024, rows>=8192, m aligned)
+// a BM=64 / 256-thread variant is used: token tiles halve, halving weight
+// re-reads while keeping the same 512 resident threads/CU.  The prequant
+// scale layout is block-major [kblock][token] for coalesced staging reads;
+// per-block int sums fold with a single v_mad_i32_i24 (254*sh + sl).
+// Split-K is deterministic into caller workspace with a fixed-order
 // vectorised reduce kernel (no atomics, no memset) and the same split rule as
 // the FP32 tile kernel.  All shapes/masks are runtime parameters; 34 B Q8_0
 // blocks are read via __builtin_memcpy.
@@ -132,7 +137,8 @@ __device__ __forceinline__ void sdot_quant_8(
 template <bool TwoLevel>
 __global__ void prefill_q8_sdot_quant_kernel(
     const float * __restrict__ x, uint8_t * __restrict__ qhi,
-    uint8_t * __restrict__ qlo, float * __restrict__ s1h, int cols, int nb) {
+    uint8_t * __restrict__ qlo, float * __restrict__ s1h, int cols, int nb,
+    int m) {
     const int tid = static_cast<int>(threadIdx.x);
     const int t = static_cast<int>(blockIdx.y);
     const int b = static_cast<int>(blockIdx.x) * 32 + (tid >> 2);
@@ -155,7 +161,7 @@ __global__ void prefill_q8_sdot_quant_kernel(
     sdot_quant_values<TwoLevel>(v0, v1, mx, ph, pl, sscale);
     __builtin_memcpy(qhi + xoff, &ph, 8);
     if constexpr (TwoLevel) __builtin_memcpy(qlo + xoff, &pl, 8);
-    if (c == 0) s1h[static_cast<size_t>(t) * nb + b] = sscale;
+    if (c == 0) s1h[static_cast<size_t>(b) * m + t] = sscale;
 }
 
 struct SdotStage {
@@ -179,13 +185,17 @@ __device__ __forceinline__ void sdot_stage_load_onfly(
     __builtin_memcpy(&v1, xp + 4, 16);
     s.a0[0] = v0;
     s.a0[1] = v1;
-    const int rl = tid >> 1;
-    const int half = tid & 1;
-    const int r = min(row0 + rl, rows - 1);
-    const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes +
-                          static_cast<size_t>(k0 >> 5) * 34;
-    __builtin_memcpy(&s.hb, blk, 2);
-    __builtin_memcpy(&s.w, blk + 2 + half * 16, 16);
+    s.hb = 0;
+    s.w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < 128) {
+        const int rl = tid >> 1;
+        const int half = tid & 1;
+        const int r = min(row0 + rl, rows - 1);
+        const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes +
+                              static_cast<size_t>(k0 >> 5) * 34;
+        __builtin_memcpy(&s.hb, blk, 2);
+        __builtin_memcpy(&s.w, blk + 2 + half * 16, 16);
+    }
 }
 
 __device__ __forceinline__ void sdot_stage_load_pre(
@@ -202,14 +212,18 @@ __device__ __forceinline__ void sdot_stage_load_pre(
     __builtin_memcpy(&l, qlo + xoff, 8);
     s.a0[0] = make_float4(__uint_as_float(h.x), __uint_as_float(h.y),
                           __uint_as_float(l.x), __uint_as_float(l.y));
-    s.a0[1].x = qs1[static_cast<size_t>(gt) * (cols >> 5) + (k0 >> 5)];
-    const int rl = tid >> 1;
-    const int half = tid & 1;
-    const int r = min(row0 + rl, rows - 1);
-    const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes +
-                          static_cast<size_t>(k0 >> 5) * 34;
-    __builtin_memcpy(&s.hb, blk, 2);
-    __builtin_memcpy(&s.w, blk + 2 + half * 16, 16);
+    s.a0[1].x = qs1[static_cast<size_t>(k0 >> 5) * m + gt];
+    s.hb = 0;
+    s.w = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < 128) {
+        const int rl = tid >> 1;
+        const int half = tid & 1;
+        const int r = min(row0 + rl, rows - 1);
+        const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes +
+                              static_cast<size_t>(k0 >> 5) * 34;
+        __builtin_memcpy(&s.hb, blk, 2);
+        __builtin_memcpy(&s.w, blk + 2 + half * 16, 16);
+    }
 }
 
 template <bool TwoLevel>
@@ -220,16 +234,18 @@ __device__ __forceinline__ void sdot_stage_store_onfly(
     const int t = tid >> 2;
     const int kl = (tid & 3) * 8;
     sdot_quant_8<TwoLevel>(s.a0[0], s.a0[1], t, kl, ahi, alo, s1h, kAS);
-    const int rl = tid >> 1;
-    const int half = tid & 1;
-    const uint2 w0 = make_uint2(__float_as_uint(s.w.x),
-                                __float_as_uint(s.w.y));
-    const uint2 w1 = make_uint2(__float_as_uint(s.w.z),
-                                __float_as_uint(s.w.w));
-    uint8_t * brow = bs + rl * kBS + half * 16;
-    __builtin_memcpy(brow + 0, &w0, 8);
-    __builtin_memcpy(brow + 8, &w1, 8);
-    bd[rl] = q8_scale_bits(s.hb);
+    if (tid < 128) {
+        const int rl = tid >> 1;
+        const int half = tid & 1;
+        const uint2 w0 = make_uint2(__float_as_uint(s.w.x),
+                                    __float_as_uint(s.w.y));
+        const uint2 w1 = make_uint2(__float_as_uint(s.w.z),
+                                    __float_as_uint(s.w.w));
+        uint8_t * brow = bs + rl * kBS + half * 16;
+        __builtin_memcpy(brow + 0, &w0, 8);
+        __builtin_memcpy(brow + 8, &w1, 8);
+        bd[rl] = q8_scale_bits(s.hb);
+    }
 }
 
 template <bool TwoLevel>
@@ -248,25 +264,27 @@ __device__ __forceinline__ void sdot_stage_store_pre(
         __builtin_memcpy(&alo[t * kAS + kl], &l, 8);
     }
     s1h[t] = s.a0[1].x;
-    const int rl = tid >> 1;
-    const int half = tid & 1;
-    const uint2 w0 = make_uint2(__float_as_uint(s.w.x),
-                                __float_as_uint(s.w.y));
-    const uint2 w1 = make_uint2(__float_as_uint(s.w.z),
-                                __float_as_uint(s.w.w));
-    uint8_t * brow = bs + rl * kBS + half * 16;
-    __builtin_memcpy(brow + 0, &w0, 8);
-    __builtin_memcpy(brow + 8, &w1, 8);
-    bd[rl] = q8_scale_bits(s.hb);
+    if (tid < 128) {
+        const int rl = tid >> 1;
+        const int half = tid & 1;
+        const uint2 w0 = make_uint2(__float_as_uint(s.w.x),
+                                    __float_as_uint(s.w.y));
+        const uint2 w1 = make_uint2(__float_as_uint(s.w.z),
+                                    __float_as_uint(s.w.w));
+        uint8_t * brow = bs + rl * kBS + half * 16;
+        __builtin_memcpy(brow + 0, &w0, 8);
+        __builtin_memcpy(brow + 8, &w1, 8);
+        bd[rl] = q8_scale_bits(s.hb);
+    }
 }
 
-template <bool TwoLevel>
+template <bool TwoLevel, int TY_>
 __device__ __forceinline__ void sdot_compute(
     float acc[4][4], const uint8_t * __restrict__ ahi,
     const uint8_t * __restrict__ alo, const float * __restrict__ s1h,
     const uint8_t * __restrict__ bs, const float * __restrict__ bd,
     int c_tx, int c_ty) {
-    const int tok[4] = {c_ty, c_ty + 8, c_ty + 16, c_ty + 24};
+    const int tok[4] = {4 * c_ty, 4 * c_ty + 1, 4 * c_ty + 2, 4 * c_ty + 3};
     const int row[4] = {c_tx, c_tx + 16, c_tx + 32, c_tx + 48};
     int32_t sh[4][4];
     int32_t sl[4][4];
@@ -317,18 +335,23 @@ __device__ __forceinline__ void sdot_compute(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int32_t comb = sh[i][j];
-            if constexpr (TwoLevel) comb = comb * 254 + sl[i][j];
+            if constexpr (TwoLevel) {
+                const int32_t k254 = 254;
+                asm("v_mad_i32_i24 %0, %1, %2, %3"
+                    : "=v"(comb) : "v"(comb), "s"(k254), "v"(sl[i][j]));
+            }
             acc[i][j] = fmaf(d[j] * s1[i], static_cast<float>(comb), acc[i][j]);
         }
     }
 }
 
+template <int TY_>
 __device__ __forceinline__ void sdot_store_out(
     const float acc[4][4], float * __restrict__ dst, int rows, int m,
     int row0, int tok0, bool full_row, bool full_tok, int c_tx, int c_ty) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int gt = tok0 + c_ty + i * kTY;
+        const int gt = tok0 + c_ty * 4 + i;
         if (!full_tok && gt >= m) continue;
         float * rowp = dst + static_cast<size_t>(gt) * rows + row0 + c_tx;
         #pragma unroll
@@ -339,28 +362,30 @@ __device__ __forceinline__ void sdot_store_out(
     }
 }
 
-template <bool TwoLevel, bool PreQuant>
-__global__ __launch_bounds__(kThreads) void prefill_q8_sdot_kernel(
+template <bool TwoLevel, bool PreQuant, int BM_>
+__global__ __launch_bounds__(BM_ == 64 ? 256 : 128) void prefill_q8_sdot_kernel(
     const uint8_t * __restrict__ wb, size_t row_bytes,
     const float * __restrict__ x, float * __restrict__ y,
     float * __restrict__ ws, const uint8_t * __restrict__ qhi,
     const uint8_t * __restrict__ qlo, const float * __restrict__ qs1,
     int rows, int cols, int m, int k_per_split, int n_split) {
-    constexpr int kLoSize = TwoLevel ? 2 * kABuf : 1;
-    __shared__ __align__(16) uint8_t s_ahi[2 * kABuf];
+    constexpr int TY_ = BM_ / 4;
+    constexpr int kABufB = BM_ * kAS;
+    constexpr int kLoSize = TwoLevel ? 2 * kABufB : 1;
+    __shared__ __align__(16) uint8_t s_ahi[2 * kABufB];
     __shared__ __align__(16) uint8_t s_alo[kLoSize];
-    __shared__ __align__(16) float s_s1h[2 * kBM];
+    __shared__ __align__(16) float s_s1h[2 * BM_];
     __shared__ __align__(16) uint8_t s_bs[2 * kBBuf];
     __shared__ __align__(16) float s_bd[2 * kBN];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int split = static_cast<int>(blockIdx.y);
     const int row0 = static_cast<int>(blockIdx.x) * kBN;
-    const int tok0 = static_cast<int>(blockIdx.z) * kBM;
+    const int tok0 = static_cast<int>(blockIdx.z) * BM_;
     const int k_start = split * k_per_split;
     const int k_end = min(cols, k_start + k_per_split);
     const bool full_row = (row0 + kBN <= rows);
-    const bool full_tok = (tok0 + kBM <= m);
+    const bool full_tok = (tok0 + BM_ <= m);
 
     float acc[4][4];
     #pragma unroll
@@ -392,31 +417,31 @@ __global__ __launch_bounds__(kThreads) void prefill_q8_sdot_kernel(
                 if (more)
                     sdot_stage_load_pre(wb, row_bytes, qhi, qlo, qs1, rows, m,
                                         cols, row0, tok0, kn, tid, regs);
-                sdot_compute<TwoLevel>(
-                    acc, &s_ahi[buf * kABuf], &s_alo[buf * kABuf],
-                    &s_s1h[buf * kBM], &s_bs[buf * kBBuf],
+                sdot_compute<TwoLevel, TY_>(
+                    acc, &s_ahi[buf * kABufB], &s_alo[buf * kABufB],
+                    &s_s1h[buf * BM_], &s_bs[buf * kBBuf],
                     &s_bd[buf * kBN], c_tx, c_ty);
                 if (more) {
                     const int nb = buf ^ 1;
                     sdot_stage_store_pre<TwoLevel>(
-                        &s_ahi[nb * kABuf], &s_alo[nb * kABuf],
-                        &s_s1h[nb * kBM], &s_bs[nb * kBBuf],
+                        &s_ahi[nb * kABufB], &s_alo[nb * kABufB],
+                        &s_s1h[nb * BM_], &s_bs[nb * kBBuf],
                         &s_bd[nb * kBN], tid, regs);
                     __syncthreads();
                     buf = nb;
                 }
             } else {
-                sdot_compute<TwoLevel>(
-                    acc, &s_ahi[buf * kABuf], &s_alo[buf * kABuf],
-                    &s_s1h[buf * kBM], &s_bs[buf * kBBuf],
+                sdot_compute<TwoLevel, TY_>(
+                    acc, &s_ahi[buf * kABufB], &s_alo[buf * kABufB],
+                    &s_s1h[buf * BM_], &s_bs[buf * kBBuf],
                     &s_bd[buf * kBN], c_tx, c_ty);
                 if (more) {
                     const int nb = buf ^ 1;
                     sdot_stage_load_onfly(wb, row_bytes, x, rows, m, cols,
                                           row0, tok0, kn, tid, regs);
                     sdot_stage_store_onfly<TwoLevel>(
-                        &s_ahi[nb * kABuf], &s_alo[nb * kABuf],
-                        &s_s1h[nb * kBM], &s_bs[nb * kBBuf],
+                        &s_ahi[nb * kABufB], &s_alo[nb * kABufB],
+                        &s_s1h[nb * BM_], &s_bs[nb * kBBuf],
                         &s_bd[nb * kBN], tid, regs);
                     __syncthreads();
                     buf = nb;
@@ -427,8 +452,8 @@ __global__ __launch_bounds__(kThreads) void prefill_q8_sdot_kernel(
     float * out = (n_split > 1)
         ? ws + static_cast<size_t>(split) * m * rows
         : y;
-    sdot_store_out(acc, out, rows, m, row0, tok0, full_row, full_tok, c_tx,
-                   c_ty);
+    sdot_store_out<TY_>(acc, out, rows, m, row0, tok0, full_row, full_tok,
+                        c_tx, c_ty);
 }
 
 __global__ void prefill_q8_sdot_reduce_kernel(
@@ -521,16 +546,33 @@ int launch_sdot(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         const dim3 qgrid(static_cast<unsigned>((nb + 31) / 32),
                          static_cast<unsigned>(m));
         prefill_q8_sdot_quant_kernel<TwoLevel><<<qgrid, kThreads, 0, stream>>>(
-            x, qhi, qlo, qs1, cols, nb);
+            x, qhi, qlo, qs1, cols, nb, m);
     }
-    const dim3 grid(static_cast<unsigned>((rows + kBN - 1) / kBN),
-                    static_cast<unsigned>(reff),
-                    static_cast<unsigned>((m + kBM - 1) / kBM));
-    if (use_pq) {
-        prefill_q8_sdot_kernel<TwoLevel, true><<<grid, kThreads, 0, stream>>>(
+    const bool bm64_ok =
+        (((m + 63) / 64) * 64 <= ((m + 31) / 32) * 32) && reff == 1 &&
+        cols >= 1024 && rows >= 8192;
+    const int bm_use = bm64_ok ? 64 : 32;
+    const unsigned rowb = static_cast<unsigned>((rows + kBN - 1) / kBN);
+    const dim3 grid32(rowb, static_cast<unsigned>(reff),
+                      static_cast<unsigned>((m + kBM - 1) / kBM));
+    const dim3 grid64(rowb, static_cast<unsigned>(reff),
+                      static_cast<unsigned>((m + 63) / 64));
+    if (bm_use == 64) {
+        if (use_pq)
+            prefill_q8_sdot_kernel<TwoLevel, true, 64>
+                <<<grid64, 256, 0, stream>>>(
+                    wb, row_bytes, x, y, ws, qhi, qlo, qs1, rows, cols, m, kps,
+                    reff);
+        else
+            prefill_q8_sdot_kernel<TwoLevel, false, 64>
+                <<<grid64, 256, 0, stream>>>(
+                    wb, row_bytes, x, y, ws, qhi, qlo, qs1, rows, cols, m, kps,
+                    reff);
+    } else if (use_pq) {
+        prefill_q8_sdot_kernel<TwoLevel, true, 32><<<grid32, 128, 0, stream>>>(
             wb, row_bytes, x, y, ws, qhi, qlo, qs1, rows, cols, m, kps, reff);
     } else {
-        prefill_q8_sdot_kernel<TwoLevel, false><<<grid, kThreads, 0, stream>>>(
+        prefill_q8_sdot_kernel<TwoLevel, false, 32><<<grid32, 128, 0, stream>>>(
             wb, row_bytes, x, y, ws, qhi, qlo, qs1, rows, cols, m, kps, reff);
     }
     if (reff > 1) {
