@@ -217,7 +217,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     const size_t M = (size_t)chunk_cap;
     // 32 MiB split-K workspace: keeps Q8 split factors independent of m up to
     // chunk=256 (e.g. qsa wo / ssm_out need 16*m*2048 floats at m=256).
-    const size_t ws_floats = 8ull * 1024 * 1024;
+    const size_t ws_floats = 16ull * 1024 * 1024;
     size_t est_bytes = ws_floats * 4 + M * (size_t)(hc_dim * 3 + hidden * 6) * 4;
     est_bytes += M * (size_t)(max_qkvz_rows + max_ba_rows + 2 * gdn_gw + gdn_ch + 4 * gdims.n_v_heads) * 4;
     est_bytes += M * (size_t)(q_row + 2 * kv_dim + idim + inh * idim + nq * hd) * 4;
