@@ -305,7 +305,7 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         // Default enables only the validated gdn_proj (12288x2048) category;
         // other shapes stay on the FP32 tile kernel (router-tie gate), and
         // SI_PREFILL_Q8_SDOT=2 opts in the full set.
-        constexpr unsigned kSdotDefaultMask = 1u << 0;
+        constexpr unsigned kSdotDefaultMask = (1u << 0) | (1u << 2) | (1u << 5) | (1u << 6);
         const int q8_sdot = (q8_sdot_env >= 0)
             ? (sdot_shape_ok ? q8_sdot_env : 0)
             : ((m >= 128 && sdot_shape_ok &&
@@ -533,7 +533,7 @@ __device__ __forceinline__ void f32_store_tile(
         }
     }
 }
-__global__ void prefill_f32_gemm_kernel(
+__global__ __launch_bounds__(kF32Threads) void prefill_f32_gemm_kernel(
     const float * __restrict__ w, const float * __restrict__ x,
     float * __restrict__ y, float * __restrict__ ws,
     int rows, int cols, int m, int k_per_split, int n_split) {
