@@ -684,6 +684,10 @@ inline bool v4q_enabled(const SiGfxMoeGroupedArgs & a) {
     return true;
 }
 
+}  // namespace siw1_v4q
+#include "gfx906_moe_grouped_v4q_down.h"
+namespace siw1_v4q {
+
 template <int KindGu, int KindDown, int TGu, int TDn, int DStages = 3, int GStages = 3>
 inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                          size_t rb_gu, size_t rb_d, float * assign_out) {
@@ -719,16 +723,26 @@ inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
     const size_t dn_qbytes = static_cast<size_t>(TDn) * (DStages == 3 ? 768 : 512);
     const size_t dn_meta = static_cast<size_t>(TDn) * 16 * sizeof(float2);
     const size_t dn_lds = ((dn_qbytes + dn_meta) + 15u) & ~size_t(15u);
-    const unsigned dn_gx = static_cast<unsigned>((a.hidden + 31) / 32);
-    const dim3 dg(dn_gx, static_cast<unsigned>(a.n_experts));
-    moe_down_grouped_v4q_kernel<KindDown, TDn, (TDn == 16 ? 3 : 2), DStages><<<dg, kThreads, dn_lds, stream>>>(
-        static_cast<const uint8_t *>(a.down_slots),
-        a.slot_map, a.assign_counts, a.assign_ends, a.token_weights,
-        a.q_h, a.q_h_lo, a.q_h_lo + static_cast<size_t>(n_assign) * a.ff,
-        a.q_h_scale, a.q_h_sum,
-        a.out, assign_out, a.assign_token,
-        a.n_slots, a.n_experts, a.hidden, a.ff,
-        a.slot_stride_down, rb_d);
+    static const int dn_lanes_env = []() -> int {
+        const char * e = getenv("SI_MOE_V4Q_DN_LANES");
+        return (!e || !e[0]) ? 2 : atoi(e);
+    }();
+    // Bit-exact multi-lane down kernel for both 2-stage down tile sizes
+    // (TDn=16 for launch windows >=128 tokens, TDn=8 for shorter windows).
+    if (dn_lanes_env != 0 && DStages == 2 && (TDn == 16 || TDn == 8)) {
+        launch_v4q_down_fast<KindDown, TDn>(stream, a, rb_d, assign_out);
+    } else {
+        const unsigned dn_gx = static_cast<unsigned>((a.hidden + 31) / 32);
+        const dim3 dg(dn_gx, static_cast<unsigned>(a.n_experts));
+        moe_down_grouped_v4q_kernel<KindDown, TDn, (TDn == 16 ? 3 : 2), DStages><<<dg, kThreads, dn_lds, stream>>>(
+            static_cast<const uint8_t *>(a.down_slots),
+            a.slot_map, a.assign_counts, a.assign_ends, a.token_weights,
+            a.q_h, a.q_h_lo, a.q_h_lo + static_cast<size_t>(n_assign) * a.ff,
+            a.q_h_scale, a.q_h_sum,
+            a.out, assign_out, a.assign_token,
+            a.n_slots, a.n_experts, a.hidden, a.ff,
+            a.slot_stride_down, rb_d);
+    }
 }
 
 inline bool v4q_down2_layer_active(const SiGfxMoeGroupedArgs & a) {
