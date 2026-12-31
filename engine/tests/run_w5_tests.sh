@@ -43,8 +43,10 @@ if grep -nE 'poll_reap\(nullptr\)' engine/gpu/gpu_hip.cpp; then
   echo "FAIL: gpu_hip.cpp must not bypass fences with poll_reap(nullptr)"
   exit 30
 fi
-if find "$ENGINE_DIR" -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \) \
-     ! -path "$ENGINE_DIR/tests/*" -print0 | xargs -0 grep -nE 'Purpose::TestScratch' >/dev/null 2>&1; then
+if grep -RInE 'Purpose::TestScratch' "$ENGINE_DIR" \
+     --include='*.cpp' --include='*.hpp' --include='*.h' --exclude-dir=tests 2>/dev/null || \
+   grep -RInE 'Purpose::TestScratch' "$QWEN_PLUGIN_DIR/cpp" "$QWEN_PLUGIN_DIR/tests" \
+     --include='*.cpp' --include='*.hpp' --include='*.h' 2>/dev/null; then
   echo "FAIL: production engine/plugin code must not use Purpose::TestScratch"
   exit 31
 fi
