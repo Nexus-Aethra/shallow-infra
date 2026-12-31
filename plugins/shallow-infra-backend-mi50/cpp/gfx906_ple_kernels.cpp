@@ -137,25 +137,50 @@ __global__ void ple_gate_batch_f32_kernel(
     for (int d = threadIdx.x; d < hidden; d += blockDim.x) gr[d] = vr[d] * gate;
 }
 
+// Depthwise causal conv with stride ngram: output (t, ch) only depends on
+// xnorm at t, t-ngram, ..., t-hist_len (plus old history for t<hist_len).
+// Parallelize over every (t, ch) instead of one serial thread per channel so
+// the whole grid fills the GPU and the arithmetic order matches the former
+// serial kernel bit-for-bit.  hist is read here and updated afterwards by
+// ple_conv_hist_update_kernel.
 __global__ void ple_conv_residual_batch_f32_kernel(
     const float * __restrict__ xnorm, const float * __restrict__ gated,
-    const float * __restrict__ conv_w, float * __restrict__ hist,
+    const float * __restrict__ conv_w, const float * __restrict__ hist,
     float * __restrict__ res, float * __restrict__ conv_out,
     int m, int hc_dim, int conv_k, int ngram, int hist_len) {
-    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = static_cast<int>(blockIdx.y);
+    const int ch = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (ch >= hc_dim || t >= m) return;
+    const size_t off = static_cast<size_t>(t) * hc_dim + ch;
+    const float * w = conv_w + static_cast<size_t>(ch) * conv_k;
+    const float cur = xnorm[off];
+    float y = w[conv_k - 1] * cur;
+    for (int k = 0; k + 1 < conv_k; ++k) {
+        const int pos = t - hist_len + k * ngram;
+        const float tap = (pos >= 0)
+            ? xnorm[static_cast<size_t>(pos) * hc_dim + ch]
+            : hist[static_cast<size_t>(ch) * hist_len + (pos + hist_len)];
+        y += w[k] * tap;
+    }
+    const float cv = w3::silu_stable_f32(y);
+    if (conv_out) conv_out[off] = cv;
+    res[off] = res[off] + (gated[off] + cv);
+}
+
+__global__ void ple_conv_hist_update_kernel(
+    const float * __restrict__ xnorm, float * __restrict__ hist,
+    int m, int hc_dim, int hist_len) {
+    const int ch = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (ch >= hc_dim) return;
     float * h = hist + static_cast<size_t>(ch) * hist_len;
-    const float * w = conv_w + static_cast<size_t>(ch) * conv_k;
-    for (int t = 0; t < m; ++t) {
-        const size_t off = static_cast<size_t>(t) * hc_dim + ch;
-        const float cur = xnorm[off];
-        float y = w[conv_k - 1] * cur;
-        for (int k = 0; k + 1 < conv_k; ++k) y += w[k] * h[k * ngram];
-        for (int i = 0; i + 1 < hist_len; ++i) h[i] = h[i + 1];
-        if (hist_len > 0) h[hist_len - 1] = cur;
-        const float cv = w3::silu_stable_f32(y);
-        if (conv_out) conv_out[off] = cv;
-        res[off] += gated[off] + cv;
+    if (m >= hist_len) {
+        for (int i = 0; i < hist_len; ++i)
+            h[i] = xnorm[static_cast<size_t>(m - hist_len + i) * hc_dim + ch];
+    } else {
+        const int keep = hist_len - m;
+        for (int i = 0; i < keep; ++i) h[i] = h[i + m];
+        for (int i = keep; i < hist_len; ++i)
+            h[i] = xnorm[static_cast<size_t>(i - keep) * hc_dim + ch];
     }
 }
 
@@ -341,7 +366,13 @@ extern "C" int si_hip_gfx906_ple_conv_residual_batch_f32(
         conv_k <= 1 || ngram <= 0 || hist_len != (conv_k - 1) * ngram) return -1001;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int blocks = (hc_dim - 1) / w3::kBlockThreads + 1;
-    ple_conv_residual_batch_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
-        xnorm, gated, conv_w, hist, res, conv_out, m, hc_dim, conv_k, ngram, hist_len);
+    const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(m));
+    ple_conv_residual_batch_f32_kernel<<<grid, w3::kBlockThreads, 0, s>>>(
+        xnorm, gated, conv_w, hist, res, conv_out, m, hc_dim, conv_k, ngram,
+        hist_len);
+    int err = launch_error(hipGetLastError());
+    if (err != 0) return err;
+    ple_conv_hist_update_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
+        xnorm, hist, m, hc_dim, hist_len);
     return launch_error(hipGetLastError());
 }
