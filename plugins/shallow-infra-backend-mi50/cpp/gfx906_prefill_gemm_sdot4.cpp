@@ -40,6 +40,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 
 #ifndef SDOT_PQ_MIN_ROWS
@@ -496,16 +497,34 @@ SdotSplit sdot_choose_split(int rows, int cols, int m, float * ws,
         (static_cast<size_t>(TwoLevel ? 2 : 1) * m * cols + 3) / 4 +
         static_cast<size_t>(m) * nbq;
     const bool need_pq = (ws != nullptr && rows >= SDOT_PQ_MIN_ROWS);
+    static const int split_target = []() -> int {
+        const char * e = std::getenv("SI_PREFILL_Q8_SDOT_BLOCKS");
+        if (!e || !e[0]) return 2048;  // target output tiles at m=512 ref (~34/CU)
+        return std::atoi(e);
+    }();
     if (cols >= 512) {
         const int bb = (rows + 63) / 64;
         if (bb < 160) {
-            const int target = (bb <= 32) ? 512 : 256;
-            int s = target / std::max(1, bb);
+            // Fixed reference token-block count (m=512 at BM=32) keeps the
+            // split independent of m so chunk sizes accumulate in identical
+            // order (chunked prefill stays bit-identical across chunk sizes).
+            constexpr int kTokBlocksRef = 512 / 32;
+            const int blocks = std::max(1, bb * kTokBlocksRef);
+            const int target = split_target > 0
+                ? split_target : ((bb <= 32) ? 512 : 256);
+            int s = split_target > 0
+                ? (target + blocks - 1) / blocks
+                : target / std::max(1, bb);
             const int max_s = std::min(32, cols / 128);
             if (s > max_s) s = max_s;
             if (s < 1) s = 1;
             int p = 1;
-            while (p * 2 <= s) p *= 2;
+            if (split_target > 0) {
+                while (p < s && p < max_s) p <<= 1;
+                if (p > max_s) p = max_s;
+            } else {
+                while (p * 2 <= s) p *= 2;
+            }
             // Reserve prequant scratch in the workspace budget so splits are
             // chosen with prequantization enabled; halve the split if the
             // target split plus quant scratch would not fit.
