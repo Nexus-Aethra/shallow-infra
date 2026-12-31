@@ -78,6 +78,25 @@ typedef struct SiGfxMoeGroupedArgs {
     const int32_t * assign_counts;
     const int32_t * assign_ends;
     int sorted_assign;
+
+    // Optional int8-quantized activation scratch for the V4q sdot4 kernels
+    // (enabled by default; SI_MOE_V4Q=0 disables V4q).  Device pointers supplied by the engine:
+    //   q_x: n_tokens*hidden int8 (q_hi stage)
+    //   q_x_lo: 2*n_tokens*hidden int8 (q_mid stage, then q_lo stage)
+    //   q_x_scale/q_x_sum: n_tokens*(hidden/16)
+    //   q_h: n_tokens*top_k*ff int8; q_h_lo: 2*n_tokens*top_k*ff int8;
+    //   q_h_scale/q_h_sum: n_tokens*top_k*(ff/16)
+    // Each activation row is quantized per 16-element block to a three-stage
+    // base-128 int8 decomposition (fp32 scale + int32 combined block sum).
+    // Null pointers disable V4q.
+    int8_t * q_x;
+    int8_t * q_x_lo;
+    float * q_x_scale;
+    int32_t * q_x_sum;
+    int8_t * q_h;
+    int8_t * q_h_lo;
+    float * q_h_scale;
+    int32_t * q_h_sum;
 } SiGfxMoeGroupedArgs;
 
 int si_hip_gfx906_moe_grouped_on_stream(void * stream, const SiGfxMoeGroupedArgs * args);
