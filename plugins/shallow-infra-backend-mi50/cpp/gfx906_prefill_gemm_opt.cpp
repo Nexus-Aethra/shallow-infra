@@ -12,6 +12,7 @@
 #include "gfx906_prefill_gemm_opt.h"
 #include "gfx906_prefill_gemm_f16.h"
 #include "gfx906_prefill_gemm_tile.h"
+#include "gfx906_prefill_gemm_sdot4.h"
 
 #include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
@@ -227,6 +228,29 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         return e && e[0] == '1';
     }();
     if (use_tile) {
+        // int8 sdot4 Q8 path: env 0=off, 1=single-level, 2=two-level.
+        // When unset, default to two-level for chunked calls with m >= 128
+        // (chunk >= 128); the short chunk32 A/B path stays on the FP32 tile
+        // kernel, and env=2 can still opt it in explicitly.
+        static const int q8_sdot_env = [] {
+            const char * e = std::getenv("SI_PREFILL_Q8_SDOT");
+            if (!e || !e[0]) return -1;
+            const int v = std::atoi(e);
+            return (v == 0 || v == 1 || v == 2) ? v : -1;
+        }();
+        const int q8_sdot =
+            (q8_sdot_env >= 0) ? q8_sdot_env : ((m >= 128) ? 2 : 0);
+        if (q8_sdot != 0) {
+            void * sh = reinterpret_cast<void *>(stream);
+            float * wsp = allow_splitk ? ws : nullptr;
+            const size_t wsf = allow_splitk ? ws_floats : 0;
+            const int rc = (q8_sdot == 1)
+                ? si_hip_gfx906_prefill_q8_gemm_sdot4_1lvl_on_stream(
+                      sh, wb, x, y, wsp, wsf, rows, cols, m, row_bytes)
+                : si_hip_gfx906_prefill_q8_gemm_sdot4_on_stream(
+                      sh, wb, x, y, wsp, wsf, rows, cols, m, row_bytes);
+            if (rc == 0) return 0;
+        }
         if (use_f16) {
             const int rc = si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
                 reinterpret_cast<void *>(stream), wb, x, y,
