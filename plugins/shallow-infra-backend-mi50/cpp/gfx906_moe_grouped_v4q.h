@@ -688,9 +688,23 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
         if (!a.assign_token || !a.assign_counts || !a.assign_ends || !assign_out)
             return false;
         if (!v4q_enabled(a)) return false;
-        const int tgu = v4q_env_int("SI_MOE_V4Q_T_GU", 8);
+        static const bool force_t16 = []() -> bool {
+            const char * e = getenv("SI_MOE_V4Q_T16");
+            return e != nullptr && e[0] == '1';
+        }();
+        // Opt-in T16 (env SI_MOE_V4Q_T16=1 or SI_MOE_V4Q_T_GU=16); default T8.
+        const bool avg16 = force_t16;
+        const int tgu = v4q_env_int("SI_MOE_V4Q_T_GU", avg16 ? 16 : 8);
+        // Down T16 lowers occupancy (VPR 82->90 drops 3->2 waves/SIMD); keep T8.
         const int tdn = v4q_env_int("SI_MOE_V4Q_T_DN", 8);
-        if (tgu >= 8) {
+        if (tgu >= 16) {
+            if (tdn >= 16)
+                launch_v4q_t<KindGu, KindDown, 16, 16>(stream, a, rb_gu, rb_d, assign_out);
+            else
+                launch_v4q_t<KindGu, KindDown, 16, 8>(stream, a, rb_gu, rb_d, assign_out);
+        } else if (tdn >= 16) {
+            launch_v4q_t<KindGu, KindDown, 8, 16>(stream, a, rb_gu, rb_d, assign_out);
+        } else if (tgu >= 8) {
             if (tdn >= 8)
                 launch_v4q_t<KindGu, KindDown, 8, 8>(stream, a, rb_gu, rb_d, assign_out);
             else
