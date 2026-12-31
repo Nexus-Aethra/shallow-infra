@@ -502,6 +502,14 @@ SdotSplit sdot_choose_split(int rows, int cols, int m, float * ws,
         if (!e || !e[0]) return 2048;  // target output tiles at m=512 ref (~34/CU)
         return std::atoi(e);
     }();
+    // Prefer at least this many columns per split (kps) once the shape has
+    // enough K to split: avoids tiny K-slices for narrow-row large-K shapes
+    // (e.g. 260x8192 prefers split16 over split32).  0 disables the cap.
+    static const int min_kps = []() -> int {
+        const char * e = std::getenv("SI_PREFILL_Q8_SDOT_MIN_KPS");
+        if (!e || !e[0]) return 512;
+        return std::atoi(e);
+    }();
     if (cols >= 512) {
         const int bb = (rows + 63) / 64;
         if (bb < 160) {
@@ -522,6 +530,10 @@ SdotSplit sdot_choose_split(int rows, int cols, int m, float * ws,
             if (split_target > 0) {
                 while (p < s && p < max_s) p <<= 1;
                 if (p > max_s) p = max_s;
+                if (min_kps > 0 && cols >= 2 * min_kps) {
+                    const int cap = std::max(1, cols / min_kps);
+                    while (p > cap && p > 1) p >>= 1;
+                }
             } else {
                 while (p * 2 <= s) p *= 2;
             }
