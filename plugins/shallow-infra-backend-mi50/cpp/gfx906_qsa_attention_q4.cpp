@@ -263,25 +263,28 @@ __global__ void __launch_bounds__(64 * NW) qsa_attn_prefill_q4_kernel(
     int idx = 0;
     while (idx < nvis) {
         int ta = -1, tb = -1, tc = -1, td = -1;
-        bool has4 = false;
-        if (dense) {
-            has4 = (idx + 3 < nvis);
+        const bool has4 = (idx + 3 < nvis);
+        if (has4) {
+            if (dense) {
+                ta = idx;
+                tb = idx + 1;
+                tc = idx + 2;
+                td = idx + 3;
+            } else {
+                // Issue all four cell-index loads together so their latencies
+                // overlap (and the compiler merges them into one dwordx4
+                // load); readfirstlane only after the group is loaded.
+                const int32_t r0 = cm[idx + 0];
+                const int32_t r1 = cm[idx + 1];
+                const int32_t r2 = cm[idx + 2];
+                const int32_t r3 = cm[idx + 3];
+                ta = __builtin_amdgcn_readfirstlane(r0);
+                tb = __builtin_amdgcn_readfirstlane(r1);
+                tc = __builtin_amdgcn_readfirstlane(r2);
+                td = __builtin_amdgcn_readfirstlane(r3);
+            }
+        } else if (dense) {
             ta = idx;
-            tb = has4 ? idx + 1 : -1;
-            tc = has4 ? idx + 2 : -1;
-            td = has4 ? idx + 3 : -1;
-        } else if (idx + 3 < nvis) {
-            // Issue all four cell-index loads together so their latencies
-            // overlap; readfirstlane only after the group is loaded.
-            has4 = true;
-            const int32_t r0 = cm[idx + 0];
-            const int32_t r1 = cm[idx + 1];
-            const int32_t r2 = cm[idx + 2];
-            const int32_t r3 = cm[idx + 3];
-            ta = __builtin_amdgcn_readfirstlane(r0);
-            tb = __builtin_amdgcn_readfirstlane(r1);
-            tc = __builtin_amdgcn_readfirstlane(r2);
-            td = __builtin_amdgcn_readfirstlane(r3);
         } else {
             ta = __builtin_amdgcn_readfirstlane(cm[idx]);
             if (idx + 1 < nvis) tb = __builtin_amdgcn_readfirstlane(cm[idx + 1]);
