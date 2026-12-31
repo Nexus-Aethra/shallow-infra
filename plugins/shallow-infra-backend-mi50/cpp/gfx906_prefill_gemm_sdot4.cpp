@@ -11,9 +11,8 @@
 // so x ~= s1*(q_hi + q_lo/254).  The 32-wide int8 dots use 8 sdot4 each; per
 // block the sums fold as (sh*254 + sl) and scale once by d_row * s1/254 into
 // FP32 accumulators.  Quantization uses 4 threads per token (8 columns each,
-// two width-4 shuffles for maxabs) and IEEE float magic rounding (adding
-// 1.5*2^23 leaves the signed integer in the low byte), so each element costs
-// 2 FMAs for hi + 2 FMAs for lo with no int<->float conversions.
+// two width-4 shuffles for maxabs) with exact normalized IEEE division and
+// round-to-nearest conversion (same rounding order as the q8s path).
 //
 // When workspace is available, activations are quantized once per GEMM by a
 // small helper kernel into scratch laid out after the split-K region, and the
@@ -53,7 +52,6 @@ constexpr int kAS = 40;  // bytes per token row (32 data + 8 pad, 8 B aligned)
 constexpr int kBS = 40;  // bytes per weight row
 constexpr int kABuf = kBM * kAS;
 constexpr int kBBuf = kBN * kBS;
-constexpr float kMagic = 12582912.0f;  // 1.5 * 2^23
 
 __device__ __forceinline__ float q8_scale_bits(uint16_t hb) {
     __half h;
@@ -61,17 +59,49 @@ __device__ __forceinline__ float q8_scale_bits(uint16_t hb) {
     return __half2float(h);
 }
 
-// Low byte of the bit pattern of (x + kMagic) is the two's-complement int8
-// of round(x) for |x| <= 2^22; pack four of them directly.
-__device__ __forceinline__ uint32_t pack_round_bytes(
-    float r0, float r1, float r2, float r3) {
-    const uint32_t b0 = __float_as_uint(r0);
-    const uint32_t b1 = __float_as_uint(r1);
-    const uint32_t b2 = __float_as_uint(r2);
-    const uint32_t b3 = __float_as_uint(r3);
-    const uint32_t lo = __byte_perm(b0, b1, 0x0040u);
-    const uint32_t hi = __byte_perm(b2, b3, 0x0040u);
+__device__ __forceinline__ uint32_t pack_i8x4(int a, int b, int c, int d) {
+    const uint32_t lo = __byte_perm(static_cast<uint32_t>(a),
+                                    static_cast<uint32_t>(b), 0x0040u);
+    const uint32_t hi = __byte_perm(static_cast<uint32_t>(c),
+                                    static_cast<uint32_t>(d), 0x0040u);
     return __byte_perm(lo, hi, 0x5410u);
+}
+
+// Normalized two-segment quantization of one token's 32-column block:
+//   s = x * (127/maxabs) in [-127, 127], q_hi = round(s),
+//   q_lo = round((s - q_hi) * 254) in [-127, 127]
+// so x ~= (mx/127) * (q_hi + q_lo/254).  Using exact IEEE division avoids
+// the approximate-reciprocal bias and mirrors the q8s rounding order.
+template <bool TwoLevel>
+__device__ __forceinline__ void sdot_quant_values(
+    const float4 & v0, const float4 & v1, float mx, uint2 & ph, uint2 & pl,
+    float & sscale) {
+    const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+    const float s1 = mx * (1.0f / 127.0f);
+    const float s0 = v0.x * inv, s1v = v0.y * inv;
+    const float s2 = v0.z * inv, s3 = v0.w * inv;
+    const float s4 = v1.x * inv, s5 = v1.y * inv;
+    const float s6 = v1.z * inv, s7 = v1.w * inv;
+    const int h0 = __float2int_rn(s0), h1 = __float2int_rn(s1v);
+    const int h2 = __float2int_rn(s2), h3 = __float2int_rn(s3);
+    const int h4 = __float2int_rn(s4), h5 = __float2int_rn(s5);
+    const int h6 = __float2int_rn(s6), h7 = __float2int_rn(s7);
+    ph = make_uint2(pack_i8x4(h0, h1, h2, h3), pack_i8x4(h4, h5, h6, h7));
+    if constexpr (TwoLevel) {
+        const int l0 = __float2int_rn((s0 - __int2float_rn(h0)) * 254.0f);
+        const int l1 = __float2int_rn((s1v - __int2float_rn(h1)) * 254.0f);
+        const int l2 = __float2int_rn((s2 - __int2float_rn(h2)) * 254.0f);
+        const int l3 = __float2int_rn((s3 - __int2float_rn(h3)) * 254.0f);
+        const int l4 = __float2int_rn((s4 - __int2float_rn(h4)) * 254.0f);
+        const int l5 = __float2int_rn((s5 - __int2float_rn(h5)) * 254.0f);
+        const int l6 = __float2int_rn((s6 - __int2float_rn(h6)) * 254.0f);
+        const int l7 = __float2int_rn((s7 - __int2float_rn(h7)) * 254.0f);
+        pl = make_uint2(pack_i8x4(l0, l1, l2, l3), pack_i8x4(l4, l5, l6, l7));
+        sscale = s1 * (1.0f / 254.0f);
+    } else {
+        pl = make_uint2(0u, 0u);
+        sscale = s1;
+    }
 }
 
 // Quantize 8 consecutive floats of one token into q_hi / q_lo bytes (4 lanes
@@ -89,38 +119,12 @@ __device__ __forceinline__ void sdot_quant_8(
                          fmaxf(fabsf(v1.z), fabsf(v1.w))));
     mx = fmaxf(mx, __shfl_xor(mx, 1, 64));
     mx = fmaxf(mx, __shfl_xor(mx, 2, 64));
-    const float inv1 =
-        (mx > 1e-30f) ? (127.0f * __builtin_amdgcn_rcpf(mx)) : 0.0f;
-    const float s1 = mx * (1.0f / 127.0f);
-    float rh0 = fmaf(v0.x, inv1, kMagic);
-    float rh1 = fmaf(v0.y, inv1, kMagic);
-    float rh2 = fmaf(v0.z, inv1, kMagic);
-    float rh3 = fmaf(v0.w, inv1, kMagic);
-    float rh4 = fmaf(v1.x, inv1, kMagic);
-    float rh5 = fmaf(v1.y, inv1, kMagic);
-    float rh6 = fmaf(v1.z, inv1, kMagic);
-    float rh7 = fmaf(v1.w, inv1, kMagic);
-    const uint2 ph = make_uint2(pack_round_bytes(rh0, rh1, rh2, rh3),
-                                pack_round_bytes(rh4, rh5, rh6, rh7));
+    uint2 ph, pl;
+    float sscale = 0.0f;
+    sdot_quant_values<TwoLevel>(v0, v1, mx, ph, pl, sscale);
     __builtin_memcpy(&ahi[t * stride + kl], &ph, 8);
-    if constexpr (TwoLevel) {
-        const float inv2 = 254.0f * inv1;
-        const float ns1 = -s1;
-        float rl0 = fmaf(fmaf(ns1, rh0 - kMagic, v0.x), inv2, kMagic);
-        float rl1 = fmaf(fmaf(ns1, rh1 - kMagic, v0.y), inv2, kMagic);
-        float rl2 = fmaf(fmaf(ns1, rh2 - kMagic, v0.z), inv2, kMagic);
-        float rl3 = fmaf(fmaf(ns1, rh3 - kMagic, v0.w), inv2, kMagic);
-        float rl4 = fmaf(fmaf(ns1, rh4 - kMagic, v1.x), inv2, kMagic);
-        float rl5 = fmaf(fmaf(ns1, rh5 - kMagic, v1.y), inv2, kMagic);
-        float rl6 = fmaf(fmaf(ns1, rh6 - kMagic, v1.z), inv2, kMagic);
-        float rl7 = fmaf(fmaf(ns1, rh7 - kMagic, v1.w), inv2, kMagic);
-        const uint2 pl = make_uint2(pack_round_bytes(rl0, rl1, rl2, rl3),
-                                    pack_round_bytes(rl4, rl5, rl6, rl7));
-        __builtin_memcpy(&alo[t * stride + kl], &pl, 8);
-        s1h[t] = s1 * (1.0f / 254.0f);
-    } else {
-        s1h[t] = s1;
-    }
+    if constexpr (TwoLevel) __builtin_memcpy(&alo[t * stride + kl], &pl, 8);
+    s1h[t] = sscale;
 }
 
 // Prequantize x[m][cols] into q_hi/m*cols, q_lo/m*cols and per-block scales
@@ -146,39 +150,12 @@ __global__ void prefill_q8_sdot_quant_kernel(
                          fmaxf(fabsf(v1.z), fabsf(v1.w))));
     mx = fmaxf(mx, __shfl_xor(mx, 1, 64));
     mx = fmaxf(mx, __shfl_xor(mx, 2, 64));
-    const float inv1 =
-        (mx > 1e-30f) ? (127.0f * __builtin_amdgcn_rcpf(mx)) : 0.0f;
-    const float s1 = mx * (1.0f / 127.0f);
-    float rh0 = fmaf(v0.x, inv1, kMagic);
-    float rh1 = fmaf(v0.y, inv1, kMagic);
-    float rh2 = fmaf(v0.z, inv1, kMagic);
-    float rh3 = fmaf(v0.w, inv1, kMagic);
-    float rh4 = fmaf(v1.x, inv1, kMagic);
-    float rh5 = fmaf(v1.y, inv1, kMagic);
-    float rh6 = fmaf(v1.z, inv1, kMagic);
-    float rh7 = fmaf(v1.w, inv1, kMagic);
-    const uint2 ph = make_uint2(pack_round_bytes(rh0, rh1, rh2, rh3),
-                                pack_round_bytes(rh4, rh5, rh6, rh7));
+    uint2 ph, pl;
+    float sscale = 0.0f;
+    sdot_quant_values<TwoLevel>(v0, v1, mx, ph, pl, sscale);
     __builtin_memcpy(qhi + xoff, &ph, 8);
-    if constexpr (TwoLevel) {
-        const float inv2 = 254.0f * inv1;
-        const float ns1 = -s1;
-        float rl0 = fmaf(fmaf(ns1, rh0 - kMagic, v0.x), inv2, kMagic);
-        float rl1 = fmaf(fmaf(ns1, rh1 - kMagic, v0.y), inv2, kMagic);
-        float rl2 = fmaf(fmaf(ns1, rh2 - kMagic, v0.z), inv2, kMagic);
-        float rl3 = fmaf(fmaf(ns1, rh3 - kMagic, v0.w), inv2, kMagic);
-        float rl4 = fmaf(fmaf(ns1, rh4 - kMagic, v1.x), inv2, kMagic);
-        float rl5 = fmaf(fmaf(ns1, rh5 - kMagic, v1.y), inv2, kMagic);
-        float rl6 = fmaf(fmaf(ns1, rh6 - kMagic, v1.z), inv2, kMagic);
-        float rl7 = fmaf(fmaf(ns1, rh7 - kMagic, v1.w), inv2, kMagic);
-        const uint2 pl = make_uint2(pack_round_bytes(rl0, rl1, rl2, rl3),
-                                    pack_round_bytes(rl4, rl5, rl6, rl7));
-        __builtin_memcpy(qlo + xoff, &pl, 8);
-        if (c == 0)
-            s1h[static_cast<size_t>(t) * nb + b] = s1 * (1.0f / 254.0f);
-    } else {
-        if (c == 0) s1h[static_cast<size_t>(t) * nb + b] = s1;
-    }
+    if constexpr (TwoLevel) __builtin_memcpy(qlo + xoff, &pl, 8);
+    if (c == 0) s1h[static_cast<size_t>(t) * nb + b] = sscale;
 }
 
 struct SdotStage {
