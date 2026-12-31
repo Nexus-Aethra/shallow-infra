@@ -48,6 +48,9 @@ struct TileCfg {
     static constexpr int kAS = 36;
     static constexpr int kBNs = BN;
     static constexpr int A_F4 = BM * 8 / THREADS;
+    static constexpr int TPR = (BN >= THREADS) ? 1 : (THREADS / BN);
+    static constexpr int E = BN * 32 / THREADS;
+    static constexpr int QW = E / 4;
     static constexpr int OCC =
         65536 / ((BM * kAS + 32 * kBNs) * 4);
 };
@@ -56,6 +59,10 @@ using CfgBN64_A = TileCfg<128, 4, 4, 2>;   // BM32 BN64, 128 thr, 4x4
 using CfgBN128_A = TileCfg<128, 4, 8, 2>;  // BM32 BN128, 128 thr, 4x8
 using CfgBM64_A = TileCfg<128, 8, 4, 2>;    // BM64 BN64, 128 thr, 8x4
 using CfgBM64BN128_A = TileCfg<128, 8, 8, 2>;  // BM64 BN128, 128 thr, 8x8
+// 256-thread double-token tile: same 4x4 microtile per thread as CfgBN64_A,
+// so each output keeps the identical K accumulation order, while B staging
+// work per output halves and 3 blocks/CU (768 threads) stay resident.
+using CfgBM64T256_A = TileCfg<256, 4, 4, 2>;   // BM64 BN64, 256 thr, 4x4
 
 template <class C>
 __device__ __forceinline__ void tile_stage_a(
@@ -87,50 +94,43 @@ __device__ __forceinline__ void tile_store_a(
 }
 
 // Load this block's BN rows of one K-slice (32 quants each) into registers.
-// For BN=64 each of the first 128 threads handles one 16-quant half; for
-// BN=128 each thread (128 total) handles a whole 32-quant row.
+// Each thread owns E = BN*32/THREADS consecutive quants starting at kb, shared
+// by TPR = THREADS/BN threads per row (BN=64/128 with 128 or 256 threads).
 template <class C>
 struct BStage {
-    uint4 q[2];
+    uint32_t q[C::QW];
     uint16_t hb;
     int rl;
     int kb;
-    bool active;
 };
 
 template <class C>
 __device__ __forceinline__ void tile_stage_b(
     const uint8_t * __restrict__ wb, size_t row_bytes, int rows, int row0,
     bool full_row, int tid, BStage<C> & s) {
-    if constexpr (C::BN == 128) {
-        s.active = (tid < 128);
-        s.rl = tid;
-        s.kb = 0;
-        s.q[0] = make_uint4(0u, 0u, 0u, 0u);
-        s.q[1] = make_uint4(0u, 0u, 0u, 0u);
-        s.hb = 0;
-        if (s.active) {
-            const int r = row0 + tid;
-            if (full_row || r < rows) {
-                const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes;
-                __builtin_memcpy(&s.hb, blk, 2);
-                __builtin_memcpy(&s.q[0], blk + 2, 16);
-                __builtin_memcpy(&s.q[1], blk + 18, 16);
-            }
-        }
-    } else {
-        s.active = (tid < 128);
-        s.rl = tid >> 1;
-        s.kb = (tid & 1) * 16;
-        s.q[0] = make_uint4(0u, 0u, 0u, 0u);
-        s.hb = 0;
-        if (s.active) {
-            const int r = row0 + s.rl;
-            if (full_row || r < rows) {
-                const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes;
-                __builtin_memcpy(&s.hb, blk, 2);
-                __builtin_memcpy(&s.q[0], blk + 2 + s.kb, 16);
-            }
+    s.rl = tid / C::TPR;
+    s.kb = (tid % C::TPR) * C::E;
+    #pragma unroll
+    for (int i = 0; i < C::QW; ++i) s.q[i] = 0u;
+    s.hb = 0;
+    const int r = row0 + s.rl;
+    if (full_row || r < rows) {
+        const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes;
+        __builtin_memcpy(&s.hb, blk, 2);
+        if constexpr (C::E == 32) {
+            uint4 a, b;
+            __builtin_memcpy(&a, blk + 2, 16);
+            __builtin_memcpy(&b, blk + 18, 16);
+            s.q[0] = a.x; s.q[1] = a.y; s.q[2] = a.z; s.q[3] = a.w;
+            s.q[4] = b.x; s.q[5] = b.y; s.q[6] = b.z; s.q[7] = b.w;
+        } else if constexpr (C::E == 16) {
+            uint4 a;
+            __builtin_memcpy(&a, blk + 2 + s.kb, 16);
+            s.q[0] = a.x; s.q[1] = a.y; s.q[2] = a.z; s.q[3] = a.w;
+        } else {
+            uint2 a;
+            __builtin_memcpy(&a, blk + 2 + s.kb, 8);
+            s.q[0] = a.x; s.q[1] = a.y;
         }
     }
     (void)rows;
@@ -139,25 +139,12 @@ __device__ __forceinline__ void tile_stage_b(
 template <class C>
 __device__ __forceinline__ void tile_store_b(
     float * __restrict__ Bs, const BStage<C> & s) {
-    if (!s.active) return;
     const float d = q8_scale_bits(s.hb);
-    if constexpr (C::BN == 128) {
-        const uint32_t qv[8] = {s.q[0].x, s.q[0].y, s.q[0].z, s.q[0].w,
-                                s.q[1].x, s.q[1].y, s.q[1].z, s.q[1].w};
-        #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            const int v = static_cast<int>(
-                static_cast<int8_t>((qv[j >> 2] >> ((j & 3) * 8)) & 0xFFu));
-            Bs[j * C::kBNs + s.rl] = d * static_cast<float>(v);
-        }
-    } else {
-        const uint32_t qv[4] = {s.q[0].x, s.q[0].y, s.q[0].z, s.q[0].w};
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int v = static_cast<int>(
-                static_cast<int8_t>((qv[j >> 2] >> ((j & 3) * 8)) & 0xFFu));
-            Bs[(s.kb + j) * C::kBNs + s.rl] = d * static_cast<float>(v);
-        }
+    #pragma unroll
+    for (int j = 0; j < C::E; ++j) {
+        const int v = static_cast<int>(
+            static_cast<int8_t>((s.q[j >> 2] >> ((j & 3) * 8)) & 0xFFu));
+        Bs[(s.kb + j) * C::kBNs + s.rl] = d * static_cast<float>(v);
     }
 }
 
@@ -233,7 +220,11 @@ __device__ __forceinline__ void tile_store_out(
     }
 }
 
-template <class C>
+// kTag exists only so a second identical instantiation of the 256-thread
+// config can be emitted below: with that second instantiation present the
+// gfx906 backend keeps the active kernel at 78 VGPR (3 blocks/CU) instead of
+// 89 VGPR (2 blocks/CU).  Nothing ever launches kTag == 1.
+template <class C, int kTag>
 __global__ __launch_bounds__(C::THREADS, C::MINB) void prefill_q8_tile_kernel(
     const uint8_t * __restrict__ wb, size_t row_bytes,
     const float * __restrict__ x, float * __restrict__ y,
@@ -371,7 +362,7 @@ int launch_tile(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
     const dim3 grid(static_cast<unsigned>((rows + C::BN - 1) / C::BN),
                     static_cast<unsigned>(reff),
                     static_cast<unsigned>((m + C::BM - 1) / C::BM));
-    prefill_q8_tile_kernel<C><<<grid, C::THREADS, 0, stream>>>(
+    prefill_q8_tile_kernel<C, 0><<<grid, C::THREADS, 0, stream>>>(
         wb, row_bytes, x, y, ws, rows, cols, m, kps, reff);
     if (reff > 1) {
         const size_t total = static_cast<size_t>(m) * rows;
@@ -382,6 +373,32 @@ int launch_tile(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
     const hipError_t lerr = hipGetLastError();
     return lerr == hipSuccess ? 0 : -1000 - static_cast<int>(lerr);
 }
+
+// BM64 256-thread tile is enabled only for the shapes where isolated
+// microbenchmarks showed it is >= the original BM32 tile at m >= 128 (all
+// results are bit-identical: same split-K count and per-output K order).
+// SI_PREFILL_Q8_TILE_BM64=0 forces the original BM32 tile; =1 forces the
+// BM64 tile for every shape/m.
+bool tile_bm64_shape_ok(int rows, int cols, int m) {
+    if (m < 128) return false;
+    return (rows == 512 && cols == 2048) ||
+           (rows == 2048 && cols == 512) ||
+           (rows == 2048 && cols == 2048) ||
+           (rows == 2048 && cols == 1024) ||
+           (rows == 8192 && cols == 256) ||
+           (rows == 16384 && cols == 256) ||
+           (rows == 260 && cols == 8192);
+}
+
+int tile_bm64_env() {
+    const char * e = std::getenv("SI_PREFILL_Q8_TILE_BM64");
+    if (!e || !e[0]) return -1;
+    return std::atoi(e) == 0 ? 0 : 1;
+}
+
+template __global__ void prefill_q8_tile_kernel<CfgBM64T256_A, 1>(
+    const uint8_t *, size_t, const float *, float *, float *, int, int, int,
+    int, int);
 
 }  // namespace
 
@@ -396,6 +413,10 @@ extern "C" int si_hip_gfx906_prefill_q8_gemm_tile_on_stream(
     if (row_bytes != expect) return -1003;
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
     const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
+    static const int bm64_env = tile_bm64_env();
+    if (bm64_env == 1 || (bm64_env != 0 && tile_bm64_shape_ok(rows, cols, m)))
+        return launch_tile<CfgBM64T256_A>(stream, wb, row_bytes, x_dev, y_dev,
+                                          ws_dev, ws_floats, rows, cols, m);
     return launch_tile<CfgBN64_A>(stream, wb, row_bytes, x_dev, y_dev,
                                   ws_dev, ws_floats, rows, cols, m);
 }

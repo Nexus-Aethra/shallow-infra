@@ -24,12 +24,28 @@
 
 namespace {
 
-constexpr int kSThreads = 128;
-constexpr int kSBM = 32;
 constexpr int kSBN = 64;
 constexpr int kSBK = 32;
-constexpr int kSAS = 36;
-constexpr int kSBNS = 64;
+
+template <int THREADS_, int TR_, int TC_>
+struct SConfig {
+    static constexpr int THREADS = THREADS_;
+    static constexpr int TR = TR_;
+    static constexpr int TC = TC_;
+    static constexpr int TX = 16;
+    static constexpr int TY = THREADS / TX;
+    static constexpr int BM = TY * TR;
+    static constexpr int NG = TC / 4;
+    static constexpr int BN = TX * 4 * NG;
+    static constexpr int kAS = 36;
+    static constexpr int kBNs = BN;
+    static constexpr int A_F4 = BM * 8 / THREADS;
+    static constexpr int TPR = (BN >= THREADS) ? 1 : (THREADS / BN);
+    static constexpr int E = BN * 32 / THREADS;
+    static constexpr int QW = E / 4;
+};
+using SCfgBM32 = SConfig<128, 4, 4>;  // historical BM32 BN64 128-thread path
+using SCfgBM64 = SConfig<256, 4, 4>;  // BM64 BN64 256-thread double-token path
 
 __device__ __forceinline__ float sq8_scale_bits(uint16_t hb) {
     __half h;
@@ -37,12 +53,13 @@ __device__ __forceinline__ float sq8_scale_bits(uint16_t hb) {
     return __half2float(h);
 }
 
+template <class C>
 __device__ __forceinline__ void s_tile_stage_a(
     const float * __restrict__ x, int cols, int m, int tok0, int kbase,
-    bool full_tok, int tid, float a_f4[2][4]) {
+    bool full_tok, int tid, float a_f4[C::A_F4][4]) {
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-        const int p = tid + u * kSThreads;
+    for (int u = 0; u < C::A_F4; ++u) {
+        const int p = tid + u * C::THREADS;
         const int t = p >> 3;
         const int kl = (p & 7) * 4;
         const int gt = tok0 + t;
@@ -53,106 +70,134 @@ __device__ __forceinline__ void s_tile_stage_a(
     }
 }
 
+template <class C>
 __device__ __forceinline__ void s_tile_store_a(
-    float * __restrict__ As, int tid, const float a_f4[2][4]) {
+    float * __restrict__ As, int tid, const float a_f4[C::A_F4][4]) {
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-        const int p = tid + u * kSThreads;
+    for (int u = 0; u < C::A_F4; ++u) {
+        const int p = tid + u * C::THREADS;
         const int t = p >> 3;
         const int kl = (p & 7) * 4;
-        __builtin_memcpy(&As[t * kSAS + kl], &a_f4[u][0], 16);
+        __builtin_memcpy(&As[t * C::kAS + kl], &a_f4[u][0], 16);
     }
 }
 
+template <class C>
 struct SStageB {
-    uint4 q;
+    uint32_t q[C::QW];
     uint16_t hb;
     int rl;
     int kb;
 };
 
+template <class C>
 __device__ __forceinline__ void s_tile_stage_b(
     const uint8_t * __restrict__ wb, size_t row_bytes, int rows, int row0,
-    bool full_row, int tid, SStageB & s) {
-    s.rl = tid >> 1;
-    s.kb = (tid & 1) * 16;
-    s.q = make_uint4(0u, 0u, 0u, 0u);
+    bool full_row, int tid, SStageB<C> & s) {
+    s.rl = tid / C::TPR;
+    s.kb = (tid % C::TPR) * C::E;
+#pragma unroll
+    for (int i = 0; i < C::QW; ++i) s.q[i] = 0u;
     s.hb = 0;
     const int r = row0 + s.rl;
     if (full_row || r < rows) {
         const uint8_t * blk = wb + static_cast<size_t>(r) * row_bytes;
         __builtin_memcpy(&s.hb, blk, 2);
-        __builtin_memcpy(&s.q, blk + 2 + s.kb, 16);
+        if constexpr (C::E == 32) {
+            uint4 a, b;
+            __builtin_memcpy(&a, blk + 2, 16);
+            __builtin_memcpy(&b, blk + 18, 16);
+            s.q[0] = a.x; s.q[1] = a.y; s.q[2] = a.z; s.q[3] = a.w;
+            s.q[4] = b.x; s.q[5] = b.y; s.q[6] = b.z; s.q[7] = b.w;
+        } else if constexpr (C::E == 16) {
+            uint4 a;
+            __builtin_memcpy(&a, blk + 2 + s.kb, 16);
+            s.q[0] = a.x; s.q[1] = a.y; s.q[2] = a.z; s.q[3] = a.w;
+        } else {
+            uint2 a;
+            __builtin_memcpy(&a, blk + 2 + s.kb, 8);
+            s.q[0] = a.x; s.q[1] = a.y;
+        }
     }
 }
 
+template <class C>
 __device__ __forceinline__ void s_tile_store_b(
-    float * __restrict__ Bs, const SStageB & s) {
+    float * __restrict__ Bs, const SStageB<C> & s) {
     const float d = sq8_scale_bits(s.hb);
-    const uint32_t qv[4] = {s.q.x, s.q.y, s.q.z, s.q.w};
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int j = 0; j < C::E; ++j) {
         const int v = static_cast<int>(
-            static_cast<int8_t>((qv[j >> 2] >> ((j & 3) * 8)) & 0xFFu));
-        Bs[(s.kb + j) * kSBNS + s.rl] = d * static_cast<float>(v);
+            static_cast<int8_t>((s.q[j >> 2] >> ((j & 3) * 8)) & 0xFFu));
+        Bs[(s.kb + j) * C::kBNs + s.rl] = d * static_cast<float>(v);
     }
 }
 
+template <class C>
 __device__ __forceinline__ void s_tile_compute(
-    float acc[4][4], const float * __restrict__ As,
+    float acc[C::TR][C::NG][4], const float * __restrict__ As,
     const float * __restrict__ Bs, int c_tx, int c_ty) {
 #pragma unroll
     for (int k0 = 0; k0 < 32; k0 += 4) {
-        float a[4][4];
+        float a[C::TR][4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int tok = c_ty + i * 8;
-            __builtin_memcpy(&a[i][0], &As[tok * kSAS + k0], 16);
+        for (int i = 0; i < C::TR; ++i) {
+            const int tok = c_ty + i * C::TY;
+            __builtin_memcpy(&a[i][0], &As[tok * C::kAS + k0], 16);
         }
-        float b0[4], b1[4];
-        __builtin_memcpy(b0, &Bs[(k0 + 0) * kSBNS + c_tx * 4], 16);
-        __builtin_memcpy(b1, &Bs[(k0 + 1) * kSBNS + c_tx * 4], 16);
+        auto load_b = [&](float b[C::NG][4], int kk) {
 #pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            const float * bb = (kk == 0) ? b0 : b1;
+            for (int g = 0; g < C::NG; ++g) {
+                const int roff = g * 64 + c_tx * 4;
+                __builtin_memcpy(&b[g][0], &Bs[(k0 + kk) * C::kBNs + roff], 16);
+            }
+        };
+        auto fma_k = [&](const float b[C::NG][4], int kk) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < C::TR; ++i) {
+                const float av = a[i][kk];
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] = fmaf(a[i][kk], bb[j], acc[i][j]);
-        }
-        __builtin_memcpy(b0, &Bs[(k0 + 2) * kSBNS + c_tx * 4], 16);
-        __builtin_memcpy(b1, &Bs[(k0 + 3) * kSBNS + c_tx * 4], 16);
+                for (int g = 0; g < C::NG; ++g)
 #pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            const float * bb = (kk == 0) ? b0 : b1;
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] = fmaf(a[i][kk + 2], bb[j], acc[i][j]);
-        }
+                    for (int j = 0; j < 4; ++j)
+                        acc[i][g][j] = fmaf(av, b[g][j], acc[i][g][j]);
+            }
+        };
+        float b0[C::NG][4], b1[C::NG][4];
+        load_b(b0, 0);
+        load_b(b1, 1);
+        fma_k(b0, 0);
+        fma_k(b1, 1);
+        load_b(b0, 2);
+        load_b(b1, 3);
+        fma_k(b0, 2);
+        fma_k(b1, 3);
     }
 }
 
+template <class C>
 __device__ __forceinline__ void s_tile_store_out(
-    const float acc[4][4], float * __restrict__ dst, int rows, int m,
+    const float acc[C::TR][C::NG][4], float * __restrict__ dst, int rows, int m,
     int row0, int tok0, bool full_row, bool full_tok, int c_tx, int c_ty) {
     const bool vec = full_row && ((rows & 3) == 0);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int gt = tok0 + c_ty + i * 8;
+    for (int i = 0; i < C::TR; ++i) {
+        const int gt = tok0 + c_ty + i * C::TY;
         if (!full_tok && gt >= m) continue;
         float * rowp = dst + static_cast<size_t>(gt) * rows;
-        const int rbase = row0 + c_tx * 4;
-        if (vec) {
-            float4 v = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-            __builtin_memcpy(rowp + rbase, &v, 16);
-        } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int gr = rbase + j;
-                if (gr < rows) rowp[gr] = acc[i][j];
+        for (int g = 0; g < C::NG; ++g) {
+            const int rbase = row0 + g * 64 + c_tx * 4;
+            if (vec) {
+                float4 v = make_float4(acc[i][g][0], acc[i][g][1],
+                                       acc[i][g][2], acc[i][g][3]);
+                __builtin_memcpy(rowp + rbase, &v, 16);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int gr = rbase + j;
+                    if (gr < rows) rowp[gr] = acc[i][g][j];
+                }
             }
         }
     }
@@ -160,58 +205,65 @@ __device__ __forceinline__ void s_tile_store_out(
 
 // Always writes partial sums to dst + split*m*rows; callers pass dst=y for
 // split==1 output or a workspace otherwise.
-__global__ __launch_bounds__(kSThreads, 2) void shared_q8_tile_kernel(
+// kTag exists only so a second identical instantiation of the 256-thread
+// config can be emitted below: with that second instantiation present the
+// gfx906 backend keeps the active kernel at 79 VGPR (3 blocks/CU) instead of
+// 90 VGPR (2 blocks/CU).  Nothing ever launches kTag == 1.
+template <class C, int kTag>
+__global__ __launch_bounds__(C::THREADS, 2) void shared_q8_tile_kernel(
     const uint8_t * __restrict__ wb, size_t row_bytes,
     const float * __restrict__ x, float * __restrict__ dst,
     int rows, int cols, int m, int k_per_split, int n_split) {
-    __shared__ __align__(16) float As[kSBM * kSAS];
-    __shared__ __align__(16) float Bs[kSBK * kSBNS];
+    __shared__ __align__(16) float As[C::BM * C::kAS];
+    __shared__ __align__(16) float Bs[kSBK * C::kBNs];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int split = static_cast<int>(blockIdx.y);
-    const int row0 = static_cast<int>(blockIdx.x) * kSBN;
-    const int tok0 = static_cast<int>(blockIdx.z) * kSBM;
+    const int row0 = static_cast<int>(blockIdx.x) * C::BN;
+    const int tok0 = static_cast<int>(blockIdx.z) * C::BM;
     const int k_start = split * k_per_split;
     const int k_end = min(cols, k_start + k_per_split);
-    const bool full_row = (row0 + kSBN <= rows);
-    const bool full_tok = (tok0 + kSBM <= m);
+    const bool full_row = (row0 + C::BN <= rows);
+    const bool full_tok = (tok0 + C::BM <= m);
 
-    float acc[4][4];
+    float acc[C::TR][C::NG][4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < C::TR; ++i)
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+        for (int g = 0; g < C::NG; ++g)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][g][j] = 0.0f;
 
     if (k_start < k_end) {
         const int c_tx = tid & 15;
         const int c_ty = tid >> 4;
-        float a_reg[2][4];
-        SStageB b_reg;
-        s_tile_stage_a(x, cols, m, tok0, k_start, full_tok, tid, a_reg);
-        s_tile_stage_b(wb + static_cast<size_t>(k_start >> 5) * 34, row_bytes,
-                       rows, row0, full_row, tid, b_reg);
-        s_tile_store_a(As, tid, a_reg);
-        s_tile_store_b(Bs, b_reg);
+        float a_reg[C::A_F4][4];
+        SStageB<C> b_reg;
+        s_tile_stage_a<C>(x, cols, m, tok0, k_start, full_tok, tid, a_reg);
+        s_tile_stage_b<C>(wb + static_cast<size_t>(k_start >> 5) * 34, row_bytes,
+                          rows, row0, full_row, tid, b_reg);
+        s_tile_store_a<C>(As, tid, a_reg);
+        s_tile_store_b<C>(Bs, b_reg);
         __syncthreads();
-        for (int k0 = k_start; k0 < k_end; k0 += 32) {
-            const int kn = k0 + 32;
+        for (int k0 = k_start; k0 < k_end; k0 += kSBK) {
+            const int kn = k0 + kSBK;
             const bool more = (kn < k_end);
             if (more) {
-                s_tile_stage_a(x, cols, m, tok0, kn, full_tok, tid, a_reg);
-                s_tile_stage_b(wb + static_cast<size_t>(kn >> 5) * 34,
-                               row_bytes, rows, row0, full_row, tid, b_reg);
+                s_tile_stage_a<C>(x, cols, m, tok0, kn, full_tok, tid, a_reg);
+                s_tile_stage_b<C>(wb + static_cast<size_t>(kn >> 5) * 34,
+                                  row_bytes, rows, row0, full_row, tid, b_reg);
             }
-            s_tile_compute(acc, As, Bs, c_tx, c_ty);
+            s_tile_compute<C>(acc, As, Bs, c_tx, c_ty);
             if (more) {
                 __syncthreads();
-                s_tile_store_a(As, tid, a_reg);
-                s_tile_store_b(Bs, b_reg);
+                s_tile_store_a<C>(As, tid, a_reg);
+                s_tile_store_b<C>(Bs, b_reg);
                 __syncthreads();
             }
         }
     }
-    s_tile_store_out(acc, dst + static_cast<size_t>(split) * m * rows, rows, m,
-                     row0, tok0, full_row, full_tok, tid & 15, tid >> 4);
+    s_tile_store_out<C>(acc, dst + static_cast<size_t>(split) * m * rows, rows,
+                        m, row0, tok0, full_row, full_tok, tid & 15, tid >> 4);
 }
 
 __global__ void shared_swiglu_reduce_kernel(
@@ -300,31 +352,60 @@ int shared_default_split(int rows, int cols, int m, int target_blocks) {
     return n_split;
 }
 
+// BM64 256-thread tile is bit-identical to the historical BM32 tile (same
+// split count and per-output K order) and only used for shapes/m where it
+// benchmarks faster.  SI_PREFILL_SHARED_TILE_BM64=0 forces the historical
+// BM32 tile, =1 forces the BM64 tile for all shapes/m.
+bool shared_bm64_shape_ok(int rows, int cols, int m) {
+    if (m < 128) return false;
+    return (rows == 512 && cols == 2048) ||
+           (rows == 2048 && cols == 512) ||
+           (rows == 2048 && cols == 2048) ||
+           (rows == 2048 && cols == 1024) ||
+           (rows == 8192 && cols == 256) ||
+           (rows == 16384 && cols == 256) ||
+           (rows == 260 && cols == 8192);
+}
+
+int shared_bm64_env() {
+    const char * e = std::getenv("SI_PREFILL_SHARED_TILE_BM64");
+    if (!e || !e[0]) return -1;
+    return std::atoi(e) == 0 ? 0 : 1;
+}
+
+template <class C>
+int shared_launch_cfg(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
+                      const float * x, float * dst, int rows, int cols, int m,
+                      int n_split, int kps) {
+    const dim3 grid(static_cast<unsigned>((rows + C::BN - 1) / C::BN),
+                    static_cast<unsigned>(n_split),
+                    static_cast<unsigned>((m + C::BM - 1) / C::BM));
+    shared_q8_tile_kernel<C, 0><<<grid, C::THREADS, 0, stream>>>(
+        wb, row_bytes, x, dst, rows, cols, m, kps, n_split);
+    return hipGetLastError() == hipSuccess ? 0 : -1000;
+}
+
 int shared_launch_tile(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                        const float * x, float * dst, int rows, int cols, int m,
                        int want_split, int * out_reff) {
     int n_split = 1;
+    int kps = cols;
     if (cols >= 64 && want_split > 1) {
-        int kps = ((cols / want_split) + kSBK - 1) / kSBK * kSBK;
+        kps = ((cols / want_split) + kSBK - 1) / kSBK * kSBK;
         if (kps < kSBK) kps = kSBK;
-        const int reff = std::max(1, (cols + kps - 1) / kps);
-        n_split = reff;
-        const int k_per = kps;
-        const dim3 grid(static_cast<unsigned>((rows + kSBN - 1) / kSBN),
-                        static_cast<unsigned>(n_split),
-                        static_cast<unsigned>((m + kSBM - 1) / kSBM));
-        shared_q8_tile_kernel<<<grid, kSThreads, 0, stream>>>(
-            wb, row_bytes, x, dst, rows, cols, m, k_per, n_split);
-        if (out_reff) *out_reff = n_split;
-        return hipGetLastError() == hipSuccess ? 0 : -1000;
+        n_split = std::max(1, (cols + kps - 1) / kps);
     }
-    const dim3 grid(static_cast<unsigned>((rows + kSBN - 1) / kSBN),
-                    1u, static_cast<unsigned>((m + kSBM - 1) / kSBM));
-    shared_q8_tile_kernel<<<grid, kSThreads, 0, stream>>>(
-        wb, row_bytes, x, dst, rows, cols, m, cols, 1);
-    if (out_reff) *out_reff = 1;
-    return hipGetLastError() == hipSuccess ? 0 : -1000;
+    if (out_reff) *out_reff = n_split;
+    static const int bm64_env = shared_bm64_env();
+    if (bm64_env == 1 || (bm64_env != 0 && shared_bm64_shape_ok(rows, cols, m)))
+        return shared_launch_cfg<SCfgBM64>(stream, wb, row_bytes, x, dst, rows,
+                                           cols, m, n_split, kps);
+    return shared_launch_cfg<SCfgBM32>(stream, wb, row_bytes, x, dst, rows,
+                                       cols, m, n_split, kps);
 }
+
+template __global__ void shared_q8_tile_kernel<SCfgBM64, 1>(
+    const uint8_t *, size_t, const float *, float *, int, int, int, int, int);
 
 }  // namespace
 
