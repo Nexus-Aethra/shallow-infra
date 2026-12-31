@@ -776,8 +776,9 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
             if (e[0] == '1') return 1;              // force T16
             return 0;
         }();
-        // GU T16 default for chunk>=384 tokens (env T16=0 disables, =1 forces).
-        const bool avg16 = (t16mode == 1) || (t16mode == 0 && a.n_tokens >= 384);
+        // GU T16 default from 128 tokens (env T16=0 disables, =1 forces);
+        // microbench shows T16 beats T8 for n_tokens>=128, T8 wins at 64.
+        const bool avg16 = (t16mode == 1) || (t16mode == 0 && a.n_tokens >= 128);
         const int tgu = v4q_env_int("SI_MOE_V4Q_T_GU", avg16 ? 16 : 8);
         // Down T16 lowers occupancy (VPR 82->90 drops 3->2 waves/SIMD); keep T8.
         const int tdn = v4q_env_int("SI_MOE_V4Q_T_DN", 8);
@@ -809,22 +810,33 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
         if (use_gu2 && tdn >= 8) {
             // Down T16 halves weight/staging amortization; MB3 keeps 3 waves/SIMD
             // (Q5_K VPR 84 with 2 spills, Q6_K 73) for both down kinds.
+            // T8 is faster for launch windows <128 tokens (split launches).
             // Optional 2-stage down (SI_MOE_V4Q_DOWN2) pairs with GU2.
+            const bool dn16 = (a.n_tokens >= 128);
             if (tgu >= 16) {
-                if (use_d2)
-                    launch_v4q_t<KindGu, KindDown, 16, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
-                else
-                    launch_v4q_t<KindGu, KindDown, 16, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                if (use_d2) {
+                    if (dn16) launch_v4q_t<KindGu, KindDown, 16, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                    else      launch_v4q_t<KindGu, KindDown, 16, 8, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                } else {
+                    if (dn16) launch_v4q_t<KindGu, KindDown, 16, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                    else      launch_v4q_t<KindGu, KindDown, 16, 8, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                }
             } else if (tgu >= 8) {
-                if (use_d2)
-                    launch_v4q_t<KindGu, KindDown, 8, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
-                else
-                    launch_v4q_t<KindGu, KindDown, 8, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                if (use_d2) {
+                    if (dn16) launch_v4q_t<KindGu, KindDown, 8, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                    else      launch_v4q_t<KindGu, KindDown, 8, 8, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                } else {
+                    if (dn16) launch_v4q_t<KindGu, KindDown, 8, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                    else      launch_v4q_t<KindGu, KindDown, 8, 8, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                }
             } else {
-                if (use_d2)
-                    launch_v4q_t<KindGu, KindDown, 4, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
-                else
-                    launch_v4q_t<KindGu, KindDown, 4, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                if (use_d2) {
+                    if (dn16) launch_v4q_t<KindGu, KindDown, 4, 16, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                    else      launch_v4q_t<KindGu, KindDown, 4, 8, 2, 2>(stream, a, rb_gu, rb_d, assign_out);
+                } else {
+                    if (dn16) launch_v4q_t<KindGu, KindDown, 4, 16, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                    else      launch_v4q_t<KindGu, KindDown, 4, 8, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+                }
             }
         } else if (tgu >= 16) {
             if (use_d2)
