@@ -11,6 +11,7 @@
 
 #include "gfx906_prefill_gemm_opt.h"
 #include "gfx906_prefill_gemm_f16.h"
+#include "gfx906_prefill_gemm_q8s.h"
 #include "gfx906_prefill_gemm_tile.h"
 #include "gfx906_prefill_gemm_sdot4.h"
 
@@ -220,18 +221,25 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         const char * e = std::getenv("SI_PREFILL_Q8_OLD");
         return !(e && e[0] == '1');
     }();
-    // Packed FP16 dot2 path is opt-in: half2 input rounding (~3e-4 per GEMM)
-    // drops the short prompt A/B cosine below the 0.999 gate, so the default
-    // stays on the FP32 tile kernel.  SI_PREFILL_Q8_FP16=1 enables it.
-    static const bool use_f16 = [] {
+    // Approximate dot-product paths are opt-in (the default FP32 tile kernel
+    // stays bit-close to the canonical matvec path):
+    //   SI_PREFILL_Q8_FP16=1  packed FP16 fdot2 (dequant weights rounded to FP16)
+    //   SI_PREFILL_Q8_FP16=2  exact-int8 weights in FP16 + per-block FP32 scale
+    //   SI_PREFILL_Q8_FP16=3  sdot4 int8 with two-segment int8 activations
+    //                         (~14-bit, exact int8 weights, ~7x lower error)
+    static const int dot_mode = [] {
         const char * e = std::getenv("SI_PREFILL_Q8_FP16");
-        return e && e[0] == '1';
+        if (!e) return 0;
+        if (e[0] == '2') return 2;
+        if (e[0] == '3') return 3;
+        return e[0] == '1' ? 1 : 0;
     }();
     if (use_tile) {
         // int8 sdot4 Q8 path: env 0=off, 1=single-level, 2=two-level.
         // When unset, default to two-level for chunked calls with m >= 128
         // (chunk >= 128); the short chunk32 A/B path stays on the FP32 tile
-        // kernel, and env=2 can still opt it in explicitly.
+        // kernel, and env=2/1 can still opt it in explicitly.  An explicit
+        // SI_PREFILL_Q8_FP16 (dot_mode != 0) keeps priority over this default.
         static const int q8_sdot_env = [] {
             const char * e = std::getenv("SI_PREFILL_Q8_SDOT");
             if (!e || !e[0]) return -1;
@@ -240,7 +248,25 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         }();
         const int q8_sdot =
             (q8_sdot_env >= 0) ? q8_sdot_env : ((m >= 128) ? 2 : 0);
-        if (q8_sdot != 0) {
+        if (dot_mode != 0) {
+            int rc;
+            if (dot_mode == 2)
+                rc = si_hip_gfx906_prefill_q8_gemm_f16i_on_stream(
+                    reinterpret_cast<void *>(stream), wb, x, y,
+                    allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
+                    rows, cols, m, row_bytes);
+            else if (dot_mode == 3)
+                rc = si_hip_gfx906_prefill_q8_gemm_q8s_on_stream(
+                    reinterpret_cast<void *>(stream), wb, x, y,
+                    allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
+                    rows, cols, m, row_bytes);
+            else
+                rc = si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
+                    reinterpret_cast<void *>(stream), wb, x, y,
+                    allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
+                    rows, cols, m, row_bytes);
+            if (rc == 0) return 0;
+        } else if (q8_sdot != 0) {
             void * sh = reinterpret_cast<void *>(stream);
             float * wsp = allow_splitk ? ws : nullptr;
             const size_t wsf = allow_splitk ? ws_floats : 0;
@@ -249,13 +275,6 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                       sh, wb, x, y, wsp, wsf, rows, cols, m, row_bytes)
                 : si_hip_gfx906_prefill_q8_gemm_sdot4_on_stream(
                       sh, wb, x, y, wsp, wsf, rows, cols, m, row_bytes);
-            if (rc == 0) return 0;
-        }
-        if (use_f16) {
-            const int rc = si_hip_gfx906_prefill_q8_gemm_f16_on_stream(
-                reinterpret_cast<void *>(stream), wb, x, y,
-                allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
-                rows, cols, m, row_bytes);
             if (rc == 0) return 0;
         }
         static const int tile_variant = [] {
