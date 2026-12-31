@@ -54,7 +54,7 @@ inline int env_chunk_tokens() {
     const char * e = std::getenv("SI_PREFILL_CHUNK_TOKENS");
     int v = e ? std::atoi(e) : 32;
     if (v < 4) v = 4;
-    if (v > 256) v = 256;
+    if (v > 512) v = 512;
     return v;
 }
 
