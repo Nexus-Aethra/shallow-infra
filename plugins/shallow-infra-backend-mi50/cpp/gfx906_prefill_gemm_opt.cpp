@@ -282,9 +282,9 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
     }();
     if (use_tile) {
         // int8 sdot4 Q8 path: env 0=off, 1=single-level, 2=two-level.
-        // When unset, default to two-level for chunked calls with m >= 128
-        // (chunk >= 128); the short chunk32 A/B path stays on the FP32 tile
-        // kernel, and env=2/1 can still opt it in explicitly.  An explicit
+        // When unset, default to two-level only for the validated gdn_proj
+        // category with m >= 128; the short chunk32 A/B path and the other
+        // categories stay on the FP32 tile kernel.  An explicit
         // SI_PREFILL_Q8_FP16 (dot_mode != 0) keeps priority over this default.
         static const int q8_sdot_env = [] {
             const char * e = std::getenv("SI_PREFILL_Q8_SDOT");
@@ -302,8 +302,14 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         const bool sdot_shape_ok =
             (sdot_only_mask == 0 || (sdot_only_mask & sdot_cat) != 0) &&
             (sdot_skip_mask & sdot_cat) == 0;
-        const int q8_sdot =
-            (q8_sdot_env >= 0) ? (sdot_shape_ok ? q8_sdot_env : 0) : 0;
+        // Default enables only the validated gdn_proj (12288x2048) category;
+        // other shapes stay on the FP32 tile kernel (router-tie gate), and
+        // SI_PREFILL_Q8_SDOT=2 opts in the full set.
+        constexpr unsigned kSdotDefaultMask = 1u << 0;
+        const int q8_sdot = (q8_sdot_env >= 0)
+            ? (sdot_shape_ok ? q8_sdot_env : 0)
+            : ((m >= 128 && sdot_shape_ok &&
+                (kSdotDefaultMask & sdot_cat) != 0) ? 2 : 0);
         if (dot_mode != 0) {
             int rc;
             if (dot_mode == 2)
