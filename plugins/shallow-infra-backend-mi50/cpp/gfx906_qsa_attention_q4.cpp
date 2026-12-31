@@ -391,7 +391,6 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_q4_lds_kernel(
 
     __shared__ __align__(16) __half sK[B * HD];
     __shared__ __align__(16) __half sV[B * HD];
-    __shared__ size_t sBase[B];
 
     const int qpos = pos0 + m;
     int nvis;
@@ -532,13 +531,15 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_q4_lds_kernel(
         float da, db;
         {
             __half2 ka[DPL >> 1], kb[DPL >> 1];
-            const __half * ska = sK + ca * HD + slane * DPL;
-            const __half * skb = sK + cb * HD + slane * DPL;
+            const __half * ska0 = sK + ca * HD + slane * 8;
+            const __half * ska1 = ska0 + 128;
+            const __half * skb0 = sK + cb * HD + slane * 8;
+            const __half * skb1 = skb0 + 128;
             uint4 ua0, ua1, ub0, ub1;
-            __builtin_memcpy(&ua0, ska, 16);
-            __builtin_memcpy(&ua1, ska + 8, 16);
-            __builtin_memcpy(&ub0, skb, 16);
-            __builtin_memcpy(&ub1, skb + 8, 16);
+            __builtin_memcpy(&ua0, ska0, 16);
+            __builtin_memcpy(&ua1, ska1, 16);
+            __builtin_memcpy(&ub0, skb0, 16);
+            __builtin_memcpy(&ub1, skb1, 16);
             __builtin_memcpy(&ka[0], &ua0.x, 4);
             __builtin_memcpy(&ka[1], &ua0.y, 4);
             __builtin_memcpy(&ka[2], &ua0.z, 4);
@@ -560,13 +561,15 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_q4_lds_kernel(
         }
         __half vra[DPL], vrb[DPL];
         {
-            const __half * sva = sV + ca * HD + slane * DPL;
-            const __half * svb = sV + cb * HD + slane * DPL;
+            const __half * sva0 = sV + ca * HD + slane * 8;
+            const __half * sva1 = sva0 + 128;
+            const __half * svb0 = sV + cb * HD + slane * 8;
+            const __half * svb1 = svb0 + 128;
             uint4 ua0, ua1, ub0, ub1;
-            __builtin_memcpy(&ua0, sva, 16);
-            __builtin_memcpy(&ua1, sva + 8, 16);
-            __builtin_memcpy(&ub0, svb, 16);
-            __builtin_memcpy(&ub1, svb + 8, 16);
+            __builtin_memcpy(&ua0, sva0, 16);
+            __builtin_memcpy(&ua1, sva1, 16);
+            __builtin_memcpy(&ub0, svb0, 16);
+            __builtin_memcpy(&ub1, svb1, 16);
             __builtin_memcpy(vra, &ua0, 16);
             __builtin_memcpy(vra + 8, &ua1, 16);
             __builtin_memcpy(vrb, &ub0, 16);
@@ -600,10 +603,7 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_q4_lds_kernel(
     int idx = 0;
     while (idx < nvis) {
         if (idx + B <= nvis) {
-            const int s_lp = last_lp, s_ph = last_phys, s_lt = last_t,
-                      s_bad = bad;
-            const size_t s_bc = base_cache;
-            bool ok = true;
+            int done = 0;
 #pragma unroll
             for (int r = 0; r < B / 4; ++r) {
                 int ta = -1, tb = -1, tc = -1, td = -1;
@@ -626,54 +626,53 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_q4_lds_kernel(
                 const bool fa = ta >= 0 && ta <= qpos;
                 if (!(fa && tb == ta + 1 && tc == ta + 2 && td == ta + 3 &&
                       td <= qpos)) {
-                    ok = false;
                     break;
                 }
                 int lp, slot;
                 page_slot(ta, lp, slot);
-                if (slot + 3 >= page_tokens) { ok = false; break; }
+                if (slot + 3 >= page_tokens) break;
                 size_t b0 = 0;
-                if (!map_at(ta, lp, slot, b0)) { ok = false; break; }
+                if (!map_at(ta, lp, slot, b0)) break;
                 base_cache = b0 + static_cast<size_t>(3) * kv_dim;
                 last_t = td;
-                if (tid == 0) {
-                    sBase[r * 4 + 0] = b0;
-                    sBase[r * 4 + 1] = b0 + static_cast<size_t>(kv_dim);
-                    sBase[r * 4 + 2] = b0 + 2 * static_cast<size_t>(kv_dim);
-                    sBase[r * 4 + 3] = b0 + 3 * static_cast<size_t>(kv_dim);
-                }
-            }
-            if (ok) {
-                __syncthreads();
-                constexpr int kVecPerCell = 64;  // 32 K + 32 V 16B chunks
-                for (int j = tid; j < B * kVecPerCell; j += 128) {
-                    const int c = j >> 6;
-                    const int part = j & 63;
-                    const size_t base = sBase[c];
+                done = r + 1;
+                const int cell0 = r * 4;
+                for (int jv = tid; jv < 4 * 64; jv += 128) {
+                    const int jc = jv >> 6;
+                    const int part = jv & 63;
+                    const size_t base =
+                        b0 + static_cast<size_t>(jc) * kv_dim;
                     if (part < 32) {
                         const uint4 u = *reinterpret_cast<const uint4 *>(
                             k_pool + base + kvh_base + part * 8);
-                        *reinterpret_cast<uint4 *>(sK + c * HD + part * 8) = u;
+                        *reinterpret_cast<uint4 *>(
+                            sK + (cell0 + jc) * HD +
+                            (((part >> 1) + ((part & 1) << 4)) * 8)) = u;
                     } else {
                         const int p = part - 32;
                         const uint4 u = *reinterpret_cast<const uint4 *>(
                             v_pool + base + kvh_base + p * 8);
-                        *reinterpret_cast<uint4 *>(sV + c * HD + p * 8) = u;
+                        *reinterpret_cast<uint4 *>(
+                            sV + (cell0 + jc) * HD +
+                            (((p >> 1) + ((p & 1) << 4)) * 8)) = u;
                     }
                 }
+            }
+            if (done > 0) {
                 __syncthreads();
+                if (done == B / 4) {
 #pragma unroll
-                for (int r = 0; r < B; r += 2)
-                    process_pair_lds(r, r + 1);
+                    for (int p = 0; p < B; p += 2)
+                        process_pair_lds(p, p + 1);
+                } else {
+#pragma unroll 1
+                    for (int p = 0; p < done * 4; p += 2)
+                        process_pair_lds(p, p + 1);
+                }
                 __syncthreads();
-                idx += B;
+                idx += done * 4;
                 continue;
             }
-            last_lp = s_lp;
-            last_phys = s_ph;
-            last_t = s_lt;
-            base_cache = s_bc;
-            bad = s_bad;
         }
         int ta = -1, tb = -1, tc = -1, td = -1;
         const bool has4 = (idx + 3 < nvis);
@@ -748,6 +747,8 @@ __global__ void __launch_bounds__(128) qsa_attn_prefill_q4_lds_kernel(
         dst[k] = val;
     }
 }
+
+
 
 template <bool POW2, int B>
 int q4_lds_launch_impl(void * stream, const float * q, const __half * k_pool,
@@ -844,7 +845,7 @@ int q4_dispatch_dpl(void * stream, const float * q, const __half * k_pool,
             n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
             scale);
     if ((n_heads % 8) == 0 && (group % 8) == 0 && page_shift >= 0)
-        return q4_lds_launch_impl<POW2, 8>(stream, q, k_pool, v_pool,
+        return q4_lds_launch_impl<POW2, 4>(stream, q, k_pool, v_pool,
             block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
             n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
             n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
