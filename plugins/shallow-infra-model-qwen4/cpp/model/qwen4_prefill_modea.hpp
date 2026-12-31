@@ -134,6 +134,49 @@ struct ModeAProbHost {
 
 };
 
+
+// Batches consecutive pool_topk windows that share the same slot_map device
+// snapshot into a single gpu_moe_pool_topk_f32 launch (each token row still
+// runs the identical wave kernel, so results are bit-exact).  Caller must
+// flush() before any consumer of topk ids/weights (MoE merge launch) and
+// before a slot-map change is committed; the eviction hook flushes first so
+// its pending MoE prefix still sees topk outputs written on the same stream.
+struct PoolTopKBatcher {
+    GpuHandle * gpu = nullptr;
+    const float * probs = nullptr;
+    int32_t * ids = nullptr;
+    float * wts = nullptr;
+    const int32_t * map_dev = nullptr;
+    int n_exp = 0, topk = 0, start = 0, count = 0;
+    static constexpr float kRenormFloor = 6.103515625e-5f;
+
+    void init(GpuHandle * g, const float * p, int32_t * i, float * w,
+              int ne, int tk) {
+        gpu = g; probs = p; ids = i; wts = w; n_exp = ne; topk = tk;
+        map_dev = nullptr; start = count = 0;
+    }
+    void launch_range(int off, int cnt, const int32_t * mp) {
+        if (!gpu_moe_pool_topk_f32(
+                gpu, probs + static_cast<size_t>(off) * n_exp, mp,
+                ids + static_cast<size_t>(off) * topk,
+                wts + static_cast<size_t>(off) * topk,
+                cnt, n_exp, topk, kRenormFloor, true))
+            throw std::runtime_error("prefill batch pool topk failed");
+    }
+    void add(int off, int cnt, const int32_t * mp, bool batch) {
+        if (!batch) { launch_range(off, cnt, mp); return; }
+        if (count && mp != map_dev) flush();
+        if (!count) { map_dev = mp; start = off; }
+        count += cnt;
+    }
+    void flush() {
+        if (!count) return;
+        launch_range(start, count, map_dev);
+        count = 0;
+        map_dev = nullptr;
+    }
+};
+
 // Optimistic Ready promotion with a conservative rollback switch: set
 // SI_PREFILL_OPT_PROMOTE=0 to restore the blocking waitModeAPrefetch path.
 inline void modea_promote_loading(ExpertCache * cache, int layer) {

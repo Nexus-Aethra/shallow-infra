@@ -270,6 +270,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     moe_batch.init(gpu, sc, n_exp, max_moe_subs);
     MoeRunMergeState moe_merge;
     moe_merge.init(gpu, n_exp, topk, chunk_cap);
+    PoolTopKBatcher pool_tk;
+    pool_tk.init(gpu, b_probs, b_tok_e, b_tok_w, n_exp, topk);
     ModeAProbHost prob_host;
     prob_host.init(gpu, sc, cfg.n_layer, n_exp, max_moe_subs);
     static const int merge_cfg = [] {
@@ -433,6 +435,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     prof.bind(gpu);
     cache->setModeAPreEvictHook([&](int il, int victim, int victim_slot) {
         (void)victim; (void)victim_slot;
+        pool_tk.flush();
         moe_runmerge_evict_hook(prof, gpu, cache, il, moe_merge, b_cur, b_routed,
                                 b_tok_e, b_tok_w, hidden, topk);
     });
@@ -801,12 +804,10 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                           throw std::runtime_error("prefill batch slot map wait failed");
                       map_dev = cache->slotMapDevice(il);
                   }
-                  if (!map_dev ||
-                      !gpu_moe_pool_topk_f32(gpu, sub_probs, map_dev,
-                                             b_tok_e + (size_t)off * topk,
-                                             b_tok_w + (size_t)off * topk,
-                                             cnt, n_exp, topk, renorm_floor, true))
+                  if (!map_dev)
                       throw std::runtime_error("prefill batch pool topk failed");
+                  pool_tk.add(off, cnt, map_dev, host_prob_path &&
+                              moe_merge_windows && !moe_batch_windows);
                   p_pool.end(); }
                 if (!moe_batch_windows) {
                     if (moe_merge_windows) {
@@ -847,6 +848,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                   p_moe.end(); }
                 ++chain->counters().w4_expert_launches;
             } else if (moe_merge_windows && moe_merge.pending) {
+                { PrefillProf::Scope p_pf(prof, 7); pool_tk.flush(); p_pf.end(); }
                 { PrefillProf::Scope p_moe(prof, 8);
                   moe_merge_launch(il, moe_merge.pend_start,
                                    moe_merge.pend_end - moe_merge.pend_start);
