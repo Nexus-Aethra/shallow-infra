@@ -570,6 +570,17 @@ bool validate_model_spec(const ModelSpec & spec, std::string * err) {
     return true;
 }
 
+int resolveKvDtype(int spec_kv_dtype) {
+    if (const char * v = std::getenv("SI_KV_FP16")) {
+        if (v[0] == '1') return 1;
+        if (v[0] == '0') return 0;
+    }
+    if (const char * v = std::getenv("SI_KV_FP32")) {
+        if (v[0] == '1') return 0;
+    }
+    return spec_kv_dtype;
+}
+
 std::string model_spec_summary(const ModelSpec & spec) {
     std::ostringstream oss;
     oss << "ModelSpec[" << spec.name << " family=" << spec.family << "]"

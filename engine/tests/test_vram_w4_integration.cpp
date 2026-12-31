@@ -330,7 +330,7 @@ void test_qwen4_geometry_400k() {
 
     const LayerLayout * l3 = L.find(3); // first attention layer
     W4_CHECK(l3);
-    W4_CHECK_EQ(l3->kv_page_bytes, size_t(65536));
+    W4_CHECK_EQ(l3->kv_page_bytes, size_t(32768)); // FP16 KV default in Qwen4 preset
     W4_CHECK_EQ(l3->indexer_total_bytes, size_t(51202048));
     const LayerLayout * l0 = L.find(0);
     W4_CHECK_EQ(l0->gdn_state_bytes + l0->gdn_conv_bytes, size_t(2195456));

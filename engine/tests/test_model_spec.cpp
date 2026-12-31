@@ -34,6 +34,8 @@ static void test_qwen4(const std::string & cfg_dir) {
     }
     CHECK(s.name == "qwen4-35b-a3b");
     CHECK(s.family == "qwen4exp");
+    CHECK(s.attention.kv_dtype == 1); // FP16 KV default
+    CHECK(s.quant.kv_dtype == 1);
     CHECK(s.n_layers == 40);
     CHECK(s.hidden == 2048);
     CHECK(s.vocab_size == 248320);
@@ -158,11 +160,33 @@ static void test_reject(void) {
     }
 }
 
+static void test_kv_dtype_override() {
+    unsetenv("SI_KV_FP16");
+    unsetenv("SI_KV_FP32");
+    CHECK(resolveKvDtype(0) == 0);
+    CHECK(resolveKvDtype(1) == 1);
+    CHECK(resolveKvDtype(2) == 2);
+    setenv("SI_KV_FP32", "1", 1);
+    CHECK(resolveKvDtype(1) == 0);
+    CHECK(resolveKvDtype(0) == 0);
+    unsetenv("SI_KV_FP32");
+    setenv("SI_KV_FP16", "1", 1);
+    CHECK(resolveKvDtype(0) == 1);
+    setenv("SI_KV_FP16", "0", 1);
+    CHECK(resolveKvDtype(1) == 0);
+    setenv("SI_KV_FP16", "1", 1);
+    setenv("SI_KV_FP32", "1", 1); // SI_KV_FP16 wins when both are set
+    CHECK(resolveKvDtype(0) == 1);
+    unsetenv("SI_KV_FP16");
+    unsetenv("SI_KV_FP32");
+}
+
 int main(int argc, char ** argv) {
     const std::string cfg_dir = argc > 1 ? argv[1] : "configs";
     test_qwen4(cfg_dir);
     test_tiny(cfg_dir);
     test_reject();
+    test_kv_dtype_override();
     if (g_fail == 0) {
         ModelSpec s;
         std::string err;

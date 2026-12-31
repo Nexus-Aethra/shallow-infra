@@ -191,6 +191,12 @@ bool resolved_indexer(const ModelSpec & spec, const LayerSpec & layer);
 bool parse_model_spec_json(const std::string & text, ModelSpec & out, std::string * err);
 bool load_model_spec_file(const std::string & path, ModelSpec & out, std::string * err);
 bool validate_model_spec(const ModelSpec & spec, std::string * err);
+
+// Resolve the effective KV dtype (0=f32, 1=f16) from the model spec with
+// explicit runtime overrides: SI_KV_FP16=1/0 and SI_KV_FP32=1 take precedence
+// over attention.kv_dtype so the default (FP16 on Qwen4) can be A/B'd or
+// rolled back to the FP32 reference path without editing the config.
+int resolveKvDtype(int spec_kv_dtype);
 std::string model_spec_summary(const ModelSpec & spec);
 
 } // namespace si

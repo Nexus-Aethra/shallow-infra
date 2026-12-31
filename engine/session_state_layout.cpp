@@ -87,11 +87,7 @@ ModelLayout buildModelLayout(const ModelSpec & spec, int max_positions_override,
         if (ls.kind == LayerKind::Attention) {
             L.is_attention = true;
             L.attn = resolved_attention(spec, ls);
-            static const bool si_kv_fp16_env = []() {
-                const char * v = std::getenv("SI_KV_FP16");
-                return v && v[0] == '1';
-            }();
-            const int elem = si_kv_fp16_env ? 2 : kvElemBytes(L.attn.kv_dtype);
+            const int elem = kvElemBytes(resolveKvDtype(L.attn.kv_dtype));
             L.kv_token_bytes = 2 * L.attn.kv_dim() * elem;
             L.kv_page_bytes = static_cast<size_t>(L.attn.page_tokens) *
                               static_cast<size_t>(L.kv_token_bytes);
