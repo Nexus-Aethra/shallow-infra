@@ -12,6 +12,7 @@
 #include "gfx906_qsa_attention_abi.h"
 #include "gfx906_qsa_attention_q2.h"
 #include "gfx906_qsa_attention_q3.h"
+#include "gfx906_qsa_attention_q4.h"
 #include "mi50_card_api.h"
 #include "gfx906_qsa_device_common.cuh"
 
@@ -689,12 +690,19 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
     if (quad_ok && !(q2env && q2env[0] == '0') &&
         !(q3env && q3env[0] == '0')) {
         const char * d2env = std::getenv("SI_QSA_ATTN_Q3_DOT2");
+        const char * q4env = std::getenv("SI_QSA_ATTN_Q4");
+        const bool use_dot2 = !(d2env && d2env[0] == '0');
+        if (sizeof(T) == 2 && use_dot2 && !(q4env && q4env[0] == '0'))
+            return si_gfx906_qsa_attn_q4_launch(stream, q, k_pool, v_pool,
+                block_table, cells, cells_count, out, err_code, M, pos0,
+                n_heads, n_kv_heads, hd, page_tokens, page_shift,
+                n_phys_pages, n_logical_pages, page_stride_elems,
+                cells_stride, dense, has_gate, scale, 1);
         return si_gfx906_qsa_attn_q3_launch(stream, q, k_pool, v_pool,
             block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
             n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
             n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
-            scale, sizeof(T) == 2 ? 1 : 0,
-            !(d2env && d2env[0] == '0'));
+            scale, sizeof(T) == 2 ? 1 : 0, use_dot2);
     }
     if (quad_ok && !(q2env && q2env[0] == '0')) {
         return si_gfx906_qsa_attn_q2_launch(stream, q, k_pool, v_pool,
