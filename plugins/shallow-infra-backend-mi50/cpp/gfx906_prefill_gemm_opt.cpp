@@ -304,13 +304,15 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         const bool sdot_shape_ok =
             (sdot_only_mask == 0 || (sdot_only_mask & sdot_cat) != 0) &&
             (sdot_skip_mask & sdot_cat) == 0;
-        // Default enables only the validated gdn_proj (12288x2048) category;
-        // other shapes stay on the FP32 tile kernel (router-tie gate), and
+        // Default enables the validated gdn_proj, out (2048x4096, split/PQ
+        // reservation), attn_q, and hc_down/hc_up categories; other shapes
+        // stay on the FP32 tile kernel (router-tie gate), and
         // SI_PREFILL_Q8_SDOT=2 opts in the full set.  All paths (including
         // explicit env opts) require m >= 128 so chunk32/single-token stay on
         // the exact FP32 tile kernel.  SI_PREFILL_Q8_SDOT_EXTRA adds extra
         // categories to the default mask for experiments.
-        constexpr unsigned kSdotDefaultMask = (1u << 0) | (1u << 2) | (1u << 5) | (1u << 6);
+        constexpr unsigned kSdotDefaultMask =
+            (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6);
         const unsigned sdot_def_mask = kSdotDefaultMask | sdot_extra_mask;
         const int q8_sdot = (m >= 128 && sdot_shape_ok)
             ? ((q8_sdot_env >= 0)
