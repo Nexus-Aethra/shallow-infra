@@ -491,6 +491,11 @@ SdotSplit sdot_choose_split(int rows, int cols, int m, float * ws,
     // Same split rule as the FP32 tile kernel so chunked prefill accumulates
     // in an identical fixed order.
     int n_split = 1;
+    const int nbq = cols >> 5;
+    const size_t qfl =
+        (static_cast<size_t>(TwoLevel ? 2 : 1) * m * cols + 3) / 4 +
+        static_cast<size_t>(m) * nbq;
+    const bool need_pq = (ws != nullptr && rows >= SDOT_PQ_MIN_ROWS);
     if (cols >= 512) {
         const int bb = (rows + 63) / 64;
         if (bb < 160) {
@@ -501,11 +506,22 @@ SdotSplit sdot_choose_split(int rows, int cols, int m, float * ws,
             if (s < 1) s = 1;
             int p = 1;
             while (p * 2 <= s) p *= 2;
-            int kps = (cols / p + 31) / 32 * 32;
-            const int reff = std::max(1, (cols + kps - 1) / kps);
-            const size_t need =
-                static_cast<size_t>(reff) * static_cast<size_t>(m) * rows;
-            if (ws != nullptr && ws_floats >= need) n_split = reff;
+            // Reserve prequant scratch in the workspace budget so splits are
+            // chosen with prequantization enabled; halve the split if the
+            // target split plus quant scratch would not fit.
+            while (p >= 1) {
+                const int kps_t = (cols / p + 31) / 32 * 32;
+                const int reff_t = std::max(1, (cols + kps_t - 1) / kps_t);
+                const size_t need = static_cast<size_t>(reff_t) *
+                                    static_cast<size_t>(m) * rows;
+                const size_t qneed = (reff_t > 1 && need_pq) ? qfl : 0;
+                if (ws != nullptr && ws_floats >= need + qneed) {
+                    n_split = reff_t;
+                    break;
+                }
+                if (p == 1) break;
+                p >>= 1;
+            }
         }
     }
     int kps = cols;
