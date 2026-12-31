@@ -187,7 +187,7 @@ __device__ __forceinline__ uint32_t v4q_s8_q6(uint32_t v) {
 // ---------------------------------------------------------------------------
 // LDS staging: quantized bytes + {scale, float(sum_qx)} metadata per token.
 // ---------------------------------------------------------------------------
-template <int T>
+template <int T, int Stages = 3>
 __device__ __forceinline__ void v4q_stage_gu(
     const int8_t * __restrict__ qx, const int8_t * __restrict__ qx_lo,
     const int8_t * __restrict__ qx_lo2,
@@ -205,11 +205,13 @@ __device__ __forceinline__ void v4q_stage_gu(
         const size_t off = static_cast<size_t>(tok) * hidden + slice_off + (b << 4);
         const uint4 vh = *reinterpret_cast<const uint4 *>(qx + off);
         const uint4 vm = *reinterpret_cast<const uint4 *>(qx_lo + off);
-        const uint4 vl = *reinterpret_cast<const uint4 *>(qx_lo2 + off);
         const int ph = v4q_gu_q_phys(b);
         reinterpret_cast<uint4 *>(sh_hi)[t * 32 + ph] = vh;
         reinterpret_cast<uint4 *>(sh_lo)[t * 32 + ph] = vm;
-        reinterpret_cast<uint4 *>(sh_lo2)[t * 32 + ph] = vl;
+        if constexpr (Stages == 3) {
+            const uint4 vl = *reinterpret_cast<const uint4 *>(qx_lo2 + off);
+            reinterpret_cast<uint4 *>(sh_lo2)[t * 32 + ph] = vl;
+        }
         const size_t mi = static_cast<size_t>(tok) * nblk + sblk + b;
         reinterpret_cast<float2 *>(sh_meta)[t * 32 + v4q_gu_meta_phys(b)] =
             make_float2(qscale[mi], static_cast<float>(qsum[mi]));
@@ -252,7 +254,7 @@ __device__ __forceinline__ void v4q_stage_down(
 // ---------------------------------------------------------------------------
 // Gate/up kernel: 16 lanes/row, 4 rows/warp, 16 rows/block; T-token tiles.
 // ---------------------------------------------------------------------------
-template <int KindGu, int T, int MB>
+template <int KindGu, int T, int MB, int Stages = 3>
 __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
     const uint8_t * __restrict__ gate_slots,
     const uint8_t * __restrict__ up_slots,
@@ -292,7 +294,7 @@ __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
     uint8_t * sh_hi = sh_mem;
     uint8_t * sh_lo = sh_mem + T * 512;
     uint8_t * sh_lo2 = sh_mem + T * 1024;
-    float2 * sh_meta = reinterpret_cast<float2 *>(sh_mem + T * 1536);
+    float2 * sh_meta = reinterpret_cast<float2 *>(sh_mem + T * (Stages == 3 ? 1536 : 1024));
     int * sh_tok = reinterpret_cast<int *>(sh_meta + T * 32);
 
     const int nb = hidden >> 8;
@@ -344,7 +346,7 @@ __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
                 __builtin_memcpy(&qhg, bg.qh + half * 16, sizeof(uint4));
                 __builtin_memcpy(&qhu, bu.qh + half * 16, sizeof(uint4));
             }
-            v4q_stage_gu<T>(q_x, q_x_lo, q_x_lo2, q_x_scale, q_x_sum, sh_tok, tn,
+            v4q_stage_gu<T, Stages>(q_x, q_x_lo, q_x_lo2, q_x_scale, q_x_sum, sh_tok, tn,
                             hidden, it * 512, sh_hi, sh_lo, sh_lo2, sh_meta);
             __syncthreads();
 
@@ -382,16 +384,24 @@ __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
                 if (full || t < tn) {
                     const uint4 ql = reinterpret_cast<const uint4 *>(sh_hi)[t * 32 + q_lo_blk];
                     const uint4 ql2 = reinterpret_cast<const uint4 *>(sh_lo)[t * 32 + q_lo_blk];
-                    const uint4 ql3 = reinterpret_cast<const uint4 *>(sh_lo2)[t * 32 + q_lo_blk];
                     const uint4 qhx = reinterpret_cast<const uint4 *>(sh_hi)[t * 32 + q_hi_blk];
                     const uint4 qhx2 = reinterpret_cast<const uint4 *>(sh_lo)[t * 32 + q_hi_blk];
-                    const uint4 qhx3 = reinterpret_cast<const uint4 *>(sh_lo2)[t * 32 + q_hi_blk];
                     const float2 ml = sh_meta[t * 32 + m_lo_blk];
                     const float2 mh = sh_meta[t * 32 + m_hi_blk];
-                    const int gdl = v4q_dot4_3s(g_lo, ql, ql2, ql3);
-                    const int gdh = v4q_dot4_3s(g_hi, qhx, qhx2, qhx3);
-                    const int udl = v4q_dot4_3s(u_lo, ql, ql2, ql3);
-                    const int udh = v4q_dot4_3s(u_hi, qhx, qhx2, qhx3);
+                    int gdl, gdh, udl, udh;
+                    if constexpr (Stages == 3) {
+                        const uint4 ql3 = reinterpret_cast<const uint4 *>(sh_lo2)[t * 32 + q_lo_blk];
+                        const uint4 qhx3 = reinterpret_cast<const uint4 *>(sh_lo2)[t * 32 + q_hi_blk];
+                        gdl = v4q_dot4_3s(g_lo, ql, ql2, ql3);
+                        gdh = v4q_dot4_3s(g_hi, qhx, qhx2, qhx3);
+                        udl = v4q_dot4_3s(u_lo, ql, ql2, ql3);
+                        udh = v4q_dot4_3s(u_hi, qhx, qhx2, qhx3);
+                    } else {
+                        gdl = v4q_dot4_2s(g_lo, ql, ql2);
+                        gdh = v4q_dot4_2s(g_hi, qhx, qhx2);
+                        udl = v4q_dot4_2s(u_lo, ql, ql2);
+                        udh = v4q_dot4_2s(u_hi, qhx, qhx2);
+                    }
                     const float sx_l = ml.x, sx_h = mh.x;
                     ga[t] = fmaf(gs0 * sx_l, static_cast<float>(gdl), ga[t]);
                     ga[t] = fmaf(gm0 * sx_l, ml.y, ga[t]);
@@ -656,22 +666,22 @@ inline bool v4q_enabled(const SiGfxMoeGroupedArgs & a) {
     return true;
 }
 
-template <int KindGu, int KindDown, int TGu, int TDn, int Stages = 3>
+template <int KindGu, int KindDown, int TGu, int TDn, int DStages = 3, int GStages = 3>
 inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
                          size_t rb_gu, size_t rb_d, float * assign_out) {
     const int n_assign = a.n_tokens * a.top_k;
     const unsigned qblocks_x =
         static_cast<unsigned>((static_cast<size_t>(a.n_tokens) *
                                static_cast<size_t>(a.hidden >> 4) + kThreads - 1) / kThreads);
-    v4q_quant16_kernel<<<qblocks_x, kThreads, 0, stream>>>(
+    v4q_quant16_kernel<GStages><<<qblocks_x, kThreads, 0, stream>>>(
         a.x, a.q_x, a.q_x_lo, a.q_x_scale, a.q_x_sum, a.n_tokens, a.hidden);
 
-    const size_t gu_qbytes = static_cast<size_t>(TGu) * 1536;
+    const size_t gu_qbytes = static_cast<size_t>(TGu) * (GStages == 3 ? 1536 : 1024);
     const size_t gu_meta = static_cast<size_t>(TGu) * 32 * sizeof(float2);
     const size_t gu_lds = ((gu_qbytes + gu_meta + TGu * sizeof(int)) + 15u) & ~size_t(15u);
     const unsigned gu_gx = static_cast<unsigned>((a.ff + 15) / 16);
     const dim3 gg(gu_gx, static_cast<unsigned>(a.n_experts));
-    moe_gu_grouped_v4q_kernel<KindGu, TGu, 2><<<gg, kThreads, gu_lds, stream>>>(
+    moe_gu_grouped_v4q_kernel<KindGu, TGu, 2, GStages><<<gg, kThreads, gu_lds, stream>>>(
         static_cast<const uint8_t *>(a.gate_slots),
         static_cast<const uint8_t *>(a.up_slots),
         a.slot_map, a.assign_counts, a.assign_ends,
@@ -684,16 +694,16 @@ inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
     const unsigned qblocks_h =
         static_cast<unsigned>((static_cast<size_t>(n_assign) *
                                static_cast<size_t>(a.ff >> 4) + kThreads - 1) / kThreads);
-    v4q_quant16_kernel<Stages><<<qblocks_h, kThreads, 0, stream>>>(
+    v4q_quant16_kernel<DStages><<<qblocks_h, kThreads, 0, stream>>>(
         static_cast<const float *>(a.scratch), a.q_h, a.q_h_lo,
         a.q_h_scale, a.q_h_sum, n_assign, a.ff);
 
-    const size_t dn_qbytes = static_cast<size_t>(TDn) * (Stages == 3 ? 768 : 512);
+    const size_t dn_qbytes = static_cast<size_t>(TDn) * (DStages == 3 ? 768 : 512);
     const size_t dn_meta = static_cast<size_t>(TDn) * 16 * sizeof(float2);
     const size_t dn_lds = ((dn_qbytes + dn_meta) + 15u) & ~size_t(15u);
     const unsigned dn_gx = static_cast<unsigned>((a.hidden + 31) / 32);
     const dim3 dg(dn_gx, static_cast<unsigned>(a.n_experts));
-    moe_down_grouped_v4q_kernel<KindDown, TDn, 2, Stages><<<dg, kThreads, dn_lds, stream>>>(
+    moe_down_grouped_v4q_kernel<KindDown, TDn, 2, DStages><<<dg, kThreads, dn_lds, stream>>>(
         static_cast<const uint8_t *>(a.down_slots),
         a.slot_map, a.assign_counts, a.assign_ends, a.token_weights,
         a.q_h, a.q_h_lo, a.q_h_lo + static_cast<size_t>(n_assign) * a.ff,
@@ -714,12 +724,15 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
         if (!a.assign_token || !a.assign_counts || !a.assign_ends || !assign_out)
             return false;
         if (!v4q_enabled(a)) return false;
-        static const bool force_t16 = []() -> bool {
+        static const int t16mode = []() -> int {
             const char * e = getenv("SI_MOE_V4Q_T16");
-            return e != nullptr && e[0] == '1';
+            if (e == nullptr || !e[0]) return 0;   // auto: n_tokens >= 384
+            if (e[0] == '0') return -1;             // disable auto/force
+            if (e[0] == '1') return 1;              // force T16
+            return 0;
         }();
-        // Opt-in T16 (env SI_MOE_V4Q_T16=1 or SI_MOE_V4Q_T_GU=16); default T8.
-        const bool avg16 = force_t16;
+        // GU T16 default for chunk>=384 tokens (env T16=0 disables, =1 forces).
+        const bool avg16 = (t16mode == 1) || (t16mode == 0 && a.n_tokens >= 384);
         const int tgu = v4q_env_int("SI_MOE_V4Q_T_GU", avg16 ? 16 : 8);
         // Down T16 lowers occupancy (VPR 82->90 drops 3->2 waves/SIMD); keep T8.
         const int tdn = v4q_env_int("SI_MOE_V4Q_T_DN", 8);
@@ -727,7 +740,26 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
         // default keeps 3-stage to preserve long-context accuracy budget.
         const char * d2e = getenv("SI_MOE_V4Q_DOWN2");
         const bool use_d2 = d2e && (d2e[0] == '1' || (d2e[0] == 'q' && KindDown == 2));
-        if (tgu >= 16) {
+        static const int chunk_env = []() -> int {
+            const char * e = getenv("SI_PREFILL_CHUNK_TOKENS");
+            return (e && e[0]) ? atoi(e) : 0;
+        }();
+        const char * g2e = getenv("SI_MOE_V4Q_GU2");
+        bool use_gu2;
+        if (g2e && g2e[0] == '0') use_gu2 = false;
+        else if (g2e && g2e[0] == '1') use_gu2 = true;
+        else if (chunk_env >= 128) use_gu2 = (a.n_tokens >= 16);
+        else use_gu2 = (a.n_tokens >= 128);
+        // GU2 and down2 are mutually exclusive by default; explicit GU2=1 wins.
+        if (use_d2 && !(g2e && g2e[0] == '1')) use_gu2 = false;
+        if (use_gu2 && tdn >= 8) {
+            if (tgu >= 16)
+                launch_v4q_t<KindGu, KindDown, 16, 8, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+            else if (tgu >= 8)
+                launch_v4q_t<KindGu, KindDown, 8, 8, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+            else
+                launch_v4q_t<KindGu, KindDown, 4, 8, 3, 2>(stream, a, rb_gu, rb_d, assign_out);
+        } else if (tgu >= 16) {
             if (use_d2)
                 launch_v4q_t<KindGu, KindDown, 16, 8, 2>(stream, a, rb_gu, rb_d, assign_out);
             else if (tdn >= 16)
