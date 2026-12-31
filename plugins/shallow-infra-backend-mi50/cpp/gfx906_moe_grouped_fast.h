@@ -19,6 +19,7 @@
 #include "gfx906_moe_grouped_v4.h"
 #include "gfx906_moe_grouped_v4s.h"
 #include "gfx906_moe_grouped_v4t.h"
+#include "gfx906_moe_grouped_v4q.h"
 
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -552,6 +553,11 @@ bool launch_fast_pair(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
         // tile of T tokens instead of re-decoding per assignment.
         const bool grouped_ok = a.sorted_assign && assign_out &&
                                 a.assign_token && a.assign_counts && a.assign_ends;
+        if (grouped_ok && siw1_v4q::v4q_enabled(a)) {
+            if (siw1_v4q::launch_v4q_grouped<KindGu, KindDown>(
+                    stream, a, rb_gu, rb_d, assign_out))
+                return true;
+        }
         if (grouped_ok && siw1_v4::v4_env_enabled(a)) {
             if (siw1_v4::launch_v4_grouped<KindGu, KindDown>(
                     stream, a, rb_gu, rb_d, assign_out))
