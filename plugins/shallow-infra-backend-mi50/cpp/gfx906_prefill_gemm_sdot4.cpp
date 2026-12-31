@@ -288,7 +288,7 @@ __device__ __forceinline__ void sdot_compute(
     const int row[4] = {c_tx, c_tx + 16, c_tx + 32, c_tx + 48};
     int32_t sh[4][4];
     int32_t sl[4][4];
-    #pragma unroll 2
+    #pragma unroll
     for (int kw2 = 0; kw2 < 4; ++kw2) {
         int32_t b[4][2];
         #pragma unroll
