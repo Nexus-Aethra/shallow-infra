@@ -423,24 +423,39 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
 // independent of the chunk size (bit-identical across chunk32/128/256 and to
 // the previous BN=32 kernel).
 
-constexpr int kF32Threads = 128;
-constexpr int kF32BM = 32;
-constexpr int kF32BN = 64;
 constexpr int kF32BK = 32;
-constexpr int kF32S = 36;
 
+// F32 tiled GEMM configs: historical 128-thread BM32 tile and a 256-thread
+// BM64 tile (same 4x4 microtile and per-output K order; bit-identical).
+template <int THREADS_, int TY_, int TR_>
+struct F32Cfg {
+    static constexpr int THREADS = THREADS_;
+    static constexpr int TY = TY_;
+    static constexpr int TR = TR_;
+    static constexpr int TX = 16;
+    static constexpr int BM = TY * TR;
+    static constexpr int BN = 64;
+    static constexpr int S = 36;
+    static constexpr int A_F4 = BM * 8 / THREADS;
+    static constexpr int W_F4 = BN * 8 / THREADS;
+};
+using F32CfgBM32 = F32Cfg<128, 8, 4>;
+using F32CfgBM64 = F32Cfg<256, 16, 4>;
+
+template <class C>
 struct F32Stage {
-    float4 x[2];
-    float4 w[4];
+    float4 x[C::A_F4];
+    float4 w[C::W_F4];
 };
 
+template <class C>
 __device__ __forceinline__ void f32_stage_load(
     const float * __restrict__ w, const float * __restrict__ x,
     int rows, int cols, int m, int row0, int tok0, int k0,
-    bool full_tok, bool full_row, int tid, F32Stage & s) {
+    bool full_tok, bool full_row, int tid, F32Stage<C> & s) {
     #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-        const int p = tid + u * kF32Threads;
+    for (int u = 0; u < C::A_F4; ++u) {
+        const int p = tid + u * C::THREADS;
         const int t = p >> 3;
         const int kl = (p & 7) * 4;
         const int gt = tok0 + t;
@@ -459,8 +474,8 @@ __device__ __forceinline__ void f32_stage_load(
         s.x[u] = v;
     }
     #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-        const int p = tid + u * kF32Threads;
+    for (int u = 0; u < C::W_F4; ++u) {
+        const int p = tid + u * C::THREADS;
         const int r = p >> 3;
         const int kl = (p & 7) * 4;
         const int gr = row0 + r;
@@ -479,24 +494,26 @@ __device__ __forceinline__ void f32_stage_load(
         s.w[u] = v;
     }
 }
+template <class C>
 __device__ __forceinline__ void f32_stage_store(
     float * __restrict__ Xs, float * __restrict__ Ws, int tid,
-    const F32Stage & s) {
+    const F32Stage<C> & s) {
     #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-        const int p = tid + u * kF32Threads;
+    for (int u = 0; u < C::A_F4; ++u) {
+        const int p = tid + u * C::THREADS;
         const int t = p >> 3;
         const int kl = (p & 7) * 4;
-        __builtin_memcpy(&Xs[t * kF32S + kl], &s.x[u], 16);
+        __builtin_memcpy(&Xs[t * C::S + kl], &s.x[u], 16);
     }
     #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-        const int p = tid + u * kF32Threads;
+    for (int u = 0; u < C::W_F4; ++u) {
+        const int p = tid + u * C::THREADS;
         const int r = p >> 3;
         const int kl = (p & 7) * 4;
-        __builtin_memcpy(&Ws[r * kF32S + kl], &s.w[u], 16);
+        __builtin_memcpy(&Ws[r * C::S + kl], &s.w[u], 16);
     }
 }
+template <class C>
 __device__ __forceinline__ void f32_compute_tile(
     float acc[4][4], const float * __restrict__ Xs,
     const float * __restrict__ Ws, int c_tx, int c_ty) {
@@ -505,16 +522,16 @@ __device__ __forceinline__ void f32_compute_tile(
         float a[4][4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int tok = c_ty + i * 8;
-            __builtin_memcpy(&a[i][0], &Xs[tok * kF32S + k0], 16);
+            const int tok = c_ty + i * C::TY;
+            __builtin_memcpy(&a[i][0], &Xs[tok * C::S + k0], 16);
         }
         #pragma unroll
         for (int jb = 0; jb < 2; ++jb) {
             float b0[4], b1[4];
             const int row0 = c_tx + (jb * 2 + 0) * 16;
             const int row1 = c_tx + (jb * 2 + 1) * 16;
-            __builtin_memcpy(b0, &Ws[row0 * kF32S + k0], 16);
-            __builtin_memcpy(b1, &Ws[row1 * kF32S + k0], 16);
+            __builtin_memcpy(b0, &Ws[row0 * C::S + k0], 16);
+            __builtin_memcpy(b1, &Ws[row1 * C::S + k0], 16);
             #pragma unroll
             for (int kk = 0; kk < 4; ++kk)
                 #pragma unroll
@@ -525,12 +542,13 @@ __device__ __forceinline__ void f32_compute_tile(
         }
     }
 }
+template <class C>
 __device__ __forceinline__ void f32_store_tile(
     const float acc[4][4], float * __restrict__ dst, int rows, int m,
     int row0, int tok0, bool full_row, bool full_tok, int c_tx, int c_ty) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int gt = tok0 + c_ty + i * 8;
+        const int gt = tok0 + c_ty + i * C::TY;
         if (!full_tok && gt >= m) continue;
         float * rowp = dst + static_cast<size_t>(gt) * rows;
         #pragma unroll
@@ -540,21 +558,22 @@ __device__ __forceinline__ void f32_store_tile(
         }
     }
 }
-__global__ __launch_bounds__(kF32Threads) void prefill_f32_gemm_kernel(
+template <class C>
+__global__ __launch_bounds__(C::THREADS) void prefill_f32_gemm_kernel(
     const float * __restrict__ w, const float * __restrict__ x,
     float * __restrict__ y, float * __restrict__ ws,
     int rows, int cols, int m, int k_per_split, int n_split) {
-    __shared__ __align__(16) float Xs[kF32BM * kF32S];
-    __shared__ __align__(16) float Ws[kF32BN * kF32S];
+    __shared__ __align__(16) float Xs[C::BM * C::S];
+    __shared__ __align__(16) float Ws[C::BN * C::S];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int split = static_cast<int>(blockIdx.y);
-    const int row0 = static_cast<int>(blockIdx.x) * kF32BN;
-    const int tok0 = static_cast<int>(blockIdx.z) * kF32BM;
+    const int row0 = static_cast<int>(blockIdx.x) * C::BN;
+    const int tok0 = static_cast<int>(blockIdx.z) * C::BM;
     const int k_start = split * k_per_split;
     const int k_end = min(cols, k_start + k_per_split);
-    const bool full_row = (row0 + kF32BN <= rows);
-    const bool full_tok = (tok0 + kF32BM <= m);
+    const bool full_row = (row0 + C::BN <= rows);
+    const bool full_tok = (tok0 + C::BM <= m);
 
     float acc[4][4];
     #pragma unroll
@@ -565,31 +584,31 @@ __global__ __launch_bounds__(kF32Threads) void prefill_f32_gemm_kernel(
     if (k_start < k_end) {
         const int c_tx = tid & 15;
         const int c_ty = tid >> 4;
-        F32Stage cur;
-        f32_stage_load(w, x, rows, cols, m, row0, tok0, k_start, full_tok,
-                       full_row, tid, cur);
-        f32_stage_store(Xs, Ws, tid, cur);
+        F32Stage<C> cur;
+        f32_stage_load<C>(w, x, rows, cols, m, row0, tok0, k_start, full_tok,
+                          full_row, tid, cur);
+        f32_stage_store<C>(Xs, Ws, tid, cur);
         __syncthreads();
         for (int k0 = k_start; k0 < k_end; k0 += kF32BK) {
             const bool more = (k0 + kF32BK < k_end);
-            F32Stage nxt;
+            F32Stage<C> nxt;
             if (more)
-                f32_stage_load(w, x, rows, cols, m, row0, tok0, k0 + kF32BK,
-                               full_tok, full_row, tid, nxt);
-            f32_compute_tile(acc, Xs, Ws, c_tx, c_ty);
+                f32_stage_load<C>(w, x, rows, cols, m, row0, tok0, k0 + kF32BK,
+                                  full_tok, full_row, tid, nxt);
+            f32_compute_tile<C>(acc, Xs, Ws, c_tx, c_ty);
             if (more) {
                 __syncthreads();
-                f32_stage_store(Xs, Ws, tid, nxt);
+                f32_stage_store<C>(Xs, Ws, tid, nxt);
                 __syncthreads();
             }
         }
     }
     if (n_split > 1) {
-        f32_store_tile(acc, ws + static_cast<size_t>(split) * m * rows, rows, m,
-                       row0, tok0, full_row, full_tok, tid & 15, tid >> 4);
+        f32_store_tile<C>(acc, ws + static_cast<size_t>(split) * m * rows, rows,
+                          m, row0, tok0, full_row, full_tok, tid & 15, tid >> 4);
     } else {
-        f32_store_tile(acc, y, rows, m, row0, tok0, full_row, full_tok,
-                       tid & 15, tid >> 4);
+        f32_store_tile<C>(acc, y, rows, m, row0, tok0, full_row, full_tok,
+                          tid & 15, tid >> 4);
     }
 }
 __global__ void prefill_f32_reduce_ws_kernel(
@@ -653,13 +672,30 @@ int launch_f32_tiled(hipStream_t stream, const float * w, const float * x,
             sp.kps = cols;
         }
     }
-    const int rb = (rows + kF32BN - 1) / kF32BN;
-    const int tb = (m + kF32BM - 1) / kF32BM;
-    const dim3 grid(static_cast<unsigned>(rb),
-                    static_cast<unsigned>(sp.reff),
-                    static_cast<unsigned>(tb));
-    prefill_f32_gemm_kernel<<<grid, kF32Threads, 0, stream>>>(
-        w, x, y, ws, rows, cols, m, sp.kps, sp.reff);
+    static const int bm64_env = [] {
+        const char * e = std::getenv("SI_PREFILL_F32_TILE_BM64");
+        if (!e || !e[0]) return -1;
+        return std::atoi(e) == 0 ? 0 : 1;
+    }();
+    const bool use_bm64 = bm64_env == 1 ||
+        (bm64_env != 0 && m >= 64 &&
+         ((m + 63) / 64) * 64 <= ((m + 31) / 32) * 32);
+    const int rb = (rows + 63) / 64;
+    if (use_bm64) {
+        const int tb = (m + 63) / 64;
+        const dim3 grid(static_cast<unsigned>(rb),
+                        static_cast<unsigned>(sp.reff),
+                        static_cast<unsigned>(tb));
+        prefill_f32_gemm_kernel<F32CfgBM64><<<grid, 256, 0, stream>>>(
+            w, x, y, ws, rows, cols, m, sp.kps, sp.reff);
+    } else {
+        const int tb = (m + 31) / 32;
+        const dim3 grid(static_cast<unsigned>(rb),
+                        static_cast<unsigned>(sp.reff),
+                        static_cast<unsigned>(tb));
+        prefill_f32_gemm_kernel<F32CfgBM32><<<grid, 128, 0, stream>>>(
+            w, x, y, ws, rows, cols, m, sp.kps, sp.reff);
+    }
     if (sp.reff > 1) {
         const size_t total = static_cast<size_t>(m) * rows;
         const size_t active = ((total & 3) == 0) ? (total >> 2) : total;
