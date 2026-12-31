@@ -17,6 +17,7 @@
 #include <hip/hip_fp16.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -77,8 +78,8 @@ __device__ __forceinline__ float dot2_half2_q4(const __half2 * qh, const __half2
     return d0 + d1;
 }
 
-template <int DPL, bool POW2>
-__global__ void __launch_bounds__(64) qsa_attn_prefill_q4_kernel(
+template <int DPL, bool POW2, int NW>
+__global__ void __launch_bounds__(64 * NW) qsa_attn_prefill_q4_kernel(
     const float * __restrict__ q,
     const __half * __restrict__ k_pool,
     const __half * __restrict__ v_pool,
@@ -91,13 +92,16 @@ __global__ void __launch_bounds__(64) qsa_attn_prefill_q4_kernel(
     int page_tokens, int page_shift, int n_phys_pages, int n_logical_pages,
     int page_stride_elems, int cells_stride, int dense, int has_gate,
     float scale) {
-    const int lane = static_cast<int>(threadIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 6;
+    const int lane = tid & 63;
     const int hsub = lane >> 4;
     const int slane = lane & 15;
-    const int nhb = n_heads >> 2;
+    const int hpb = 4 * NW;
+    const int nhb = n_heads / hpb;
     const int bid = static_cast<int>(blockIdx.x);
     const int m = bid / nhb;
-    const int h = (bid % nhb) * 4 + hsub;
+    const int h = (bid % nhb) * hpb + wid * 4 + hsub;
 
     const int group = n_heads / n_kv_heads;
     const int kvh = h / group;
@@ -336,7 +340,7 @@ __global__ void __launch_bounds__(64) qsa_attn_prefill_q4_kernel(
     }
 }
 
-template <int DPL, bool POW2>
+template <int DPL, bool POW2, int NW>
 int q4_launch_dpl(void * stream, const float * q, const __half * k_pool,
                   const __half * v_pool, const int32_t * block_table,
                   const int32_t * cells, const int32_t * cells_count,
@@ -346,8 +350,8 @@ int q4_launch_dpl(void * stream, const float * q, const __half * k_pool,
                   int page_stride_elems, int cells_stride, int dense,
                   int has_gate, float scale) {
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    const int grid = M * (n_heads >> 2);
-    qsa_attn_prefill_q4_kernel<DPL, POW2><<<grid, 64, 0, s>>>(
+    const int grid = M * (n_heads / (4 * NW));
+    qsa_attn_prefill_q4_kernel<DPL, POW2, NW><<<grid, 64 * NW, 0, s>>>(
         q, k_pool, v_pool, block_table, cells, cells_count, out, err_code,
         M, pos0, n_heads, n_kv_heads, hd, page_tokens, page_shift,
         n_phys_pages, n_logical_pages, page_stride_elems, cells_stride, dense,
@@ -366,18 +370,51 @@ int q4_dispatch_dpl(void * stream, const float * q, const __half * k_pool,
                     int page_shift, int n_phys_pages, int n_logical_pages,
                     int page_stride_elems, int cells_stride, int dense,
                     int has_gate, float scale) {
-    if (hd == 128)
-        return q4_launch_dpl<8, POW2>(stream, q, k_pool, v_pool, block_table,
-            cells, cells_count, out, err_code, M, pos0, n_heads, n_kv_heads,
-            hd, page_tokens, page_shift, n_phys_pages, n_logical_pages,
-            page_stride_elems, cells_stride, dense, has_gate, scale);
+    const char * hgenv = std::getenv("SI_QSA_ATTN_HG");
+    int hg = (hgenv && hgenv[0]) ? std::atoi(hgenv) : 0;
+    const int group = n_heads / n_kv_heads;
+    const bool hg1_ok = (n_heads % 8) == 0 && (group % 8) == 0;
+    const bool hg2_ok = (n_heads % 16) == 0;
+    if (hg == 1 && !hg1_ok) hg = 0;
+    if (hg == 2 && !hg2_ok) hg = 0;
+    if (hd == 128) {
+        if (hg == 2)
+            return q4_launch_dpl<8, POW2, 4>(stream, q, k_pool, v_pool,
+                block_table, cells, cells_count, out, err_code, M, pos0,
+                n_heads, n_kv_heads, hd, page_tokens, page_shift,
+                n_phys_pages, n_logical_pages, page_stride_elems,
+                cells_stride, dense, has_gate, scale);
+        if (hg == 1)
+            return q4_launch_dpl<8, POW2, 2>(stream, q, k_pool, v_pool,
+                block_table, cells, cells_count, out, err_code, M, pos0,
+                n_heads, n_kv_heads, hd, page_tokens, page_shift,
+                n_phys_pages, n_logical_pages, page_stride_elems,
+                cells_stride, dense, has_gate, scale);
+        return q4_launch_dpl<8, POW2, 1>(stream, q, k_pool, v_pool,
+            block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
+            n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
+            n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
+            scale);
+    }
     if (hd != 256)
         return si_gfx906_qsa_attn_q3_launch(stream, q, k_pool, v_pool,
             block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
             n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
             n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
             scale, 1, 1);
-    return q4_launch_dpl<16, POW2>(stream, q, k_pool, v_pool, block_table,
+    if (hg == 2)
+        return q4_launch_dpl<16, POW2, 4>(stream, q, k_pool, v_pool,
+            block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
+            n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
+            n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
+            scale);
+    if (hg == 1)
+        return q4_launch_dpl<16, POW2, 2>(stream, q, k_pool, v_pool,
+            block_table, cells, cells_count, out, err_code, M, pos0, n_heads,
+            n_kv_heads, hd, page_tokens, page_shift, n_phys_pages,
+            n_logical_pages, page_stride_elems, cells_stride, dense, has_gate,
+            scale);
+    return q4_launch_dpl<16, POW2, 1>(stream, q, k_pool, v_pool, block_table,
         cells, cells_count, out, err_code, M, pos0, n_heads, n_kv_heads, hd,
         page_tokens, page_shift, n_phys_pages, n_logical_pages,
         page_stride_elems, cells_stride, dense, has_gate, scale);

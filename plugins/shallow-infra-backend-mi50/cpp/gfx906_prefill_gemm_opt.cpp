@@ -13,6 +13,7 @@
 #include "gfx906_prefill_gemm_f16.h"
 #include "gfx906_prefill_gemm_q8s.h"
 #include "gfx906_prefill_gemm_tile.h"
+#include "gfx906_prefill_gemm_sdot4.h"
 
 #include "mi50_card_api.h"
 #include "gfx906_w3_common.h"
@@ -213,6 +214,52 @@ __global__ void prefill_gemm_reduce_ws_kernel(
     for (int k = 0; k < n_split; ++k) s += ws[static_cast<size_t>(k) * total + i];
     y[i] = s;
 }
+// Shape-category filter for the int8 sdot4 Q8 path.  Categories are keyed
+// by the model's Q8_0 projection geometries so subsets can be enabled or
+// skipped independently for accuracy/benefit gating.
+unsigned sdot_shape_cat(int rows, int cols) {
+    if (rows == 12288 && cols == 2048) return 1u << 0;  // gdn_proj qkv_gate
+    if (rows == 2048 && cols == 4096) return 1u << 1;   // gdn_out / wo
+    if (rows == 8192 && cols == 2048) return 1u << 2;   // attn_q
+    if (rows == 512 && cols == 2048) return 1u << 3;    // attn_kv / shared gate+up
+    if (rows == 2048 && cols == 512) return 1u << 4;    // shared down
+    if (rows == 260 && cols == 8192) return 1u << 5;    // hc_mix down
+    if (rows == 8192 && cols == 256) return 1u << 6;    // hc_mix up
+    return 1u << 7;                                     // other
+}
+bool sdot_env_has(const char * list, const char * name) {
+    if (!list || !list[0]) return false;
+    const size_t n = std::strlen(name);
+    const char * p = list;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        const char * q = p;
+        while (*q && *q != ',') ++q;
+        if (static_cast<size_t>(q - p) == n && std::strncmp(p, name, n) == 0)
+            return true;
+        p = q;
+    }
+    return false;
+}
+unsigned sdot_parse_mask(const char * env_name) {
+    const char * e = std::getenv(env_name);
+    if (!e || !e[0]) return 0;
+    unsigned m = 0;
+    if (sdot_env_has(e, "all")) m = 0xFFFFFFFFu;
+    if (sdot_env_has(e, "gdn_proj")) m |= 1u << 0;
+    if (sdot_env_has(e, "out")) m |= 1u << 1;
+    if (sdot_env_has(e, "attn_q")) m |= 1u << 2;
+    if (sdot_env_has(e, "attn_kv")) m |= 1u << 3;
+    if (sdot_env_has(e, "shared_down")) m |= 1u << 4;
+    if (sdot_env_has(e, "hc_down")) m |= 1u << 5;
+    if (sdot_env_has(e, "hc_up")) m |= 1u << 6;
+    if (sdot_env_has(e, "other")) m |= 1u << 7;
+    if (sdot_env_has(e, "hc")) m |= (1u << 5) | (1u << 6);
+    if (sdot_env_has(e, "shared")) m |= (1u << 3) | (1u << 4);
+    if (sdot_env_has(e, "gdn")) m |= (1u << 0) | (1u << 1);
+    if (sdot_env_has(e, "qkv")) m |= (1u << 2) | (1u << 3);
+    return m;
+}
 int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                     const float * x, float * y, float * ws, size_t ws_floats,
                     int rows, int cols, int m, bool allow_splitk) {
@@ -234,6 +281,35 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
         return e[0] == '1' ? 1 : 0;
     }();
     if (use_tile) {
+        // int8 sdot4 Q8 path: env 0=off, 1=single-level, 2=two-level.
+        // When unset, default to two-level only for the validated gdn_proj
+        // category with m >= 128; the short chunk32 A/B path and the other
+        // categories stay on the FP32 tile kernel.  An explicit
+        // SI_PREFILL_Q8_FP16 (dot_mode != 0) keeps priority over this default.
+        static const int q8_sdot_env = [] {
+            const char * e = std::getenv("SI_PREFILL_Q8_SDOT");
+            if (!e || !e[0]) return -1;
+            const int v = std::atoi(e);
+            return (v == 0 || v == 1 || v == 2) ? v : -1;
+        }();
+        // Default stays off (opt-in via SI_PREFILL_Q8_SDOT=2) until the
+        // two-level accuracy gate is validated on full-model A/B.
+        static const unsigned sdot_only_mask =
+            sdot_parse_mask("SI_PREFILL_Q8_SDOT_ONLY");
+        static const unsigned sdot_skip_mask =
+            sdot_parse_mask("SI_PREFILL_Q8_SDOT_SKIP");
+        const unsigned sdot_cat = sdot_shape_cat(rows, cols);
+        const bool sdot_shape_ok =
+            (sdot_only_mask == 0 || (sdot_only_mask & sdot_cat) != 0) &&
+            (sdot_skip_mask & sdot_cat) == 0;
+        // Default enables only the validated gdn_proj (12288x2048) category;
+        // other shapes stay on the FP32 tile kernel (router-tie gate), and
+        // SI_PREFILL_Q8_SDOT=2 opts in the full set.
+        constexpr unsigned kSdotDefaultMask = 1u << 0;
+        const int q8_sdot = (q8_sdot_env >= 0)
+            ? (sdot_shape_ok ? q8_sdot_env : 0)
+            : ((m >= 128 && sdot_shape_ok &&
+                (kSdotDefaultMask & sdot_cat) != 0) ? 2 : 0);
         if (dot_mode != 0) {
             int rc;
             if (dot_mode == 2)
@@ -251,6 +327,16 @@ int launch_q8_tiled(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                     reinterpret_cast<void *>(stream), wb, x, y,
                     allow_splitk ? ws : nullptr, allow_splitk ? ws_floats : 0,
                     rows, cols, m, row_bytes);
+            if (rc == 0) return 0;
+        } else if (q8_sdot != 0) {
+            void * sh = reinterpret_cast<void *>(stream);
+            float * wsp = allow_splitk ? ws : nullptr;
+            const size_t wsf = allow_splitk ? ws_floats : 0;
+            const int rc = (q8_sdot == 1)
+                ? si_hip_gfx906_prefill_q8_gemm_sdot4_1lvl_on_stream(
+                      sh, wb, x, y, wsp, wsf, rows, cols, m, row_bytes)
+                : si_hip_gfx906_prefill_q8_gemm_sdot4_on_stream(
+                      sh, wb, x, y, wsp, wsf, rows, cols, m, row_bytes);
             if (rc == 0) return 0;
         }
         static const int tile_variant = [] {

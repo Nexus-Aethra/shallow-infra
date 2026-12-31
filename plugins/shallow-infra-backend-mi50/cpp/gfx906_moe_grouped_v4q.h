@@ -393,15 +393,29 @@ __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
         }
 
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            if (t < tn) {
-                const float gr = warp_allreduce_sum_width(ga[t], 16);
-                const float ur = warp_allreduce_sum_width(ua[t], 16);
-                if (lir == 0 && row < ff) {
-                    float * hbuf = scratch + static_cast<size_t>(base + t) * ff;
-                    hbuf[row] = (gr / (1.0f + expf(-gr))) * ur;
-                }
+        for (int off = 8; off > 0; off >>= 1) {
+            float sg[T], su[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                sg[t] = __shfl_xor(ga[t], off, 16);
+                su[t] = __shfl_xor(ua[t], off, 16);
             }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                ga[t] += sg[t];
+                ua[t] += su[t];
+            }
+        }
+        float gr_sel = 0.f, ur_sel = 0.f;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float g0 = __shfl(ga[t], 0, 16);
+            const float u0 = __shfl(ua[t], 0, 16);
+            if (lir == t) { gr_sel = g0; ur_sel = u0; }
+        }
+        if (lir < tn && row < ff) {
+            float * hbuf = scratch + static_cast<size_t>(base + lir) * ff;
+            hbuf[row] = (gr_sel / (1.0f + expf(-gr_sel))) * ur_sel;
         }
     }
 }
@@ -571,18 +585,23 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_grouped_v4q_kernel(
         }
 
 #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float sg[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) sg[t] = __shfl_xor(acc[t], off, 8);
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] += sg[t];
+        }
+#pragma unroll
         for (int t = 0; t < T; ++t) {
-            if (t < tn) {
-                const float dr = warp_allreduce_sum_width(acc[t], 8);
-                if (lir == 0 && row < hidden) {
-                    const int pos = base + t;
-                    const float contrib = dr * token_weights[pos];
-                    if (assign_out) {
-                        assign_out[static_cast<size_t>(pos) * hidden + row] = contrib;
-                    } else {
-                        const int tok = assign_token ? assign_token[pos] : 0;
-                        atomicAdd(out + static_cast<size_t>(tok) * hidden + row, contrib);
-                    }
+            if (t < tn && lir == 0 && row < hidden) {
+                const int pos = base + t;
+                const float contrib = acc[t] * token_weights[pos];
+                if (assign_out) {
+                    assign_out[static_cast<size_t>(pos) * hidden + row] = contrib;
+                } else {
+                    const int tok = assign_token ? assign_token[pos] : 0;
+                    atomicAdd(out + static_cast<size_t>(tok) * hidden + row, contrib);
                 }
             }
         }
