@@ -132,8 +132,8 @@ __global__ void __launch_bounds__(256) delta_recur_chunk128_kernel(
 // butterfly reductions interleave and the output no longer sits on the
 // token-to-token dependency chain.  State is loaded once and stored once; q/k
 // loads are shared across the warp's rows.
-template <int kLanes>
-__global__ void __launch_bounds__(128) delta_recur_chunk128_pipe_kernel(
+template <int kLanes, int kRPW>
+__global__ void __launch_bounds__(64) delta_recur_chunk128_pipe_kernel(
     const float * __restrict__ conv_out, int conv_stride, int qk_total,
     const float * __restrict__ beta, const float * __restrict__ decay,
     const float * __restrict__ kq, int n_k_heads,
@@ -142,26 +142,29 @@ __global__ void __launch_bounds__(128) delta_recur_chunk128_pipe_kernel(
     constexpr int kRows = 64 / kLanes;
     constexpr int kElems = 128 / kLanes;
     constexpr int kVec = kElems / 4;
+    constexpr int kRowsW = kRows * kRPW;
     const int lane = threadIdx.x & 63;
-    const int wid = threadIdx.x >> 6;
-    const int warps_per_head = 128 / kRows;
-    const int task = blockIdx.x * 2 + wid;
+    const int warps_per_head = 128 / kRowsW;
+    const int task = static_cast<int>(blockIdx.x);
     const int total_warps = n_v_heads * warps_per_head;
     if (task >= total_warps) return;
     const int hv = task / warps_per_head;
-    const int jb = (task - hv * warps_per_head) * kRows;
+    const int jb = (task - hv * warps_per_head) * kRowsW;
     const int g = lane / kLanes;
     const int s = lane - g * kLanes;
-    const int j = jb + g;
     const int qk_head = hv % n_k_heads;
     const int col = s * kElems;
-    float4 * __restrict__ row4 = reinterpret_cast<float4 *>(
-        state + (static_cast<size_t>(hv) * 128 + j) * 128);
-    float4 rv[kVec];
+    float4 * row4[kRPW];
+    float4 rv[kRPW][kVec];
     #pragma unroll
-    for (int i = 0; i < kVec; ++i) rv[i] = row4[s * kVec + i];
+    for (int r = 0; r < kRPW; ++r) {
+        row4[r] = reinterpret_cast<float4 *>(
+            state + (static_cast<size_t>(hv) * 128 + jb + r * kRows + g) * 128);
+        #pragma unroll
+        for (int i = 0; i < kVec; ++i) rv[r][i] = row4[r][s * kVec + i];
+    }
     const size_t out_stride = static_cast<size_t>(n_v_heads) * 128;
-    const size_t v_off = static_cast<size_t>(hv) * 128 + j;
+    const size_t v_off = static_cast<size_t>(hv) * 128 + jb + g;
     const float * qp = conv_out + static_cast<size_t>(qk_head) * 128 + col;
     const float * kp = qp + qk_total;
     const float * vp = conv_out + static_cast<size_t>(2) * qk_total + v_off;
@@ -181,38 +184,54 @@ __global__ void __launch_bounds__(128) delta_recur_chunk128_pipe_kernel(
         }
         const float dcy = *dp;
         const float b = *bp;
-        const float vk = *vp;
-        const float kqdot = *kqp;
-        float pd0 = 0.0f, pd1 = 0.0f, po0 = 0.0f, po1 = 0.0f;
+        float vk[kRPW];
         #pragma unroll
-        for (int i = 0; i < kVec; ++i) {
-            rv[i].x *= dcy; rv[i].y *= dcy;
-            rv[i].z *= dcy; rv[i].w *= dcy;
-            pd0 = fmaf(rv[i].x, kv[i].x, pd0);
-            pd1 = fmaf(rv[i].y, kv[i].y, pd1);
-            pd0 = fmaf(rv[i].z, kv[i].z, pd0);
-            pd1 = fmaf(rv[i].w, kv[i].w, pd1);
-            po0 = fmaf(rv[i].x, qv[i].x, po0);
-            po1 = fmaf(rv[i].y, qv[i].y, po1);
-            po0 = fmaf(rv[i].z, qv[i].z, po0);
-            po1 = fmaf(rv[i].w, qv[i].w, po1);
+        for (int r = 0; r < kRPW; ++r) vk[r] = vp[r * kRows];
+        const float kqdot = *kqp;
+        float dotk[kRPW], dotq[kRPW];
+        #pragma unroll
+        for (int r = 0; r < kRPW; ++r) {
+            float pd0 = 0.0f, pd1 = 0.0f, po0 = 0.0f, po1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                rv[r][i].x *= dcy; rv[r][i].y *= dcy;
+                rv[r][i].z *= dcy; rv[r][i].w *= dcy;
+                pd0 = fmaf(rv[r][i].x, kv[i].x, pd0);
+                pd1 = fmaf(rv[r][i].y, kv[i].y, pd1);
+                pd0 = fmaf(rv[r][i].z, kv[i].z, pd0);
+                pd1 = fmaf(rv[r][i].w, kv[i].w, pd1);
+                po0 = fmaf(rv[r][i].x, qv[i].x, po0);
+                po1 = fmaf(rv[r][i].y, qv[i].y, po1);
+                po0 = fmaf(rv[r][i].z, qv[i].z, po0);
+                po1 = fmaf(rv[r][i].w, qv[i].w, po1);
+            }
+            dotk[r] = pd0 + pd1;
+            dotq[r] = po0 + po1;
         }
-        float dotk = pd0 + pd1;
-        float dotq = po0 + po1;
         #pragma unroll
         for (int o = kLanes / 2; o > 0; o >>= 1) {
-            dotk += __shfl_xor(dotk, o, kLanes);
-            dotq += __shfl_xor(dotq, o, kLanes);
+            #pragma unroll
+            for (int r = 0; r < kRPW; ++r) {
+                dotk[r] += __shfl_xor(dotk[r], o, kLanes);
+                dotq[r] += __shfl_xor(dotq[r], o, kLanes);
+            }
         }
-        const float dlt = (vk - dotk) * b;
-        if (s == 0) *op = (dotq + dlt * kqdot) * attn_scale;
+        float dlt[kRPW];
         #pragma unroll
-        for (int i = 0; i < kVec; ++i) {
-            rv[i].x = fmaf(dlt, kv[i].x, rv[i].x);
-            rv[i].y = fmaf(dlt, kv[i].y, rv[i].y);
-            rv[i].z = fmaf(dlt, kv[i].z, rv[i].z);
-            rv[i].w = fmaf(dlt, kv[i].w, rv[i].w);
+        for (int r = 0; r < kRPW; ++r) {
+            dlt[r] = (vk[r] - dotk[r]) * b;
+            if (s == 0)
+                op[r * kRows] = (dotq[r] + dlt[r] * kqdot) * attn_scale;
         }
+        #pragma unroll
+        for (int r = 0; r < kRPW; ++r)
+            #pragma unroll
+            for (int i = 0; i < kVec; ++i) {
+                rv[r][i].x = fmaf(dlt[r], kv[i].x, rv[r][i].x);
+                rv[r][i].y = fmaf(dlt[r], kv[i].y, rv[r][i].y);
+                rv[r][i].z = fmaf(dlt[r], kv[i].z, rv[r][i].z);
+                rv[r][i].w = fmaf(dlt[r], kv[i].w, rv[r][i].w);
+            }
         qp += conv_stride;
         kp += conv_stride;
         vp += conv_stride;
@@ -222,7 +241,9 @@ __global__ void __launch_bounds__(128) delta_recur_chunk128_pipe_kernel(
         op += out_stride;
     }
     #pragma unroll
-    for (int i = 0; i < kVec; ++i) row4[s * kVec + i] = rv[i];
+    for (int r = 0; r < kRPW; ++r)
+        #pragma unroll
+        for (int i = 0; i < kVec; ++i) row4[r][s * kVec + i] = rv[r][i];
 }
 
 __global__ void __launch_bounds__(64) gated_rmsnorm_chunk128_kernel(
@@ -306,11 +327,24 @@ extern "C" int si_hip_gfx906_gdn_prefill_chunk_f32(
 
     if (fast_chunk) {
         constexpr int kLanes = 16;
-        const int total_warps = n_v_heads * (v_dim / (64 / kLanes));
-        delta_recur_chunk128_pipe_kernel<kLanes>
-            <<<(total_warps + 1) / 2, 128, 0, s>>>(
-                conv_out, channels, qk_total, beta, decay, gated, n_k_heads,
-                state, delta_out, n_v_heads, attn_scale, T);
+        static const bool fallback_rpw1 = [] {
+            const char * e = std::getenv("SI_PREFILL_GDN_PIPE");
+            return e && e[0] == '0';
+        }();
+        if (fallback_rpw1) {
+            const int total_warps = n_v_heads * (v_dim / (64 / kLanes));
+            delta_recur_chunk128_pipe_kernel<kLanes, 1>
+                <<<total_warps, 64, 0, s>>>(
+                    conv_out, channels, qk_total, beta, decay, gated, n_k_heads,
+                    state, delta_out, n_v_heads, attn_scale, T);
+        } else {
+            constexpr int kRPW = 2;
+            const int total_warps = n_v_heads * (v_dim / ((64 / kLanes) * kRPW));
+            delta_recur_chunk128_pipe_kernel<kLanes, kRPW>
+                <<<total_warps, 64, 0, s>>>(
+                    conv_out, channels, qk_total, beta, decay, gated, n_k_heads,
+                    state, delta_out, n_v_heads, attn_scale, T);
+        }
     } else if (qk_dim == 128 && v_dim == 128 && aligned) {
         const int total = n_v_heads * v_dim;
         delta_recur_chunk128_kernel<<<(total + 3) / 4, 256, 0, s>>>(
