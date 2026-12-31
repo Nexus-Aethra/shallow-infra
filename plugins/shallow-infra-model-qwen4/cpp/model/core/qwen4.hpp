@@ -85,6 +85,10 @@ public:
 
     const Qwen4Config & config() const;
     void reset();
+    // Optional one-time preload of the MTP GPU adapter (private draft expert
+    // weights / QSA pools) during model initialization, outside first-token
+    // latency.  Lazy init still works if this is not called.
+    void mtp_preinit();
     // Process one token at the next sequence position and return its full logits.
     const std::vector<float> & forward(int token_id);
     // Batch-prefill Phase 1: process as many leading prompt tokens as possible

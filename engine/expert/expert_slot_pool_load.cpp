@@ -92,15 +92,20 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
     }();
     const bool direct_pinned =
         direct_enabled && p.pin_ranges.size() >= 3 && be_->copyStream() != nullptr;
+    bool single_event = false;
     if (direct_pinned) {
+        // Issue the three matrix copies back-to-back on the copy stream and
+        // record one shared completion event (stream FIFO covers all three).
+        // This cuts per-load event creation/record and booking overhead 3x.
         for (int m = 0; m < 3; ++m) {
-            batch_ev[m] = be_->h2dAsyncOnStream(batch_dst[m], batch_src[m],
-                                                batch_bytes[m], be_->copyStream());
-            if (!batch_ev[m]) {
-                for (int j = 0; j < m; ++j) be_->eventRelease(batch_ev[j]);
+            if (!be_->h2dCopyOnly(batch_dst[m], batch_src[m], batch_bytes[m],
+                                  be_->copyStream()))
                 throw std::runtime_error("ExpertCache: H2D expert upload failed");
-            }
         }
+        const uint64_t ev = be_->copyMarker();
+        if (!ev) throw std::runtime_error("ExpertCache: H2D expert upload failed");
+        batch_ev[0] = batch_ev[1] = batch_ev[2] = ev;
+        single_event = true;
     } else if (!be_->h2dAsyncBatch(3, batch_dst, batch_src, batch_bytes, batch_ev)) {
         throw std::runtime_error("ExpertCache: H2D expert upload failed");
     }
@@ -108,7 +113,7 @@ void ExpertCache::issueExpertLoad(LayerPool & p, int expert, int slot, bool dema
         const size_t bytes = batch_bytes[m];
         const uint64_t ev = batch_ev[m];
         if (!ev) throw std::runtime_error("ExpertCache: H2D expert upload failed");
-        s.events.push_back(ev);
+        if (!single_event || m == 0) s.events.push_back(ev);
         if (broker_.vram() && *lease_ids[m] != 0)
             broker_.beginLoad(*lease_ids[m], ev);
         ExpertCopyTask task;

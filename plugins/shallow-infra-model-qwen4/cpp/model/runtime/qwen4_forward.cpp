@@ -53,6 +53,9 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         mtp_pos = 0;
         mtp_h.clear();
         mtp_logits.clear();
+        moe_mode_a_seq = 0;
+        pending_mode_a_k = 0;
+        pending_mode_a_layer = 0;
     }
 
     const std::vector<float> & Qwen4Engine::Impl::forward(int token_id) {

@@ -95,6 +95,14 @@ struct GpuHandle {
     struct CopyWorker {
         std::thread th;
         void * stream = nullptr;
+        // Per-worker double-buffered pinned staging slabs: pageable host
+        // sources are memcpy'd into a reusable slab so the DMA is a true
+        // non-blocking pinned H2D instead of driver pageable staging.
+        static constexpr size_t kStageBytes = 2ull * 1024 * 1024;
+        void * stage_host[2] = {nullptr, nullptr};
+        void * stage_ev[2] = {nullptr, nullptr};
+        bool stage_recorded[2] = {false, false};
+        int stage_next = 0;
     };
     std::vector<CopyWorker> copy_workers;
     std::mutex copy_mtx;

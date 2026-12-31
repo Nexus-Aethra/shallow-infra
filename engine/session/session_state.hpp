@@ -262,6 +262,7 @@ private:
         std::vector<uint64_t> mtp_queries, mtp_selected, mtp_pools_total;
         std::vector<int> mtp_res_head, mtp_res_count;
         std::vector<DeviceShadow> shadows;
+        uint64_t copy_event = 0;  // single copy-stream marker covering all shadows
     };
     std::unique_ptr<Snapshot> snapshot_;
 };

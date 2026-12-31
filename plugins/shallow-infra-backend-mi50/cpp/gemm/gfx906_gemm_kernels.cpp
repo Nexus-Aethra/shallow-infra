@@ -20,6 +20,7 @@
 #include "gemm/gfx906_matvec_q8_opt.h"
 #include "core/gfx906_memory_abi.h"
 #include "gemm/gfx906_prefill_gemm_opt.h"
+#include "gemm/gfx906_qgemm_smallm.h"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -287,6 +288,12 @@ extern "C" int si_hip_gfx906_qgemm_on_stream(
     if (m == 1) {
         return launch_gemv_on(reinterpret_cast<hipStream_t>(stream_handle), kind,
                               w_dev, x_dev, y_dev, rows, cols, row_bytes);
+    }
+    if (kind == 0 && w_type == 8 && m == 4 &&
+        ((rows >= 512 && cols >= 1024) || (rows >= 1024 && cols <= 256))) {
+        if (si_hip_gfx906_qgemm_smallm_q8_on_stream(
+                stream_handle, w_dev, x_dev, y_dev, rows, cols, m, row_bytes) == 0)
+            return 0;
     }
     if (kind == 0 && w_type == 8 && rows >= 4096) {
         static const bool prefill_gemm_on = [] {

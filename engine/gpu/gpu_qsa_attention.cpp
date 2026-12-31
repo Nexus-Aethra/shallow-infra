@@ -1,5 +1,6 @@
 // Shallow Infra W2 — GPU paged attention wrappers (see gpu_qsa_attention.hpp).
 #include "gpu/gpu_qsa_attention.hpp"
+#include "core/gfx906_mtp_fast_abi.h"
 #include <cstdlib>
 
 extern "C" {
@@ -62,6 +63,15 @@ int gpu_qsa_qk_preprocess(GpuHandle * h, const QsaQkPreprocessArgs & a) {
         stream_of(h), a.q, a.k, a.q_norm_w, a.k_norm_w, a.M, a.pos0,
         a.n_heads, a.n_kv_heads, a.head_dim, a.has_gate ? 1 : 0,
         a.rope_dim, a.rope_base, a.eps);
+}
+
+int gpu_qsa_k_preprocess_f32(GpuHandle * h, float * k, const float * k_norm_w,
+                             int M, int pos0, int n_kv_heads, int head_dim,
+                             int rope_dim, float rope_base, float eps) {
+    if (!h || !k) return QSA_ERR_ARG;
+    return si_hip_gfx906_qsa_k_preprocess_f32(
+        stream_of(h), k, k_norm_w, M, pos0, n_kv_heads, head_dim, rope_dim,
+        rope_base, eps);
 }
 
 int gpu_qsa_kv_append(GpuHandle * h, const QsaKvAppendArgs & a) {

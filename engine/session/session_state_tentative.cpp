@@ -91,46 +91,42 @@ bool SessionManager::beginTentative(int id) {
     // (SpeculativeState); mock mode uses host-memory allocations.
     const uint64_t marker = be_->computeMarker();
     if (marker) be_->eventWaitCopy(marker);
-    std::vector<uint64_t> events;
+    auto rollback_begin = [&]() {
+        be_->copySync();
+        for (auto & s : snap->shadows)
+            broker_.freeArena(s.dev, s.bytes, s.lease, 0);
+        if (marker) be_->eventRelease(marker);
+        snap.reset();
+        for (PageManager * pm : pm_by_ordinal_)
+            if (pm) pm->rollbackTentative(id);
+        return false;
+    };
     for (auto [live, bytes] : collectBuffers(*st)) {
         uint64_t slease = 0;
         void * shadow = broker_.allocArena(vram_pool::kTentative(),
                                           mem::Owner::Speculative,
                                           static_cast<uint32_t>(id), bytes, &slease,
                                           mem::Purpose::SpeculativeState);
-        if (!shadow) {
-            be_->copySync();
-            for (auto & s : snap->shadows) {
-                broker_.freeArena(s.dev, s.bytes, s.lease, 0);
-                if (s.copy_event) be_->eventRelease(s.copy_event);
-            }
-            snap.reset();
-            for (PageManager * pm : pm_by_ordinal_)
-                if (pm) pm->rollbackTentative(id);
-            return false;
-        }
-        const uint64_t ev = be_->d2dAsync(shadow, live, bytes);
-        if (!ev) {
-            be_->copySync();
+        if (!shadow) return rollback_begin();
+        if (!be_->d2dCopyOnly(shadow, live, bytes)) {
             broker_.freeArena(shadow, bytes, slease, 0);
-            for (auto & s : snap->shadows) {
-                broker_.freeArena(s.dev, s.bytes, s.lease, 0);
-                if (s.copy_event) be_->eventRelease(s.copy_event);
-            }
-            snap.reset();
-            for (PageManager * pm : pm_by_ordinal_)
-                if (pm) pm->rollbackTentative(id);
-            return false;
+            return rollback_begin();
         }
-        snap->shadows.push_back({shadow, bytes, live, slease, ev});
-        events.push_back(ev);
+        snap->shadows.push_back({shadow, bytes, live, slease, 0});
     }
-    // Order the verify compute stream after every shadow copy; no per-page
-    // host sync on the hot path (the verify block boundary is a stream
-    // dependency, not a host wait).
-    for (uint64_t ev : events)
-        be_->eventWaitCompute(ev);
+    // One copy-stream marker covers every shadow D2D (FIFO stream order);
+    // one compute-stream wait orders the verify block after all of them.
+    if (!snap->shadows.empty()) {
+        const uint64_t ev = be_->copyMarker();
+        if (!ev) return rollback_begin();
+        snap->copy_event = ev;
+    }
     if (marker) be_->eventRelease(marker);
+    if (snap->copy_event && !be_->eventWaitCompute(snap->copy_event)) {
+        (void)be_->eventSync(snap->copy_event);
+        be_->eventRelease(snap->copy_event);
+        snap->copy_event = 0;
+    }
 
     st->snapshot_ = std::move(snap);
     return true;
@@ -141,24 +137,21 @@ bool SessionManager::commitTentative(int id) {
     if (!st || !st->snapshot_) return false;
     for (PageManager * pm : pm_by_ordinal_)
         if (pm) pm->commitTentative(id);
-    for (auto & s : st->snapshot_->shadows) {
+    auto & snap = *st->snapshot_;
+    if (snap.copy_event) (void)be_->eventSync(snap.copy_event);
+    for (auto & s : snap.shadows) {
         if (broker_.vram() && s.lease != 0) {
             // Shadow snapshots are discarded: commit_speculative clears dirty
-            // and bumps generation, then the Arena lease is released.  The
-            // release is fence-gated by the shadow D2D event (never fence 0):
-            // at the verify-block boundary drain that copy so the fence is
-            // immediately reapable, then release the event token.
+            // and bumps generation, then the Arena lease is released with the
+            // shared copy-stream fence already drained above.
             broker_.commitSpeculative(s.lease);
-            if (s.copy_event) be_->eventSync(s.copy_event);
-            broker_.freeArena(s.dev, s.bytes, s.lease, s.copy_event);
-            broker_.poll();
-            if (s.copy_event) be_->eventRelease(s.copy_event);
+            broker_.freeArena(s.dev, s.bytes, s.lease, snap.copy_event);
         } else {
             broker_.freeArena(s.dev, s.bytes, 0, 0);
-            if (s.copy_event) be_->eventRelease(s.copy_event);
         }
     }
     broker_.poll();
+    if (snap.copy_event) be_->eventRelease(snap.copy_event);
     st->snapshot_.reset();
     return true;
 }
@@ -196,33 +189,26 @@ bool SessionManager::rollbackTentative(int id) {
     // compute stream after the restores.  VRAM shadow leases are retired with
     // the restore event as fence (no UAF if the copy is still in flight);
     // mock copies are synchronous so they can be freed immediately.
-    std::vector<uint64_t> restore_events(snap->shadows.size(), 0);
-    for (size_t i = 0; i < snap->shadows.size(); ++i) {
-        auto & s = snap->shadows[i];
-        const uint64_t ev = be_->d2dAsync(s.live, s.dev, s.bytes);
-        restore_events[i] = ev;
-        if (ev) be_->eventWaitCompute(ev);
+    uint64_t restore_ev = 0;
+    for (auto & s : snap->shadows)
+        (void)be_->d2dCopyOnly(s.live, s.dev, s.bytes);
+    if (!snap->shadows.empty()) {
+        restore_ev = be_->copyMarker();
+        if (restore_ev) (void)be_->eventWaitCompute(restore_ev);
     }
     // Verify-block boundary drain: the restore D2D must complete before the
-    // shadow Arena lease is reaped and its event token released.  The fence
-    // is still passed to rollbackSpeculative so the release path is
-    // event-gated (no fence=0); the sync only makes the fence ready now.
-    for (uint64_t ev : restore_events)
-        if (ev) be_->eventSync(ev);
-    for (size_t i = 0; i < snap->shadows.size(); ++i) {
-        auto & s = snap->shadows[i];
-        const uint64_t fence = restore_events[i];
+    // shadow Arena lease is reaped and its event token released.
+    if (restore_ev) (void)be_->eventSync(restore_ev);
+    for (auto & s : snap->shadows) {
         if (broker_.vram() && s.lease != 0) {
-            broker_.rollbackSpeculative(s.lease, fence);
+            broker_.rollbackSpeculative(s.lease, restore_ev);
         } else {
             broker_.freeArena(s.dev, s.bytes, 0, 0);
         }
     }
     broker_.poll();
-    for (size_t i = 0; i < snap->shadows.size(); ++i) {
-        if (restore_events[i]) be_->eventRelease(restore_events[i]);
-        if (snap->shadows[i].copy_event) be_->eventRelease(snap->shadows[i].copy_event);
-    }
+    if (restore_ev) be_->eventRelease(restore_ev);
+    if (snap->copy_event) be_->eventRelease(snap->copy_event);
     return true;
 }
 

@@ -429,12 +429,12 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                                ? static_cast<size_t>(mb) * 1024ULL * 1024ULL
                                : 0;
         } else {
-            // The chain's compatibility arena only holds transient activation
-            // slots (measured < 200 MiB live).  Hoarding half of the remaining
-            // VRAM here starved the expert tier; keep a 512 MiB default with
-            // 2.5x headroom and let SI_W5_COMPAT_WORKSPACE_MB grow it.
-            compat_bytes = std::min<size_t>(512ULL * 1024ULL * 1024ULL,
-                                            room * 5 / 10);
+            // The compatibility arena holds transient activation slots plus the
+            // persistent MTP private scratch preloaded at init (verify batch +
+            // device-resident draft chain), so keep a 1024 MiB default and let
+            // SI_W5_COMPAT_WORKSPACE_MB grow it.
+            compat_bytes = std::min<size_t>(1024ULL * 1024ULL * 1024ULL,
+                                            room * 6 / 10);
         }
     }
     const size_t compat_headroom = 256ULL * 1024ULL * 1024ULL;

@@ -276,6 +276,9 @@ int main(int argc, char ** argv) {
     }
 
     if (mtp_d > 0) {
+        // One-time MTP private weight/state preload belongs to model init,
+        // outside the first-token generation latency (lazy init remains as fallback).
+        engine.mtp_preinit();
         // Greedy MTP speculative path (target authoritative; private MTP state).
         MtpStats mst;
         std::vector<int> generated;

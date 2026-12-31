@@ -4,6 +4,7 @@
 #include "../session/kv_page_store.hpp"
 #include "w4_test_util.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -120,6 +121,9 @@ void test_async_demand_env_opt_out() {
 }
 
 int main() {
+    // Legacy double-buffer map-upload contract: keep Mode A's compute-stream
+    // ring (default on) out of this legacy-path test.
+    setenv("SI_W5_MODE_A", "0", 1);
     test_async_demand_env_opt_out();
     test_unchanged_skip_and_legacy_contract();
     test_unknown_layer_returns_zero();

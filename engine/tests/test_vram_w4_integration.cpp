@@ -230,6 +230,11 @@ public:
         recs.push_back({"marker", ev});
         return ev;
     }
+    uint64_t copyMarker() override {
+        const uint64_t ev = next_id++;
+        recs.push_back({"copyMarker", ev});
+        return ev;
+    }
     void * computeStream() override { return reinterpret_cast<void *>(1); }
     void * copyStream() override { return reinterpret_cast<void *>(2); }
 
@@ -1014,16 +1019,21 @@ void test_expert_stream_order() {
     cache.setHostSource(0, tier.src);
 
     // Prefetch {2,3} while demand {1} fills slot 0: the two prefetched slots
-    // stay Loading; planLayer must arm compute waits for their H2D events.
+    // stay Loading; each expert upload coalesces its three matrix H2D copies
+    // behind one shared copy-marker event that planLayer waits on.
     std::vector<uint16_t> pred23{2, 3};
     cache.planLayer(0, {1}, &pred23);
-    int waits = 0;
+    int h2d_copies = 0;
+    for (const auto & rec : be->recs)
+        if (rec.op == "h2d") ++h2d_copies;
+    W4_CHECK(h2d_copies >= 9); // 3 experts x 3 matrices
+    int marker_waits = 0;
     for (const auto & rec : be->recs) {
-        if (rec.op != "h2d") continue;
-        const int w = be->findIdx("waitCompute", rec.ev, be->findIdx("h2d", rec.ev) + 1);
-        if (w >= 0) ++waits;
+        if (rec.op != "copyMarker") continue;
+        if (be->findIdx("waitCompute", rec.ev, be->findIdx("copyMarker", rec.ev) + 1) >= 0)
+            ++marker_waits;
     }
-    W4_CHECK(waits >= 6); // 2 experts x 3 matrices
+    W4_CHECK(marker_waits >= 2); // one shared event per Loading prefetch slot
     cache.poll(0);
     cache.endStep();
 
@@ -1189,8 +1199,8 @@ void test_expert_host_stride_validation() {
 }
 
 // ---------------------------------------------------------------------------
-// 12. MTP commit releases shadow leases fenced by the shadow D2D event
-//     (boundary drain + event fence; never fence 0).
+// 12. MTP commit releases shadow leases fenced by the shared copy-marker
+//     event (boundary drain + event fence; never fence 0).
 // ---------------------------------------------------------------------------
 void test_mtp_commit_stream_fence() {
     ModelSpec spec;
@@ -1214,15 +1224,20 @@ void test_mtp_commit_stream_fence() {
     for (const auto & rec : be->recs)
         if (rec.op == "d2d") shadow_events.push_back(rec.ev);
     W4_CHECK(!shadow_events.empty());
-    // Verify compute stream is ordered after every shadow copy at begin.
+    // One shared copy-marker event follows every shadow D2D copy; the compute
+    // stream is ordered after that marker via a single cross-stream wait.
+    const int cm = be->findIdx("copyMarker");
+    W4_CHECK(cm >= 0);
+    const uint64_t cm_ev = be->recs[cm].ev;
     for (uint64_t ev : shadow_events)
-        W4_CHECK(be->ordered("d2d", ev, "waitCompute", ev));
+        W4_CHECK(be->findIdx("d2d", ev) < cm);
+    W4_CHECK(be->ordered("copyMarker", cm_ev, "waitCompute", cm_ev));
 
     be->recs.clear();
     W4_CHECK(sm.commitTentative(a));
-    // Commit boundary drains each shadow event before fenced release.
-    for (uint64_t ev : shadow_events)
-        W4_CHECK(be->ordered("sync", ev, "release", ev));
+    // Commit boundary drains the shared marker before releasing shadow leases
+    // with it as the fence (never fence 0).
+    W4_CHECK(be->ordered("sync", cm_ev, "release", cm_ev));
     mem::Stats st{};
     ctx.vm.stats(&st);
     const mem::PoolStats * tp = poolStats(st, vram_pool::kTentative());

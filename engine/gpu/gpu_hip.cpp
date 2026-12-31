@@ -195,8 +195,17 @@ void gpu_destroy(GpuHandle * h) {
             if (w.th.joinable()) w.th.join();
         for (auto & w : h->copy_workers)
             if (w.stream) (void)si_hip_gfx906_stream_sync(w.stream);
-        for (auto & w : h->copy_workers)
+        for (auto & w : h->copy_workers) {
+            for (int b = 0; b < 2; ++b) {
+                if (w.stage_ev[b]) (void)si_hip_gfx906_event_destroy(w.stage_ev[b]);
+                if (w.stage_host[b])
+                    (void)si_hip_gfx906_mem_host_free(
+                        w.stage_host[b], GpuHandle::CopyWorker::kStageBytes);
+                w.stage_ev[b] = nullptr;
+                w.stage_host[b] = nullptr;
+            }
             if (w.stream) (void)si_hip_gfx906_stream_destroy(w.stream);
+        }
         h->copy_workers.clear();
         if (h->copy_fence_ev) {
             (void)si_hip_gfx906_event_destroy(h->copy_fence_ev);
@@ -383,6 +392,17 @@ bool gpu_d2h_sync(GpuHandle * h, void * dst_host, const void * src_dev, size_t n
     return true;
 }
 
+bool gpu_d2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_dev,
+                       size_t nbytes) {
+    if (!h || !dst_dev || !src_dev || nbytes == 0) return false;
+    if (!h->copy_stream)
+        return si_hip_gfx906_mem_d2d(dst_dev, src_dev, nbytes, nullptr) == 0;
+    if (si_hip_gfx906_mem_d2d(dst_dev, src_dev, nbytes, h->copy_stream) != 0)
+        return false;
+    ++h->stats.copy_ops;
+    return true;
+}
+
 bool gpu_d2d_sync(GpuHandle * h, void * dst_dev, const void * src_dev, size_t nbytes) {
     if (!h || !dst_dev || !src_dev || nbytes == 0) return false;
     note_host_sync(h);
@@ -467,6 +487,29 @@ int gpu_host_register(void * host_ptr, size_t bytes) {
 
 bool gpu_host_unregister(void * host_ptr) {
     return si_hip_gfx906_mem_host_unregister(host_ptr) == 0;
+}
+
+int gpu_host_alloc_mapped(void ** host_ptr, void ** dev_ptr, size_t nbytes) {
+    return si_hip_gfx906_mem_host_alloc_mapped(host_ptr, dev_ptr, nbytes);
+}
+
+bool gpu_host_free_mapped(void * host_ptr) {
+    return si_hip_gfx906_mem_host_free(host_ptr, 0) == 0;
+}
+
+bool gpu_h2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_host,
+                       size_t nbytes, void * stream) {
+    if (!h || !dst_dev || !src_host || nbytes == 0) return false;
+    void * st = stream ? stream : (h->copy_stream ? h->copy_stream : h->compute_stream);
+    if (si_hip_gfx906_mem_h2d(dst_dev, src_host, nbytes, st) != 0) return false;
+    h->stats.h2d_bytes += nbytes;
+    ++h->stats.copy_ops;
+    return true;
+}
+
+uint64_t gpu_copy_marker(GpuHandle * h) {
+    if (!h || !h->copy_stream) return 0;
+    return record_event_on(h, h->copy_stream);
 }
 
 uint64_t gpu_h2d_async_on(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes, void * stream) {

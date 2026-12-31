@@ -201,6 +201,16 @@ ExpertCache::~ExpertCache() {
             std::free(sm_p.sm_ring_pin);
             sm_p.sm_ring_pin = nullptr;
         }
+        if (sm_p.map_stage_ev) {
+            (void)be_->eventSync(sm_p.map_stage_ev);
+            be_->eventRelease(sm_p.map_stage_ev);
+            sm_p.map_stage_ev = 0;
+        }
+        if (sm_p.map_stage_host) {
+            be_->mappedHostFree(sm_p.map_stage_host);
+            sm_p.map_stage_host = nullptr;
+            sm_p.map_stage_dev = nullptr;
+        }
         for (void * pr : kv.second->pin_ranges) be_->hostUnregister(pr);
         kv.second->pin_ranges.clear();
         for (int b = 0; b < 2; ++b) {
@@ -211,6 +221,95 @@ ExpertCache::~ExpertCache() {
             }
         }
     }
+}
+
+void ExpertCache::resetForNewGeneration() {
+    if (be_) {
+        (void)be_->computeSync();
+        (void)be_->copySync();
+    }
+    for (auto & kv : pools_) {
+        LayerPool & p = *kv.second;
+        for (ESlot & s : p.slots) {
+            if (!s.events.empty()) {
+                for (uint64_t ev : s.events) (void)be_->eventSync(ev);
+                completeSlotLeases(s);
+                for (uint64_t ev : s.events) be_->eventRelease(ev);
+                s.events.clear();
+            }
+            broker_.deactivate(s.lease_gate);
+            broker_.deactivate(s.lease_up);
+            broker_.deactivate(s.lease_down);
+            broker_.releaseSlot(s.lease_gate, 0);
+            broker_.releaseSlot(s.lease_up, 0);
+            broker_.releaseSlot(s.lease_down, 0);
+            s = ESlot{};
+        }
+        p.resident.clear();
+        p.pending_prom.clear();
+        std::fill(p.map_host.begin(), p.map_host.end(), -1);
+        for (int b = 0; b < 2; ++b) {
+            if (p.map_event[b]) {
+                (void)be_->eventSync(p.map_event[b]);
+                be_->eventRelease(p.map_event[b]);
+                p.map_event[b] = 0;
+            }
+            p.map_uploaded_valid[b] = false;
+            p.map_uploaded[b].clear();
+        }
+        p.map_active = 0;
+        if (p.map_stage_ev) {
+            (void)be_->eventSync(p.map_stage_ev);
+            be_->eventRelease(p.map_stage_ev);
+            p.map_stage_ev = 0;
+        }
+        for (int r = 0; r < LayerPool::kSmRingN; ++r) {
+            if (p.sm_ring_ev[r]) {
+                (void)be_->eventSync(p.sm_ring_ev[r]);
+                be_->eventRelease(p.sm_ring_ev[r]);
+                p.sm_ring_ev[r] = 0;
+            }
+        }
+        p.sm_cur_idx = -1;
+        p.sm_ring_idx = 0;
+        p.sm_ring_valid = false;
+        p.sm_ring_last.clear();
+        if (p.assign_event) {
+            (void)be_->eventSync(p.assign_event);
+            be_->eventRelease(p.assign_event);
+            p.assign_event = 0;
+        }
+        ModeAState & m = p.ma;
+        if (m.initialized) {
+            for (int r = 0; r < ModeAState::kRingSlots; ++r) {
+                if (m.ring_ev[r]) {
+                    (void)be_->eventSync(m.ring_ev[r]);
+                    be_->eventRelease(m.ring_ev[r]);
+                    m.ring_ev[r] = 0;
+                }
+                m.ring_seq[r] = 0;
+            }
+            m.next_ring_seq = 1;
+            m.prob_tick = 0;
+            m.ema_seeded = false;
+            std::fill(m.ema.begin(), m.ema.end(), 0.0f);
+            std::fill(m.res_flag.begin(), m.res_flag.end(), uint8_t(0));
+            m.plan_sink = LayerExpertPlan{};
+            m.steps = 0;
+            m.h2d_loads = 0;
+            m.evictions = 0;
+            m.d2h_skips = 0;
+            m.ready_sum = 0.0;
+            m.ms_poll = m.ms_harv = m.ms_d2h = 0.0;
+            m.ms_adm = m.ms_map = m.ms_issue = 0.0;
+        }
+    }
+    broker_.poll();
+    step_ = 0;
+    forward_boundaries_ = 0;
+    global_poll_done_this_forward_ = false;
+    last_observed_layer_ = -1;
+    saw_higher_layer_ = false;
 }
 
 void ExpertCache::initPool(LayerPool & p) {
@@ -267,6 +366,15 @@ void ExpertCache::initPool(LayerPool & p) {
 
     p.map_host.assign(cfg_.num_experts, -1);
     const size_t map_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
+    {
+        void * hp = nullptr;
+        void * dp = nullptr;
+        if (be_->mappedHostAlloc(map_bytes, &hp, &dp) && hp != nullptr && dp != nullptr) {
+            p.map_stage_host = hp;
+            p.map_stage_dev = dp;
+            std::memset(hp, 0, map_bytes);
+        }
+    }
     for (int b = 0; b < 2; ++b) {
         uint64_t lease = 0;
         p.map_dev[b] = static_cast<int32_t *>(

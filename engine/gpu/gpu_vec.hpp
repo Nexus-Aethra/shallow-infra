@@ -53,6 +53,15 @@ bool gpu_fill_zero_f32(GpuHandle * h, float * x, int n);
 bool gpu_argmax_f32(GpuHandle * h, const float * x, int32_t * out_idx,
                     int rows, int n);
 
+// Async float copy src -> dst on the compute stream (device or mapped-host
+// pointers; both are device-addressable).
+bool gpu_copy_f32(GpuHandle * h, const float * src, float * dst, int n);
+
+// MTP eh_prepare pack: eh[c*2*hidden..] = [e_norm, h_norm[c*hidden..]].
+// e_norm may be a mapped-host pointer.
+bool gpu_mtp_pack_eh_f32(GpuHandle * h, const float * e_norm,
+                         const float * h_norm, float * eh, int hc, int hidden);
+
 // ---------------------------------------------------------------------------
 // HC stages
 // ---------------------------------------------------------------------------

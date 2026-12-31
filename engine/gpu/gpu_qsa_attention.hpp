@@ -42,6 +42,11 @@ struct QsaQkPreprocessArgs {
     float eps = 1e-6f;
 };
 int gpu_qsa_qk_preprocess(GpuHandle * h, const QsaQkPreprocessArgs & a);
+// K-only RMSNorm + partial RoPE (same numerics as the k branch of
+// qk_preprocess).  Used by MTP seed/restore where q is never consumed.
+int gpu_qsa_k_preprocess_f32(GpuHandle * h, float * k, const float * k_norm_w,
+                             int M, int pos0, int n_kv_heads, int head_dim,
+                             int rope_dim, float rope_base, float eps);
 
 // ---------------------------------------------------------------------------
 // 2) Append contiguous K/V rows into the paged pools via block_table.

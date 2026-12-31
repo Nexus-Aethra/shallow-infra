@@ -247,6 +247,9 @@ struct ModelApi {
   using TokenTextFn = int (*)(si_model_qwen4_handle_t, int, char *, size_t);
   using GenerateFn = int (*)(si_model_qwen4_handle_t, const int *, int, int,
                              int *, int, int *, double *, int *, char *, size_t);
+  using GenerateMtpFn = int (*)(si_model_qwen4_handle_t, const int *, int, int,
+                                int, int *, int, int *, double *, int *,
+                                si_model_qwen4_mtp_stats_t *, char *, size_t);
   using StatsFn = int (*)(si_model_qwen4_handle_t, char *, size_t);
 
   void * lib = nullptr;
@@ -262,6 +265,7 @@ struct ModelApi {
   EncodeFn encode = nullptr;
   TokenTextFn token_text = nullptr;
   GenerateFn generate = nullptr;
+  GenerateMtpFn generate_mtp = nullptr;
   StatsFn stats = nullptr;
 
   template <typename T>
@@ -295,6 +299,7 @@ struct ModelApi {
     bind("si_model_qwen4_encode", encode);
     bind("si_model_qwen4_token_text", token_text);
     bind("si_model_qwen4_generate", generate);
+    bind("si_model_qwen4_generate_mtp", generate_mtp);
     bind("si_model_qwen4_stats_json", stats);
     if (abi_version() != SI_MODEL_QWEN4_ABI_VERSION) {
       throw std::runtime_error("model plugin ABI version mismatch");
@@ -681,7 +686,8 @@ class EngineHandler final : public clevis::plugin::Plugin {
       << ",\"seq_len\":" << seq
       << ",\"expert\":" << section(stats, "expert")
       << ",\"qsa\":" << section(stats, "qsa")
-      << ",\"gpu_chain\":" << section(stats, "gpu_chain");
+      << ",\"gpu_chain\":" << section(stats, "gpu_chain")
+      << ",\"mtp_gpu\":" << section(stats, "mtp_gpu");
     if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
     o << "}";
     return o.str();
@@ -715,16 +721,29 @@ class EngineHandler final : public clevis::plugin::Plugin {
     long long max_tokens = json_int(payload, "max_tokens", 16);
     if (max_tokens <= 0) max_tokens = 16;
     if (max_tokens > 512) max_tokens = 512;
+    long long draft_d = json_int(payload, "mtp", 0);
+    if (draft_d <= 0) draft_d = json_int(payload, "draft_d", 0);
+    if (draft_d < 0) draft_d = 0;
+    if (draft_d > 16) draft_d = 16;
     const long long requested = max_tokens;
     std::vector<int> generated(static_cast<size_t>(max_tokens));
     int out_n = 0, seq = 0;
     double elapsed_ms = 0.0;
     char err[512] = {0};
-    if (model_api_.generate(model_handle_, prompt_ids.data(),
-                            static_cast<int>(prompt_ids.size()),
-                            static_cast<int>(max_tokens), generated.data(),
-                            static_cast<int>(generated.size()), &out_n,
-                            &elapsed_ms, &seq, err, sizeof(err)) != 0)
+    si_model_qwen4_mtp_stats_t mtp_st{};
+    const int gen_rc = draft_d > 0
+        ? model_api_.generate_mtp(model_handle_, prompt_ids.data(),
+                                  static_cast<int>(prompt_ids.size()),
+                                  static_cast<int>(max_tokens),
+                                  static_cast<int>(draft_d), generated.data(),
+                                  static_cast<int>(generated.size()), &out_n,
+                                  &elapsed_ms, &seq, &mtp_st, err, sizeof(err))
+        : model_api_.generate(model_handle_, prompt_ids.data(),
+                              static_cast<int>(prompt_ids.size()),
+                              static_cast<int>(max_tokens), generated.data(),
+                              static_cast<int>(generated.size()), &out_n,
+                              &elapsed_ms, &seq, err, sizeof(err));
+    if (gen_rc != 0)
       throw rpc_fail("ENGINE_ERROR", std::string("generate failed: ") + err);
     generated.resize(static_cast<size_t>(out_n));
     std::string text;
@@ -745,10 +764,25 @@ class EngineHandler final : public clevis::plugin::Plugin {
       << ",\"requested_max_tokens\":" << requested
       << ",\"seq_len\":" << seq
       << ",\"elapsed_ms\":" << elapsed_ms
-      << ",\"ms_per_generated_token\":" << gen_ms
-      << ",\"expert\":" << section(stats, "expert")
+      << ",\"ms_per_generated_token\":" << gen_ms;
+    if (draft_d > 0) {
+      o << ",\"mtp\":{\"enabled\":" << mtp_st.enabled
+        << ",\"draft_d\":" << mtp_st.draft_d
+        << ",\"rounds\":" << mtp_st.rounds
+        << ",\"drafts_proposed\":" << mtp_st.drafts_proposed
+        << ",\"drafts_accepted\":" << mtp_st.drafts_accepted
+        << ",\"acceptance_rate\":" << mtp_st.acceptance_rate
+        << ",\"mtp_forwards\":" << mtp_st.mtp_forwards
+        << ",\"target_forwards\":" << mtp_st.target_forwards
+        << ",\"seed_forwards\":" << mtp_st.seed_forwards
+        << ",\"gpu_enabled\":" << mtp_st.gpu_enabled
+        << ",\"mtp_ms\":" << mtp_st.mtp_ms
+        << ",\"target_ms\":" << mtp_st.target_ms << "}";
+    }
+    o << ",\"expert\":" << section(stats, "expert")
       << ",\"qsa\":" << section(stats, "qsa")
-      << ",\"gpu_chain\":" << section(stats, "gpu_chain");
+      << ",\"gpu_chain\":" << section(stats, "gpu_chain")
+      << ",\"mtp_gpu\":" << section(stats, "mtp_gpu");
     if (runtime_) o << ",\"runtime\":" << runtime_->statsJson();
     o << "}";
     return o.str();

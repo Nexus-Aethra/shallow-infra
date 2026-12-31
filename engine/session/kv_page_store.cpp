@@ -2,6 +2,7 @@
 // and the HostPageStore cold-tier pool.
 #include "session/kv_page_store.hpp"
 
+#include "gpu/gpu_vec.hpp"
 #include "shallow_infra/memory/vram_manager.hpp"
 
 #include <cstdio>
@@ -106,6 +107,26 @@ public:
     uint64_t h2dAsyncOnStream(void * dst, const void * src, size_t n, void * stream) override {
         return gpu_h2d_async_on(h_, dst, src, n, stream);
     }
+    bool h2dCopyOnly(void * dst, const void * src, size_t n, void * stream) override {
+        return gpu_h2d_copy_only(h_, dst, src, n, stream);
+    }
+    uint64_t copyMarker() override {
+        return gpu_copy_marker(h_);
+    }
+    bool mappedHostAlloc(size_t nbytes, void ** host_ptr, void ** dev_ptr) override {
+        return gpu_host_alloc_mapped(host_ptr, dev_ptr, nbytes) == 0;
+    }
+    void mappedHostFree(void * host_ptr) override {
+        (void)gpu_host_free_mapped(host_ptr);
+    }
+    bool copyMappedToDeviceOnCompute(void * dst_dev, const void * src_host_mapped,
+                                     size_t nbytes) override {
+        if (!h_ || !dst_dev || !src_host_mapped || nbytes == 0 || (nbytes & 3u) != 0)
+            return false;
+        return gpu_copy_f32(h_, static_cast<const float *>(src_host_mapped),
+                            static_cast<float *>(dst_dev),
+                            static_cast<int>(nbytes >> 2));
+    }
     int hostRegister(void * host_ptr, size_t bytes) override {
         return gpu_host_register(host_ptr, bytes);
     }
@@ -124,6 +145,9 @@ public:
     }
     uint64_t d2dAsync(void * dst, const void * src, size_t n) override {
         return gpu_d2d_async(h_, dst, src, n);
+    }
+    bool d2dCopyOnly(void * dst, const void * src, size_t n) override {
+        return gpu_d2d_copy_only(h_, dst, src, n);
     }
 
     bool eventReady(uint64_t ev) override { return gpu_event_ready(h_, ev); }

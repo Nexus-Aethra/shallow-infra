@@ -72,6 +72,20 @@ uint64_t gpu_h2d_async_on(GpuHandle * h, void * dst_dev, const void * src_host, 
 // (caller unregisters), 1 = already registered (do NOT unregister), <0 = failure.
 int gpu_host_register(void * host_ptr, size_t bytes);
 bool gpu_host_unregister(void * host_ptr);
+// Mapped pinned host memory addressable directly from device kernels (zero-copy
+// streaming for tiny control/activation buffers).  Both host and device
+// pointers are returned; free with gpu_host_free_mapped.
+int gpu_host_alloc_mapped(void ** host_ptr, void ** dev_ptr, size_t nbytes);
+bool gpu_host_free_mapped(void * host_ptr);
+// Async H2D copy without recording an event (caller records one marker for a
+// group of copies on the same stream).
+bool gpu_h2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_host,
+                       size_t nbytes, void * stream);
+// Async D2D copy without recording an event (caller records one copy marker).
+bool gpu_d2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_dev,
+                       size_t nbytes);
+// Record a completion marker on the copy stream.
+uint64_t gpu_copy_marker(GpuHandle * h);
 // Batch H2D: issue count (1..8) independent host->device copies concurrently on
 // the backend's dedicated copy-worker streams.  Each host source copy is a
 // driver-blocking pageable staging copy; running the tensors of one expert

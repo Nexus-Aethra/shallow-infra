@@ -75,6 +75,7 @@ enum Qwen4ChainSlot : int {
 };
 
 class MtpGpuAdapter;  // qwen4_mtp_gpu.hpp (GPU migration of the MTP draft block)
+struct MtpVerifyScratch;  // qwen4_mtp_verify.cpp (persistent M-token verify batch)
 
 struct Qwen4Engine::Impl {
     struct GdnW {
@@ -199,6 +200,18 @@ struct Qwen4Engine::Impl {
     // Set permanently after an auto-mode init/step failure so later MTP calls
     // stay on the CPU reference instead of retrying a broken adapter.
     bool mtp_gpu_disabled = false;
+
+    // Persistent scratch/state for the small-M target verify batch
+    // (D+1 tokens through the batched GDN/QSA/MoE/HC/PLE path).
+    MtpVerifyScratch * mtp_verify_scratch = nullptr;
+    // Set permanently when a scratch allocation/init failure disables the
+    // batch verify path (falls back to the legacy single-token verify loop).
+    bool mtp_verify_disabled = false;
+    // Deferred Mode A pool updates from the previous verify round: probs are
+    // downloaded into scratch at round end, then applied one layer at a time
+    // while the next verify enqueues GPU work (hides host pool bookkeeping).
+    int pending_mode_a_k = 0;
+    int pending_mode_a_layer = 0;
 
     // Trunk post-layer residual (pre output-HC-head) for every processed token,
     // used to seed the MTP cache and as the boundary h input. Index == position.
@@ -776,6 +789,20 @@ const std::vector<float> & mtp_run (int token_id, const std::vector<float> & h_i
 // CPU reference implementation (private host QSA cache + CPU experts).
 const std::vector<float> & mtp_run_cpu (int token_id, const std::vector<float> & h_in) ;
 
+// Fast draft-chain entry points (GPU device-resident path when available).
+void mtp_seed_step (int token_id, const std::vector<float> & h_in) ;
+
+void mtp_advance (int token_id, const std::vector<float> & h_in) ;
+
+int mtp_argmax (int token_id, const std::vector<float> & h_in) ;
+
+bool mtp_fast_step (int token_id, const std::vector<float> & h_in, int kind,
+                    int * out_id) ;
+
+int mtp_fast_seed_batch (int max_n) ;
+
+void mtp_preinit_gpu () ;
+
 // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
     // speculative suffix on rollback; replays missing prefix positions using the
     // stored trunk residuals (the graph_mtp "prefill with target h" semantics).
@@ -784,6 +811,36 @@ uint64_t mtp_seed_to (int target_len) ;
 
 std::vector<int> generate_greedy_mtp (const std::vector<int> & prompt_ids,
                                          int max_tokens, int D, MtpStats * st) ;
+
+    // Batch target verification primitive (M = D+1 candidate tokens):
+    // runs one batched forward through the shared GDN/QSA/MoE/HC/PLE kernels,
+    // updating session device state / paged KV under the caller's TargetTxn,
+    // and returns per-row greedy argmax ids. When out_last_logits is non-null
+    // the last row's logits are downloaded; when out_residuals is non-null the
+    // per-row trunk post-layer HC residuals are downloaded.
+    bool mtp_verify_batch_supported() const ;
+
+    void mtp_verify_run(const std::vector<int> & tokens, int pos0,
+                        std::vector<int> & out_ids,
+                        std::vector<float> * out_last_logits,
+                        std::vector<std::vector<float>> * out_residuals,
+                        bool update_mode_a_pool = false,
+                        const std::vector<int> * expected_drafts = nullptr) ;
+
+    void mtp_verify_mode_a_commit(int m) ;
+    void mtp_verify_mode_a_prepare(int m) ;
+    void mtp_verify_mode_a_apply_layer(int il) ;
+    void mtp_verify_mode_a_flush_pending() ;
+
+    void mtp_verify_fetch_outputs(int m, std::vector<float> & last_logits,
+                                  std::vector<std::vector<float>> & residuals,
+                                  bool fetch_logits = true) ;
+
+    void mtp_verify_restore_prefix(const std::vector<int> & tokens, int k, int pos0) ;
+
+    void mtp_verify_alloc_scratch(MtpVerifyScratch & s, int cap_m) ;
+
+    void mtp_verify_release() ;
 
     std::vector<float> cur_;
 

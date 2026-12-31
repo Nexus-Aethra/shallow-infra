@@ -4,12 +4,14 @@
 #include "mtp/qwen4_mtp_gpu_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <numeric>
 #include <sstream>
 
 namespace si {
@@ -184,8 +186,15 @@ bool MtpGpuState::init(std::string * err) {
         const long long v = std::atoll(mb);
         if (v > 0) budget_bytes = static_cast<size_t>(v) * 1024ULL * 1024ULL;
     }
+    static const bool dev_fast_requested = [] {
+        const char * e = std::getenv("SI_MTP_GPU_DEV");
+        return !(e && e[0] == '0');
+    }();
     int slots = topk;
-    if (slot_bytes > 0) {
+    if (dev_fast_requested && !std::getenv("SI_MTP_EXPERT_SLOTS") &&
+        !std::getenv("SI_MTP_EXPERT_BUDGET_MB")) {
+        slots = e.cfg.n_experts;  // fully resident private draft expert tier
+    } else if (slot_bytes > 0) {
         const int budget_slots = static_cast<int>(budget_bytes / slot_bytes);
         slots = std::min(e.cfg.n_experts, std::max(topk, budget_slots));
     } else {
@@ -196,6 +205,10 @@ bool MtpGpuState::init(std::string * err) {
         if (v >= topk) slots = std::min(e.cfg.n_experts, v);
     }
     ec_cfg.slots_per_layer = slots;
+    if (dev_fast_requested) {
+        ec_cfg.async_demand_loads = true;
+        ec_cfg.pin_host_sources = false;  // full preload: pageable DMA avoids 200ms hostRegister
+    }
     ec_cfg.assignment_capacity_tokens = std::max(64, max_pos);
     ec = std::make_unique<ExpertCache>(ec_cfg, be, nullptr);
 
@@ -210,6 +223,31 @@ bool MtpGpuState::init(std::string * err) {
     src.up_type = static_cast<int>(uex.type);
     src.down_type = static_cast<int>(dex.type);
     ec->setHostSource(mtp_il, src);
+    if (dev_fast_requested && slots == e.cfg.n_experts) {
+        std::vector<uint16_t> all_experts(static_cast<size_t>(e.cfg.n_experts));
+        std::iota(all_experts.begin(), all_experts.end(), uint16_t(0));
+        ec->planLayer(mtp_il, all_experts, nullptr);
+        if (!gpu_compute_sync(g))
+            return fail("MTP private expert preload compute sync failed");
+        ec->endStep();
+        const uint64_t map_ev = ec->flushSlotMapIfUnchanged(mtp_il);
+        if (map_ev && !gpu_event_wait_compute(g, map_ev))
+            return fail("MTP private expert slot_map wait failed");
+        if (!gpu_compute_sync(g) || !ec->slotMapDevice(mtp_il))
+            return fail("MTP private expert preload map flush failed");
+        {
+            std::vector<int32_t> dids((size_t)topk);
+            std::iota(dids.begin(), dids.end(), int32_t(0));
+            std::vector<float> dws((size_t)topk, 0.0f);
+            if (!ec->setAssignmentsHost(mtp_il, 1, dids.data(), dws.data()))
+                return fail("MTP private expert assignment init failed");
+            const uint64_t aev = ec->assignmentEvent(mtp_il);
+            if (aev && !gpu_event_wait_compute(g, aev))
+                return fail("MTP private expert assignment init wait failed");
+            if (!gpu_compute_sync(g))
+                return fail("MTP private expert assignment init sync failed");
+        }
+    }
 
     // ---- Private MoE activation scratch ----
     const size_t h_bytes = static_cast<size_t>(hidden) * sizeof(float);
@@ -241,6 +279,14 @@ bool MtpGpuState::init(std::string * err) {
         if (!pools_scratch) return fail("MTP indexer pools scratch allocation failed");
         pools_dev = pools_scratch;
         pools_from_session = false;
+    }
+
+    if (dev_fast_requested && slots == e.cfg.n_experts) {
+        std::string derr;
+        if (!init_device_chain(&derr))
+            std::fprintf(stderr,
+                         "[mtp-gpu] device chain disabled (%s); using host-driven GPU draft\n",
+                         derr.c_str());
     }
 
     // ---- A/B alignment dump ----
@@ -287,6 +333,7 @@ void MtpGpuState::release() {
         return gpu_stats(g, &gs) ? gs.events_live : 0;
     };
     const uint64_t events_before = live_events();
+    release_device_chain();
 
     // W4 modules free their large slot/pool buffers through the direct backend.
     // Their destructors run while `be` is still alive (copySync + eventRelease).

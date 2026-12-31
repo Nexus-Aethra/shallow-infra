@@ -49,6 +49,15 @@ public:
     const std::vector<float> & run(int token_id, const std::vector<float> & h_in,
                                     bool shadow);
 
+    // Device-resident draft-chain fast paths (SI_MTP_GPU_DEV=0 disables).
+    bool fastReady() const;
+    void fast_seed(int token_id, const std::vector<float> & h_in);
+    int fast_seed_batch(const std::vector<int> & history,
+                        const std::vector<std::vector<float>> & h_hist,
+                        int start, int max_n);
+    void fast_advance(int token_id, const std::vector<float> & h_in);
+    int fast_argmax(int token_id, const std::vector<float> & h_in);
+
     // Drop the speculative suffix after a rejected target verify / seed
     // truncation (mirrors the host mtp_qsa resize in mtp_seed_to).
     void truncate_to(int target_len);

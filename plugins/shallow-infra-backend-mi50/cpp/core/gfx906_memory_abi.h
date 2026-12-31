@@ -44,6 +44,9 @@ int si_hip_gfx906_mem_info(size_t * free_bytes, size_t * total_bytes); // hipMem
 
 // --- Host staging (pinned host memory for async H2D/D2H) -------------------
 int si_hip_gfx906_mem_host_alloc(void ** out_ptr, size_t bytes, int pinned); // 0 = ok
+// Mapped pinned host memory directly addressable from device kernels (zero-copy
+// path).  out_host and out_dev receive the host and device-visible pointers.
+int si_hip_gfx906_mem_host_alloc_mapped(void ** out_host, void ** out_dev, size_t bytes);
 int si_hip_gfx906_mem_host_free(void * ptr, size_t bytes);                   // 0 = ok
 // Page-lock an existing host allocation (e.g. mmap'd weight pages) in place so
 // hipMemcpyAsync from it is truly non-blocking (~10 GB/s vs ~4 GB/s pageable).

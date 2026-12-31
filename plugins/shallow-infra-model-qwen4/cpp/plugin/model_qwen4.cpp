@@ -125,6 +125,9 @@ extern "C" int si_model_qwen4_create(
     ctx->engine = std::make_unique<si::Qwen4Engine>(
         *ctx->model, *ctx->tok, threads > 0 ? threads : 10, /*verbose=*/false,
         use_gpu != 0, static_cast<si::EngineRuntime *>(engine_runtime));
+    // Preload the MTP GPU draft tier during model init when GPU MTP is enabled
+    // (no-op for CPU/auto-AB modes); keeps first-token latency predictable.
+    ctx->engine->mtp_preinit();
     ctx->load_ms = std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now() - t0)
                        .count();
@@ -294,6 +297,60 @@ extern "C" int si_model_qwen4_generate(
     return -1;
   } catch (...) {
     set_err(err, err_cap, "unknown exception in si_model_qwen4_generate");
+    return -1;
+  }
+}
+
+extern "C" int si_model_qwen4_generate_mtp(
+    si_model_qwen4_handle_t h, const int * prompt_ids, int n_prompt,
+    int max_tokens, int draft_d, int * out_ids, int out_cap, int * out_n,
+    double * elapsed_ms, int * out_seq_len,
+    si_model_qwen4_mtp_stats_t * out_stats, char * err, size_t err_cap) {
+  if (!h || !prompt_ids || n_prompt <= 0 || max_tokens <= 0 || !out_ids ||
+      !out_n || draft_d <= 0) {
+    set_err(err, err_cap, "invalid generate_mtp argument");
+    return -1;
+  }
+  if (max_tokens > out_cap) max_tokens = out_cap;
+  if (max_tokens > 512) max_tokens = 512;
+  if (draft_d > 16) draft_d = 16;
+  try {
+    auto * ctx = static_cast<ModelCtx *>(h);
+    const auto t0 = std::chrono::steady_clock::now();
+    ctx->engine->reset();
+    std::vector<int> prompt(prompt_ids, prompt_ids + n_prompt);
+    si::MtpStats st{};
+    std::vector<int> generated =
+        ctx->engine->generate_greedy_mtp(prompt, max_tokens, draft_d, &st);
+    const int count = std::min<int>(static_cast<int>(generated.size()), max_tokens);
+    for (int i = 0; i < count; ++i) out_ids[i] = generated[static_cast<size_t>(i)];
+    *out_n = count;
+    if (elapsed_ms) {
+      *elapsed_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    }
+    if (out_seq_len) *out_seq_len = ctx->engine->seq_len();
+    if (out_stats) {
+      out_stats->enabled = st.enabled;
+      out_stats->draft_d = st.draft_d;
+      out_stats->rounds = st.rounds;
+      out_stats->drafts_proposed = static_cast<int>(st.drafts_proposed);
+      out_stats->drafts_accepted = static_cast<int>(st.drafts_accepted);
+      out_stats->mtp_forwards = static_cast<int>(st.mtp_forwards);
+      out_stats->target_forwards = static_cast<int>(st.target_forwards);
+      out_stats->seed_forwards = static_cast<int>(st.seed_forwards);
+      out_stats->gpu_enabled = st.gpu_enabled;
+      out_stats->acceptance_rate = st.acceptance_rate;
+      out_stats->mtp_ms = st.mtp_ms;
+      out_stats->target_ms = st.target_ms;
+    }
+    return 0;
+  } catch (const std::exception & e) {
+    set_err(err, err_cap, e.what());
+    return -1;
+  } catch (...) {
+    set_err(err, err_cap, "unknown exception in si_model_qwen4_generate_mtp");
     return -1;
   }
 }
