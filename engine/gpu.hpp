@@ -171,6 +171,8 @@ struct GpuMoeGroupedArgs {
     size_t slot_stride_down;
     const float * x;
     float * out;
+    // Transformer layer index for per-layer backend tuning; -1 = unknown.
+    int layer = -1;
 };
 bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args);
 

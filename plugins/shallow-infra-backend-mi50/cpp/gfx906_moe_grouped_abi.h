@@ -97,6 +97,10 @@ typedef struct SiGfxMoeGroupedArgs {
     int8_t * q_h_lo;
     float * q_h_scale;
     int32_t * q_h_sum;
+
+    // Transformer layer index (set by the engine) for per-layer tuning masks;
+    // -1 means unknown and falls back to the unmasked behavior.
+    int layer;
 } SiGfxMoeGroupedArgs;
 
 int si_hip_gfx906_moe_grouped_on_stream(void * stream, const SiGfxMoeGroupedArgs * args);
