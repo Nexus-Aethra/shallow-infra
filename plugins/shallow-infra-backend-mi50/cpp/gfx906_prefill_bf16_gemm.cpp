@@ -27,24 +27,30 @@
 
 namespace {
 
-constexpr int kThreads = 128;
-constexpr int kBM = 32;
 constexpr int kBK = 32;
 constexpr int kAS = 36;
 
-template <int BN_>
+template <int BN_, int BM_>
 struct Bf16Cfg {
     static constexpr int BN = BN_;
+    static constexpr int BM = BM_;
+    static constexpr int THREADS = BM_ * 4;
     static constexpr int TC = BN / 16;                // rows/thread: 2 or 4
     static constexpr int kBNs = BN;
-    static constexpr int COLS = BN * kBK / kThreads;  // 8 or 16 per thread
+    // For the 256-thread BM64 tile, keep the 128-thread B-loader mapping so
+    // each B thread still loads a full 32 B (2x16 B) sector per row.
+    static constexpr int B_THREADS =
+        (BN == 64 && BM_ >= 64) ? 128 : THREADS;
+    static constexpr int COLS = BN * kBK / B_THREADS; // bf16 per B thread
     static constexpr int NW = COLS / 2;               // packed u32 (2 bf16)
     static constexpr int NVEC = COLS / 8;             // 16 B vectors: 1 or 2
     static constexpr int BN_LOG = (BN == 64) ? 6 : 5;
+    static constexpr int TOK_STRIDE = BM_ / 4;
 };
 
-using CfgBN64 = Bf16Cfg<64>;
-using CfgBN32 = Bf16Cfg<32>;
+using CfgBN64 = Bf16Cfg<64, 32>;
+using CfgBN64M64 = Bf16Cfg<64, 64>;
+using CfgBN32 = Bf16Cfg<32, 32>;
 
 __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
     const uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -68,7 +74,7 @@ __device__ __forceinline__ void bf16_stage_load(
     // As: 32 tokens x 32 cols = 256 float4 tasks, 2 per thread.
     #pragma unroll
     for (int u = 0; u < 2; ++u) {
-        const int p = tid + u * kThreads;
+        const int p = tid + u * C::THREADS;
         const int t = p >> 3;
         const int kl = (p & 7) * 4;
         const int gt = tok0 + t;
@@ -95,7 +101,8 @@ __device__ __forceinline__ void bf16_stage_load(
     const int cbase = k0 + cgrp * C::COLS;
     #pragma unroll
     for (int j = 0; j < C::NW; ++j) s.w[j] = 0u;
-    if (full_row || r < rows) {
+    if ((C::B_THREADS == C::THREADS || tid < C::B_THREADS) &&
+        (full_row || r < rows)) {
         const uint8_t * rowp = wb + static_cast<size_t>(r) * row_bytes;
         if (fast_load && cbase + C::COLS <= cols &&
             (reinterpret_cast<uintptr_t>(rowp) & 15u) == 0u &&
@@ -132,11 +139,12 @@ __device__ __forceinline__ void bf16_stage_store(
     const Bf16StageRegs<C> & s) {
     #pragma unroll
     for (int u = 0; u < 2; ++u) {
-        const int p = tid + u * kThreads;
+        const int p = tid + u * C::THREADS;
         const int t = p >> 3;
         const int kl = (p & 7) * 4;
         __builtin_memcpy(&As[t * kAS + kl], &s.a[u], 16);
     }
+    if (C::B_THREADS != C::THREADS && tid >= C::B_THREADS) return;
     const int rl = tid & (C::BN - 1);
     const int cgrp = tid >> C::BN_LOG;
     const int kb = cgrp * C::COLS;
@@ -158,7 +166,7 @@ __device__ __forceinline__ void bf16_compute(
         float a[4][4];
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int tok = c_ty + i * 8;
+            const int tok = c_ty + i * C::TOK_STRIDE;
             __builtin_memcpy(&a[i][0], &As[tok * kAS + k0], 16);
         }
         auto load_b = [&](float b[C::TC], int kk) {
@@ -196,7 +204,7 @@ __device__ __forceinline__ void bf16_store_out(
     if (vec) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int gt = tok0 + c_ty + i * 8;
+            const int gt = tok0 + c_ty + i * C::TOK_STRIDE;
             __builtin_memcpy(dst + static_cast<size_t>(gt) * rows + row0 +
                                  c_tx * C::TC,
                              &acc[i][0], sizeof(float) * C::TC);
@@ -205,7 +213,7 @@ __device__ __forceinline__ void bf16_store_out(
     }
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int gt = tok0 + c_ty + i * 8;
+        const int gt = tok0 + c_ty + i * C::TOK_STRIDE;
         if (!full_tok && gt >= m) continue;
         float * rowp = dst + static_cast<size_t>(gt) * rows;
         #pragma unroll
@@ -217,18 +225,18 @@ __device__ __forceinline__ void bf16_store_out(
 }
 
 template <class C>
-__global__ __launch_bounds__(kThreads, 2) void prefill_bf16_gemm_kernel(
+__global__ __launch_bounds__(C::THREADS, 2) void prefill_bf16_gemm_kernel(
     const uint8_t * __restrict__ wb, size_t row_bytes,
     const float * __restrict__ x, float * __restrict__ y,
     int rows, int cols, int m) {
-    __shared__ __align__(16) float As[kBM * kAS];
+    __shared__ __align__(16) float As[C::BM * kAS];
     __shared__ __align__(16) float Bs[kBK * C::kBNs];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int row0 = static_cast<int>(blockIdx.x) * C::BN;
-    const int tok0 = static_cast<int>(blockIdx.z) * kBM;
+    const int tok0 = static_cast<int>(blockIdx.z) * C::BM;
     const bool full_row = (row0 + C::BN <= rows);
-    const bool full_tok = (tok0 + kBM <= m);
+    const bool full_tok = (tok0 + C::BM <= m);
     const bool fast_load = ((cols & 3) == 0) && ((cols & 15) == 0);
 
     float acc[4][C::TC];
@@ -265,8 +273,8 @@ template <class C>
 int launch_bf16(hipStream_t stream, const uint8_t * wb, size_t row_bytes,
                 const float * x, float * y, int rows, int cols, int m) {
     const dim3 grid(static_cast<unsigned>((rows + C::BN - 1) / C::BN), 1,
-                    static_cast<unsigned>((m + kBM - 1) / kBM));
-    prefill_bf16_gemm_kernel<C><<<grid, kThreads, 0, stream>>>(
+                    static_cast<unsigned>((m + C::BM - 1) / C::BM));
+    prefill_bf16_gemm_kernel<C><<<grid, C::THREADS, 0, stream>>>(
         wb, row_bytes, x, y, rows, cols, m);
     const hipError_t lerr = hipGetLastError();
     return lerr == hipSuccess ? 0 : -1000 - static_cast<int>(lerr);
@@ -295,6 +303,17 @@ extern "C" int si_hip_gfx906_prefill_bf16_gemm_on_stream(
     if (use32 && !force64)
         return launch_bf16<CfgBN32>(stream, wb, row_bytes, x_dev, y_dev, rows,
                                     cols, m);
+    // BM64/256-thread tile: halves weight re-reads across token blocks with
+    // identical per-output K order (bit-identical results).  Only used when
+    // m is a multiple of 64 (full token tiles) and large enough to fill the
+    // GPU; chunk32/odd tail chunks stay on the BM32 tile.
+    static const bool force_bm32 = [] {
+        const char * e = std::getenv("SI_PREFILL_BF16_BM32");
+        return e && e[0] == '1';
+    }();
+    if (!force_bm32 && m >= 128 && (m & 63) == 0)
+        return launch_bf16<CfgBN64M64>(stream, wb, row_bytes, x_dev, y_dev,
+                                       rows, cols, m);
     return launch_bf16<CfgBN64>(stream, wb, row_bytes, x_dev, y_dev, rows, cols,
                                 m);
 }
