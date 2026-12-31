@@ -328,22 +328,44 @@ int env_split(const char * name, int def) {
     return v > 0 ? v : def;
 }
 
-// Historical split rule of the generic Q8_0 tile path, evaluated with BN=64
-// row blocks and independent of m. Keeping the same split preserves the exact
-// per-output K accumulation order (bit-identical to the separate GEMM path).
+// Split rule of the generic Q8_0 tile path, evaluated with BN=64 row blocks.
+// m >= 128 uses a fixed m=512 reference tile count (independent of the actual
+// chunk m); m < 128 keeps the historical split for the exact small-chunk path.
 int shared_default_split(int rows, int cols, int m, int target_blocks) {
-    (void)m; (void)target_blocks;
+    (void)target_blocks;
+    static const bool legacy_env = []() {
+        const char * e = std::getenv("SI_PREFILL_SHARED_SPLIT_OLD");
+        return e && e[0] == '1';
+    }();
+    // m < 128 is the exact small-chunk path (sdot is disabled there too);
+    // keep its historical split so chunk32 parity is unchanged.  m >= 128
+    // uses a fixed reference token-block count independent of m so chunked
+    // prefill accumulates in an identical order across chunk sizes.
+    const bool legacy = legacy_env || m < 128;
     int n_split = 1;
     if (cols >= 512) {
         const int bb = (rows + kSBN - 1) / kSBN;
         if (bb < 160) {
-            const int target = (bb <= 32) ? 512 : 256;
-            int s = target / std::max(1, bb);
+            int s;
             const int max_s = std::min(32, cols / 128);
+            if (legacy) {
+                const int target = (bb <= 32) ? 512 : 256;
+                s = target / std::max(1, bb);
+            } else {
+                // Fixed reference token-block count (m=512 at BM=64).
+                constexpr int kTokBlocksRef = 512 / 64;
+                const int blocks = std::max(1, bb * kTokBlocksRef);
+                s = (512 + blocks - 1) / blocks;
+            }
             if (s > max_s) s = max_s;
             if (s < 1) s = 1;
             int p = 1;
-            while (p * 2 <= s) p *= 2;
+            if (legacy) {
+                while (p * 2 <= s) p *= 2;
+            } else {
+                while (p < s && p < max_s) p <<= 1;
+                if (p > max_s) p = max_s;
+            }
             const int kps = ((cols / p) + kSBK - 1) / kSBK * kSBK;
             const int reff = std::max(1, (cols + kps - 1) / kps);
             if (reff > 1) n_split = reff;
