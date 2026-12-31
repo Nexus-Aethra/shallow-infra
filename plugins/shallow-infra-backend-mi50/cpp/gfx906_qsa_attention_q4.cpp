@@ -239,27 +239,24 @@ __global__ void __launch_bounds__(64 * NW) qsa_attn_prefill_q4_kernel(
         db += bpermute_f32_q4(b1, db);
         const float sa = da * scale_l2;
         const float sb = db * scale_l2;
+        // Branchless online-softmax pair update.  When the running max is
+        // unchanged, alpha = exp2(0) = 1 exactly, so acc*1 is exact and this
+        // performs the same f32 fma sequence as the former fast branch; it
+        // also matches the max-changed path exactly.  Keeping one straight
+        // path removes the divergent exec-masked branches (m_new differs
+        // across the 4 heads in a wave) while preserving bitwise results.
         const float old_m = m_run;
         const float m_new = fmaxf(old_m, fmaxf(sa, sb));
+        const float alpha = exp2_hw_q4(old_m - m_new);
         const float pa = exp2_hw_q4(sa - m_new);
         const float pb = exp2_hw_q4(sb - m_new);
         m_run = m_new;
-        if (m_new == old_m) {
-            l_run += pa + pb;
+        l_run = __fmaf_rn(l_run, alpha, pa + pb);
 #pragma unroll
-            for (int k = 0; k < DPL; ++k) {
-                const float mid = __fmaf_rn(pa, raw_to_f32_q4(vra[k]), acc[k]);
-                acc[k] = __fmaf_rn(pb, raw_to_f32_q4(vrb[k]), mid);
-            }
-        } else {
-            const float alpha = exp2_hw_q4(old_m - m_new);
-            l_run = __fmaf_rn(l_run, alpha, pa + pb);
-#pragma unroll
-            for (int k = 0; k < DPL; ++k) {
-                const float scaled = __fmul_rn(acc[k], alpha);
-                const float mid = __fmaf_rn(pa, raw_to_f32_q4(vra[k]), scaled);
-                acc[k] = __fmaf_rn(pb, raw_to_f32_q4(vrb[k]), mid);
-            }
+        for (int k = 0; k < DPL; ++k) {
+            const float scaled = __fmul_rn(acc[k], alpha);
+            const float mid = __fmaf_rn(pa, raw_to_f32_q4(vra[k]), scaled);
+            acc[k] = __fmaf_rn(pb, raw_to_f32_q4(vrb[k]), mid);
         }
     };
 
