@@ -321,11 +321,10 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
                               static_cast<const float *>(qd.attn_out), out_dev_ptr))
             throw std::runtime_error("W2 QSA output projection failed");
 
-        // Keep host mirror sizes coherent with the logical position even in
-        // the device-resident path; values are only maintained by the legacy
-        // boundary download below.
-        st.k_cache.resize((size_t)(position + 1) * kv_dim);
-        st.v_cache.resize((size_t)(position + 1) * kv_dim);
+        // W2 attention keeps KV in the paged device pool; the legacy host
+        // k_cache/v_cache mirror is never read on this path, so only track
+        // the logical prefix length (host mirror vectors stay empty).
+        st.w2_kv_pos = static_cast<int64_t>(position) + 1;
 
         // dev_act: hand the device-resident projected output straight to the
         // HC combine kernel and skip the per-layer boundary sync. Kernel error
@@ -336,21 +335,17 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         }
 
         // Legacy host-boundary path: ONE boundary sync downloads the error
-        // code, the W7-09 indexer stats readback, the host KV mirror, and the
-        // projected layer output.
+        // code, the W7-09 indexer stats readback, and the projected layer
+        // output.
         int64_t indexer_stats[3] = {0, 0, 0};
         std::vector<float> out((size_t)cfg.hidden, 0.0f);
         int32_t err_code = 0;
-        const GpuDownload reqs[5] = {
+        const GpuDownload reqs[3] = {
             {&err_code, qd.err, sizeof(int32_t)},
             {indexer_stats, qd.stats, sizeof(indexer_stats)},
-            {st.k_cache.data() + (size_t)position * kv_dim, qd.k,
-             static_cast<size_t>(kv_dim) * sizeof(float)},
-            {st.v_cache.data() + (size_t)position * kv_dim, qd.v,
-             static_cast<size_t>(kv_dim) * sizeof(float)},
             {out.data(), out_dev_ptr, static_cast<size_t>(cfg.hidden) * sizeof(float)},
         };
-        if (!chain->downloadSync(reqs, 5))
+        if (!chain->downloadSync(reqs, 3))
             throw std::runtime_error("W2 QSA boundary sync failed");
         if (err_code != 0)
             throw std::runtime_error("W2 QSA kernel error code=" + std::to_string(err_code));
@@ -378,9 +373,6 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         const int nkv = cfg.n_kv_heads;
         const int kv_dim = nkv * hd;
         const int q_dim = nq * hd;
-        if ((int)(st.k_cache.size() / (size_t)kv_dim) != position) {
-            throw std::runtime_error("QSA KV cache out of sync with position");
-        }
         // W2/PageManager wiring is for trunk attention layers.  The private
         // blk.40 MTP QSA cache (il == n_layers) remains on the reference CPU
         // path; target verification below still runs through the trunk GPU
@@ -388,7 +380,19 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         // whole layer device-resident (projections write into W2 buffers).
         const bool trunk_w2 = runtime_ && chain && il >= 0 && il < cfg.n_layer &&
                               runtime_->pageManagerForLayer(il) != nullptr;
-        if (trunk_w2) return qsa_forward_w2(L, st, position, il, x_override, out_dev);
+        if (trunk_w2) {
+            // The device-resident path never maintains the host k_cache /
+            // v_cache mirror; validate the logical prefix position instead.
+            const bool pos_ok = (st.w2_kv_pos >= 0)
+                ? (st.w2_kv_pos == position)
+                : ((int)(st.k_cache.size() / (size_t)kv_dim) == position);
+            if (!pos_ok)
+                throw std::runtime_error("QSA KV cache out of sync with position");
+            return qsa_forward_w2(L, st, position, il, x_override, out_dev);
+        }
+        if ((int)(st.k_cache.size() / (size_t)kv_dim) != position) {
+            throw std::runtime_error("QSA KV cache out of sync with position");
+        }
         if (x_override || out_dev)
             throw std::runtime_error("QSA x_override/out_dev requires trunk W2 page-managed path");
         std::vector<float> qpacked((size_t)(q_dim * 2));

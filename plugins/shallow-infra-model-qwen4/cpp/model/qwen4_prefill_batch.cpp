@@ -712,8 +712,10 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                       throw std::runtime_error("prefill batch QSA wo failed");
                   p_wo.end(); }
                 QsaState & st = qsa_states[(size_t)L.qsa_idx];
-                st.k_cache.resize((size_t)(position + m) * kv_dim);
-                st.v_cache.resize((size_t)(position + m) * kv_dim);
+                // W2 attention keeps KV in the paged device pool; only the
+                // logical prefix length is needed for the trailing canonical
+                // forward.  Skip the context-sized host mirror entirely.
+                st.w2_kv_pos = static_cast<int64_t>(position + m);
                 chain->counters().w2_attention += (uint64_t)m;
             }
             p_attn.end();

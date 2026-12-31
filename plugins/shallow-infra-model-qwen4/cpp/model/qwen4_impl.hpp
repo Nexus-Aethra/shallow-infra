@@ -152,8 +152,12 @@ struct Qwen4Engine::Impl {
     };
 
     struct QsaState {
-        std::vector<float> k_cache; // [tokens][kv_dim]
+        std::vector<float> k_cache; // [tokens][kv_dim] (reference CPU path only)
         std::vector<float> v_cache;
+        // Logical KV prefix length for the device-resident W2 path, which
+        // keeps KV in the paged device pool and never maintains the host
+        // mirror vectors above. -1 means the W2 path has not been used yet.
+        int64_t w2_kv_pos = -1;
         // Block indexer caches: raw projected keys [n_cells][idx_dim] and the
         // normed+RoPEd pooled keys [n_pools][idx_dim].
         std::vector<float> idx_raw;

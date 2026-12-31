@@ -30,6 +30,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         for (auto & q : qsa_states) {
             q.k_cache.clear();
             q.v_cache.clear();
+            q.w2_kv_pos = -1;
             q.idx_raw.clear();
             q.idx_pools.clear();
             q.idx_queries = 0;
