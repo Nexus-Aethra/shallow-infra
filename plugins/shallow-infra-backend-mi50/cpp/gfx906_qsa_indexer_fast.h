@@ -3,9 +3,10 @@
 
 #include <stdint.h>
 
-// Batched LDS-tiled score kernel with 2 pools/thread (BN=256, BQ=8).
-// Bitwise identical to the BQ=8/BN=128 tiled kernel; faster for long pools.
-int si_gfx906_qsa_idx_score_np2_launch(
+// Batched 256-thread LDS-tiled score kernel: 2 pools x 4 queries x NH heads
+// per thread (BN=256, BQ=8, NH=4).  Bitwise identical to the previous
+// BQ=8 tiled kernels; faster across short and long pool prefixes.
+int si_gfx906_qsa_idx_score_k256_launch(
     void * stream, const float * q, const float * pools,
     float * scores, int64_t * stats, int M, int pos0, int n_heads,
     int idx_dim, int kpool, int max_n_pool, int n_pool_stride, float scale);
