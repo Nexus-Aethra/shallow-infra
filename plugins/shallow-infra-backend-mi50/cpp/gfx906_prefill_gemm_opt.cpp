@@ -533,7 +533,7 @@ __device__ __forceinline__ void f32_store_tile(
         }
     }
 }
-__global__ void prefill_f32_gemm_kernel(
+__global__ __launch_bounds__(kF32Threads) void prefill_f32_gemm_kernel(
     const float * __restrict__ w, const float * __restrict__ x,
     float * __restrict__ y, float * __restrict__ ws,
     int rows, int cols, int m, int k_per_split, int n_split) {
