@@ -43,7 +43,7 @@
 #include <cstdint>
 
 #ifndef SDOT_PQ_MIN_ROWS
-#define SDOT_PQ_MIN_ROWS 384
+#define SDOT_PQ_MIN_ROWS 128
 #endif
 
 namespace {
