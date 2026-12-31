@@ -71,13 +71,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   # gpu_hip.cpp is a host-side thin wrapper over the gfx906_memory C ABI and the
   # si::memory ledger (no HIP headers), so plain g++ is sufficient and proves
   # there is no HIP runtime dependency in this TU.
-  g++ -O2 -std=c++17 -Wall -Wextra $INC -c gpu_hip.cpp -o "$BUILD_DIR/gpu_hip.o" \
+  g++ -O2 -std=c++17 -Wall -Wextra $INC -c gpu/gpu_hip.cpp -o "$BUILD_DIR/gpu_hip.o" \
     2>&1 | tee "$LOG_DIR/gpu_hip_build.log"
   g++ -O2 -std=c++17 -Wall -Wextra $INC -c tests/gpu_test_vram_lane.cpp \
     -o "$BUILD_DIR/gpu_test_vram_lane.o" 2>&1 | tee "$LOG_DIR/gpu_test_vram_lane_build.log"
-  g++ -O2 -std=c++17 -Wall -Wextra $INC -c gpu_matmul_ops.cpp -o "$BUILD_DIR/gpu_matmul_ops.o" \
+  g++ -O2 -std=c++17 -Wall -Wextra $INC -c gpu/gpu_matmul_ops.cpp -o "$BUILD_DIR/gpu_matmul_ops.o" \
     2>&1 | tee "$LOG_DIR/gpu_matmul_ops_build.log"
-  g++ -O2 -std=c++17 -Wall -Wextra -I. -c model_spec.cpp -o "$BUILD_DIR/model_spec.o" \
+  g++ -O2 -std=c++17 -Wall -Wextra -I. -c model/model_spec.cpp -o "$BUILD_DIR/model_spec.o" \
     2>&1 | tee "$LOG_DIR/model_spec_build.log"
 fi
 
@@ -110,7 +110,7 @@ build_cpu_test test_vram_residency
 
 echo "== build test_timeline_trace (CPU only) =="
 g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -I. \
-  tests/test_timeline_trace.cpp timeline_trace.cpp -ldl -pthread -o "$BUILD_DIR/test_timeline_trace" \
+  tests/test_timeline_trace.cpp runtime/timeline_trace.cpp -ldl -pthread -o "$BUILD_DIR/test_timeline_trace" \
   2>&1 | tee "$LOG_DIR/test_timeline_trace_build.log"
 
 echo "== [4/4] run under flock: $LOCK =="

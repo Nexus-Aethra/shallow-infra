@@ -1,8 +1,8 @@
 // Real NexusDB-backed ModelSlot authority test: driver -> ModelMemoryService
 // -> VramBackendAdapter -> si_vram_engine catalog + VramManager leases ->
 // ModelSlotManager mount/unmount/rollback.  CPU-only, requires NEXUSDB_LIB.
-#include "nexusdb_model_slot_authority.hpp"
-#include "model_slot.hpp"
+#include "memory/nexusdb_model_slot_authority.hpp"
+#include "memory/model_slot.hpp"
 #include "fake_driver.hpp"
 
 #include <cstdio>

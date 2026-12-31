@@ -10,8 +10,8 @@
 // from `rocm-smi --showmeminfo vram` by run_w2_tests.sh.
 #pragma once
 
-#include "../gpu.hpp"
-#include "../model_spec.hpp"
+#include "../gpu/gpu.hpp"
+#include "../model/model_spec.hpp"
 
 #include <algorithm>
 #include <chrono>

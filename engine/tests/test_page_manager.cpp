@@ -2,7 +2,7 @@
 // geometry, multi-session isolation, LRU eviction to host cold tier, async
 // prefetch round-trip with byte verification, truncate, double-buffered block
 // table and MTP copy-on-write tentative transactions.
-#include "../page_manager.hpp"
+#include "../session/page_manager.hpp"
 
 #include "w4_test_util.hpp"
 

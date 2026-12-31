@@ -2,7 +2,7 @@
 // Covers the Qwen4 preset (configs/qwen4-35b-a3b.json) and a non-Qwen4
 // synthetic preset (configs/tiny-synth.json) to verify the spec is truly
 // runtime-configurable and nothing depends on Qwen4 constants.
-#include "../model_spec.hpp"
+#include "../model/model_spec.hpp"
 
 #include <cstdio>
 #include <cstdlib>

@@ -1,7 +1,7 @@
 // W4 PredictorBridge CPU tests (mock backend): host/async/f16 probs ring,
 // deterministic top-k predictor, mock + file/FIFO sources, double-buffered
 // slots, ring overflow drop policy, hit feedback and sidecar thread lifecycle.
-#include "../predictor_bridge.hpp"
+#include "../predictor/predictor_bridge.hpp"
 
 #include "w4_test_util.hpp"
 

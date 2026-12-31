@@ -5,7 +5,7 @@
 // model constants or GPU vendor headers.
 //
 // Implementations live in backend plugins:
-//   * plugins/shallow-infra-backend-mi50/cpp/gfx906_memory.cpp
+//   * plugins/shallow-infra-backend-mi50/cpp/core/gfx906_memory.cpp
 //     (HIP gfx906; factory `si_hip_gfx906_memory_backend()` from
 //      gfx906_memory_abi.h).
 // Swapping the GPU/accelerator only requires a new IMemoryBackend implementation

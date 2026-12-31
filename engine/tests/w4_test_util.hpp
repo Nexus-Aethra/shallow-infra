@@ -1,7 +1,7 @@
 // W4 test shared helpers: CHECK counter, config resolution, spec loading.
 #pragma once
 
-#include "../model_spec.hpp"
+#include "../model/model_spec.hpp"
 
 #include <cstdio>
 #include <fstream>

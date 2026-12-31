@@ -1,5 +1,5 @@
 // W3 MoE softmax/top-k/renorm/combine/shared-expert tests.
-#include "../gpu_moe_ops.hpp"
+#include "../gpu/gpu_moe_ops.hpp"
 #include "w3_test_util.hpp"
 
 #include <algorithm>

@@ -1,5 +1,5 @@
 // ModelSlotManager lifecycle / rollback / parameter-import / multi-slot tests.
-#include "model_slot.hpp"
+#include "memory/model_slot.hpp"
 
 #include <cstdio>
 #include <cstring>

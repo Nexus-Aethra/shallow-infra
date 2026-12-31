@@ -1,7 +1,7 @@
 // CPU-only tests for backend automation: declarative op graph -> resolved
 // script -> ordered async dispatch, rollback/generation guards, and
 // ModelSlotManager integration.
-#include "backend_automation.hpp"
+#include "runtime/backend_automation.hpp"
 
 #include <cstdio>
 #include <cstring>

@@ -2,10 +2,10 @@
 // layout + lifecycle (attach PMs, alloc, isolation, tentative rollback/commit,
 // reset/destroy) and Qwen4 preset layout/budget cross-checks without
 // allocating the huge Qwen4 device state.
-#include "../model_spec.hpp"
-#include "../page_manager.hpp"
-#include "../quant.hpp"
-#include "../session_state.hpp"
+#include "../model/model_spec.hpp"
+#include "../session/page_manager.hpp"
+#include "../model/quant.hpp"
+#include "../session/session_state.hpp"
 
 #include "w4_test_util.hpp"
 

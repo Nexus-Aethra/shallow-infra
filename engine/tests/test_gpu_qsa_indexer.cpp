@@ -5,9 +5,9 @@
 // (non-Qwen4: 2 idx heads x 48 dim, kpool 3, top_k 48).  All dims runtime.
 //
 // Build/run: engine/tests/run_w2_tests.sh (holds the shared GPU flock).
-#include "../gpu_qsa_indexer.hpp"
-#include "../model_spec.hpp"
-#include "../qsa_indexer.hpp"
+#include "../gpu/gpu_qsa_indexer.hpp"
+#include "../model/model_spec.hpp"
+#include "../model/qsa_indexer.hpp"
 #include "qsa_gpu_test_util.hpp"
 
 #include <algorithm>

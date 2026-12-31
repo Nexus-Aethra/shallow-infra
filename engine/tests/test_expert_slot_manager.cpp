@@ -1,7 +1,7 @@
 // Port of the qwen4-core ParameterManager unit tests (param.rs) to the C++
 // ExpertSlotManager, plus a streaming-driver equivalence check.
 //   g++ -O2 -std=c++17 -I.. test_expert_slot_manager.cpp -o /tmp/test_slots && /tmp/test_slots
-#include "../expert_slot_manager.hpp"
+#include "../expert/expert_slot_manager.hpp"
 
 #include <cstdio>
 #include <set>

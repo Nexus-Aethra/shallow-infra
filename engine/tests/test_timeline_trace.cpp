@@ -1,4 +1,4 @@
-#include "../timeline_trace_c.h"
+#include "../runtime/timeline_trace_c.h"
 
 #include <atomic>
 #include <cassert>

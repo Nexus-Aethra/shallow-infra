@@ -11,11 +11,11 @@
 // run gate/up matvec -> silu*up -> down matvec -> weighted sum in double.
 //
 // `test_moe_grouped bench` prints grouped-kernel timing.
-#include "../gpu.hpp"
-#include "../quant.hpp"
-#include "../model_spec.hpp"
-#include "../../plugins/shallow-infra-backend-mi50/cpp/gfx906_moe_grouped_abi.h"
-#include "../../plugins/shallow-infra-backend-mi50/cpp/gfx906_gemm_abi.h"
+#include "../gpu/gpu.hpp"
+#include "../model/quant.hpp"
+#include "../model/model_spec.hpp"
+#include "../../plugins/shallow-infra-backend-mi50/cpp/moe/gfx906_moe_grouped_abi.h"
+#include "../../plugins/shallow-infra-backend-mi50/cpp/gemm/gfx906_gemm_abi.h"
 
 #include <algorithm>
 #include <chrono>

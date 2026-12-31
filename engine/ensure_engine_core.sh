@@ -28,8 +28,9 @@ else
     fi
   done
   if [[ "$need_build" -eq 0 ]]; then
-    if find "$ENG_DIR" -maxdepth 1 -type f \
-         \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \) ! -name 'main.cpp' \
+    if find "$ENG_DIR" -type f \
+         \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \) \
+         ! -path "$ENG_DIR/tests/*" ! -path "$ENG_DIR/app/main.cpp" \
          -newer "$CORE" -print -quit | grep -q .; then
       need_build=1
     elif [[ "$ENG_DIR/build_engine_core.sh" -nt "$CORE" ]]; then

@@ -9,10 +9,10 @@
 //
 // Build/run via engine/tests/run_w1_tests.sh (GPU access under the shared
 // flock).  `test_gemm_ops bench` prints measured timing / bandwidth / TFLOPS.
-#include "../gpu.hpp"
-#include "../quant.hpp"
-#include "../model_spec.hpp"
-#include "../../plugins/shallow-infra-backend-mi50/cpp/gfx906_gemm_abi.h"
+#include "../gpu/gpu.hpp"
+#include "../model/quant.hpp"
+#include "../model/model_spec.hpp"
+#include "../../plugins/shallow-infra-backend-mi50/cpp/gemm/gfx906_gemm_abi.h"
 
 #include <algorithm>
 #include <chrono>

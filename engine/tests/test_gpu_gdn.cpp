@@ -1,6 +1,6 @@
 // W3 GDN step/chunk oracle tests, including T=4 continuity and rectangular
 // tiny-synth-style state dimensions.
-#include "../gpu_gdn.hpp"
+#include "../gpu/gpu_gdn.hpp"
 #include "w3_test_util.hpp"
 
 #include <chrono>

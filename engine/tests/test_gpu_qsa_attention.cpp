@@ -9,9 +9,9 @@
 // GQA groups (incl. n_kv_heads=1), sparse cells vs dense identity, output
 // gate on/off, page boundaries (page_tokens 16 and 8), KV append readback,
 // block-table permutation invariance, invalid-table errors and decode timing.
-#include "../gpu_qsa_attention.hpp"
-#include "../model_spec.hpp"
-#include "../qsa_indexer.hpp"
+#include "../gpu/gpu_qsa_attention.hpp"
+#include "../model/model_spec.hpp"
+#include "../model/qsa_indexer.hpp"
 #include "qsa_gpu_test_util.hpp"
 
 #include <algorithm>

@@ -55,9 +55,11 @@ add_job() {
   printf -v qcmd '%q ' "$@"
   CMDS+=("$qcmd")
 }
-add_job "$TMP_OBJ/entry.o" g++ "${CXXFLAGS[@]}" -c "$ROOT/cpp/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
+add_job "$TMP_OBJ/entry.o" g++ "${CXXFLAGS[@]}" -c "$ROOT/cpp/plugin/clevis_plugin_entry.cpp" -o "$TMP_OBJ/entry.o"
 OBJS+=("$TMP_OBJ/entry.o")
-for src in "$ROOT/cpp/model_qwen4.cpp" "$ROOT"/cpp/model/*.cpp; do
+MODEL_SRCS=("$ROOT/cpp/plugin/model_qwen4.cpp")
+while IFS= read -r src; do MODEL_SRCS+=("$src"); done < <(find "$ROOT/cpp/model" -type f -name '*.cpp' | sort)
+for src in "${MODEL_SRCS[@]}"; do
   base="$(basename "${src%.cpp}")"
   obj="$TMP_OBJ/${base}.o"
   add_job "$obj" g++ "${CXXFLAGS[@]}" -fopenmp -c "$src" -o "$obj"
