@@ -51,7 +51,7 @@ template <int kToks>
 __global__ void gdn_conv1d4_silu_par_kernel(
     const float * __restrict__ x, int x_row_stride,
     const float * __restrict__ conv_w,
-    const float * __restrict__ hist, float * __restrict__ out,
+    float * __restrict__ hist, float * __restrict__ out,
     int out_row_stride, int T, int channels) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= channels) return;
@@ -59,18 +59,28 @@ __global__ void gdn_conv1d4_silu_par_kernel(
     const float * w = conv_w + static_cast<size_t>(ch) * 4;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
     float buf[kToks + 3];
+    float ho0 = 0.0f, ho1 = 0.0f, ho2 = 0.0f;
+    if (blockIdx.y == 0) {
+        const float * h = hist + static_cast<size_t>(ch) * 3;
+        ho0 = h[0]; ho1 = h[1]; ho2 = h[2];
+    }
     if (t0 >= 3 && t0 + kToks <= T) {
         #pragma unroll
         for (int i = 0; i < kToks + 3; ++i)
             buf[i] = x[static_cast<size_t>(t0 - 3 + i) * x_row_stride + ch];
+    } else if (t0 >= 3) {
+        #pragma unroll
+        for (int i = 0; i < kToks + 3; ++i) {
+            const int ti = t0 - 3 + i;
+            buf[i] = (ti < T) ? x[static_cast<size_t>(ti) * x_row_stride + ch]
+                              : 0.0f;
+        }
     } else {
-        const float * h = hist + static_cast<size_t>(ch) * 3;
-        const float h0 = h[0], h1 = h[1], h2 = h[2];
         #pragma unroll
         for (int i = 0; i < kToks + 3; ++i) {
             const int ti = t0 - 3 + i;
             if (ti < 0)
-                buf[i] = ti == -3 ? h0 : (ti == -2 ? h1 : h2);
+                buf[i] = ti == -3 ? ho0 : (ti == -2 ? ho1 : ho2);
             else if (ti < T)
                 buf[i] = x[static_cast<size_t>(ti) * x_row_stride + ch];
             else
@@ -85,6 +95,22 @@ __global__ void gdn_conv1d4_silu_par_kernel(
                             w2 * buf[j + 2] + w3 * buf[j + 3];
             out[static_cast<size_t>(t) * out_row_stride + ch] =
                 w3::silu_stable_f32(y);
+        }
+    }
+    if (blockIdx.y == 0) {
+        float * h = hist + static_cast<size_t>(ch) * 3;
+        if (T >= 3) {
+            h[0] = x[static_cast<size_t>(T - 3) * x_row_stride + ch];
+            h[1] = x[static_cast<size_t>(T - 2) * x_row_stride + ch];
+            h[2] = x[static_cast<size_t>(T - 1) * x_row_stride + ch];
+        } else if (T == 2) {
+            h[0] = ho2;
+            h[1] = x[ch];
+            h[2] = x[static_cast<size_t>(x_row_stride) + ch];
+        } else {
+            h[0] = ho1;
+            h[1] = ho2;
+            h[2] = x[ch];
         }
     }
 }
@@ -294,9 +320,6 @@ extern "C" int si_hip_gfx906_gdn_conv1d_silu_f32(
                         static_cast<unsigned>((T + kToks - 1) / kToks));
         gdn_conv1d4_silu_par_kernel<kToks><<<grid, w3::kBlockThreads, 0, s>>>(
             x, x_row_stride, conv_w, hist, out, out_row_stride, T, channels);
-        if (hipGetLastError() != hipSuccess) return launch_error(hipGetLastError());
-        gdn_conv1d4_hist_update_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(
-            x, x_row_stride, hist, T, channels);
         return launch_error(hipGetLastError());
     }
     gdn_conv1d_silu_f32_kernel<<<blocks, w3::kBlockThreads, 0, s>>>(

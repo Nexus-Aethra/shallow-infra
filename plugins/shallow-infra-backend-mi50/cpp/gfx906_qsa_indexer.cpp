@@ -48,6 +48,24 @@ __global__ void idx_raw_append_kernel(const float * __restrict__ raw_new,
 // 2) Mean-pool one completed block, then RMSNorm + partial RoPE.
 //    One block per new pool b; pool index == block index b.
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ void rope_neox_qsa_indexer(float * row, int rope_dim,
+                                                      int pos, float base) {
+    if (rope_dim <= 0) return;
+    const int half = rope_dim / 2;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= half) return;
+    const float theta_scale = powf(base, -2.0f / static_cast<float>(rope_dim));
+    for (int i = tid; i < half; i += static_cast<int>(blockDim.x)) {
+        const float theta = static_cast<float>(pos) * powf(theta_scale, static_cast<float>(i));
+        const float c = cosf(theta);
+        const float s = sinf(theta);
+        const float x0 = row[i];
+        const float x1 = row[i + half];
+        row[i] = x0 * c - x1 * s;
+        row[i + half] = x0 * s + x1 * c;
+    }
+}
+
 __global__ void idx_pool_blocks_kernel(float * __restrict__ raw_cache,
                                        float * __restrict__ pools,
                                        int b_first, int n_new,
@@ -85,7 +103,7 @@ __global__ void idx_pool_blocks_kernel(float * __restrict__ raw_cache,
     }
     __syncthreads();
 
-    rope_neox(mean, rope_dim, b * kpool, rope_base);
+    rope_neox_qsa_indexer(mean, rope_dim, b * kpool, rope_base);
     __syncthreads();
 
     float * dst = pools + static_cast<size_t>(b) * idx_dim;
@@ -100,20 +118,44 @@ __global__ void idx_prepare_q_kernel(const float * __restrict__ q_in,
                                      int M, int pos0, int n_heads, int idx_dim,
                                      const float * __restrict__ norm_w,
                                      int rope_dim, float rope_base, float eps) {
-    const int row = static_cast<int>(blockIdx.x);
-    const int m = row / n_heads;
-    const int h = row % n_heads;
-    const size_t off = static_cast<size_t>(m) * n_heads * idx_dim +
-                       static_cast<size_t>(h) * idx_dim;
-    float * rowp = q_out + off;
-    if (q_in != q_out) {
-        for (int d = static_cast<int>(threadIdx.x); d < idx_dim; d += kBlock) rowp[d] = q_in[off + d];
-        __syncthreads();
-    }
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
     extern __shared__ float scratch[];
-    rmsnorm_row(rowp, idx_dim, norm_w, eps, scratch);
+    float * ctab = scratch + kWarps;
+    const int half = rope_dim / 2;
+    float * stab = ctab + half;
+    if (rope_dim > 0 && tid < half) {
+        const float theta_scale = powf(rope_base, -2.0f / static_cast<float>(rope_dim));
+        const float pos = static_cast<float>(pos0 + m);
+        for (int i = tid; i < half; i += static_cast<int>(blockDim.x)) {
+            const float theta = pos * powf(theta_scale, static_cast<float>(i));
+            ctab[i] = cosf(theta);
+            stab[i] = sinf(theta);
+        }
+    }
     __syncthreads();
-    rope_neox(rowp, rope_dim, pos0 + m, rope_base);
+    for (int h = 0; h < n_heads; ++h) {
+        const size_t off = (static_cast<size_t>(m) * n_heads + h) * idx_dim;
+        float * rowp = q_out + off;
+        if (q_in != q_out) {
+            for (int d = tid; d < idx_dim; d += static_cast<int>(blockDim.x))
+                rowp[d] = q_in[off + d];
+            __syncthreads();
+        }
+        rmsnorm_row(rowp, idx_dim, norm_w, eps, scratch);
+        __syncthreads();
+        if (rope_dim > 0) {
+            for (int i = tid; i < half; i += static_cast<int>(blockDim.x)) {
+                const float theta_c = ctab[i];
+                const float theta_s = stab[i];
+                const float x0 = rowp[i];
+                const float x1 = rowp[i + half];
+                rowp[i] = x0 * theta_c - x1 * theta_s;
+                rowp[i + half] = x0 * theta_s + x1 * theta_c;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -625,9 +667,9 @@ extern "C" int si_hip_gfx906_qsa_idx_prepare_q(
         return SI_QSA_ERR_DIM;
     }
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
-    const int rows = M * n_heads;
-    const size_t smem = kWarps * sizeof(float);
-    idx_prepare_q_kernel<<<rows, kBlock, smem, s>>>(
+    const size_t smem = static_cast<size_t>(kWarps + (rope_dim > 0 ? rope_dim : 0)) *
+                        sizeof(float);
+    idx_prepare_q_kernel<<<M, kBlock, smem, s>>>(
         q_in, q_out, M, pos0, n_heads, idx_dim, norm_w, rope_dim, rope_base, eps);
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? SI_QSA_OK : SI_QSA_ERR_LAUNCH - static_cast<int>(err);

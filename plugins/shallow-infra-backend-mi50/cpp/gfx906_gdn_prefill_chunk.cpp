@@ -49,7 +49,10 @@ __global__ void __launch_bounds__(64) l2norm_chunk_wave_kernel(
 // gated_rmsnorm overwrites it).
 __global__ void __launch_bounds__(128) l2norm_qk128_kq_kernel(
     float * __restrict__ conv_out, int conv_stride, int qk_total,
-    float * __restrict__ kq, int n_k_heads, int T, float eps) {
+    float * __restrict__ kq, int n_k_heads, int T, float eps,
+    const float * __restrict__ ba, int ba_stride,
+    const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+    float * __restrict__ beta, float * __restrict__ decay, int n_v_heads) {
     const int lane = threadIdx.x & 31;
     const int grp = (blockIdx.x << 2) + (threadIdx.x >> 5);
     const int total = T * n_k_heads;
@@ -77,6 +80,17 @@ __global__ void __launch_bounds__(128) l2norm_qk128_kq_kernel(
     krow[lane] = make_float4(kv.x * invk, kv.y * invk, kv.z * invk, kv.w * invk);
     if (lane == 0)
         kq[static_cast<size_t>(grp)] = sqk * invq * invk;
+    if (h == 0) {
+        const float * bar = ba + static_cast<size_t>(t) * ba_stride;
+        for (int hv = lane; hv < n_v_heads; hv += 32) {
+            const float b = w3::sigmoid_stable_f32(bar[hv]);
+            const float alpha =
+                w3::softplus_stable_f32(bar[n_v_heads + hv] + dt_bias[hv]) *
+                ssm_a[hv];
+            beta[static_cast<size_t>(t) * n_v_heads + hv] = b;
+            decay[static_cast<size_t>(t) * n_v_heads + hv] = expf(alpha);
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256) delta_recur_chunk128_kernel(
@@ -220,8 +234,8 @@ __global__ void __launch_bounds__(64) delta_recur_chunk128_pipe_kernel(
         #pragma unroll
         for (int r = 0; r < kRPW; ++r) {
             dlt[r] = (vk[r] - dotk[r]) * b;
-            if (s == 0)
-                op[r * kRows] = (dotq[r] + dlt[r] * kqdot) * attn_scale;
+            const float outv = (dotq[r] + dlt[r] * kqdot) * attn_scale;
+            if (s == 0) op[r * kRows] = outv;
         }
         #pragma unroll
         for (int r = 0; r < kRPW; ++r)
@@ -246,13 +260,176 @@ __global__ void __launch_bounds__(64) delta_recur_chunk128_pipe_kernel(
         for (int i = 0; i < kVec; ++i) row4[r][s * kVec + i] = rv[r][i];
 }
 
-__global__ void __launch_bounds__(64) gated_rmsnorm_chunk128_kernel(
+// Fused fast-path front end: conv1d+SiLU + history + q/k L2-norm + kq +
+// gate for qk_dim==v_dim==128.  Block layout mirrors the separate conv and
+// l2norm kernels so results are bit-identical:
+//   * grid.x < n_k_heads: one block owns q head h and k head h (256 channels)
+//     for 8 tokens; silu(conv) values are staged in shared memory and then
+//     8 token groups of 32 lanes run the exact l2norm_qk butterfly.
+//   * remaining grid.x: 256-channel v tiles (conv+SiLU+history only).
+//   * block h==0/y==0 also computes gate beta/decay and history updates.
+__global__ void __launch_bounds__(256) gdn_conv_l2norm_fused_kernel(
+    const float * __restrict__ x, int x_row_stride,
+    const float * __restrict__ conv_w, float * __restrict__ hist,
+    const float * __restrict__ ba, int ba_stride,
+    const float * __restrict__ dt_bias, const float * __restrict__ ssm_a,
+    float * __restrict__ conv_out, int out_row_stride,
+    float * __restrict__ kq, float * __restrict__ beta,
+    float * __restrict__ decay, int T, int n_v_heads, int n_k_heads,
+    int channels, float eps) {
+    constexpr int kToks = 8;
+    const int qk_total = n_k_heads * 128;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int t0 = static_cast<int>(blockIdx.y) * kToks;
+    const bool is_qk = static_cast<int>(blockIdx.x) < n_k_heads;
+    const int ch = is_qk
+        ? ((tid < 128) ? static_cast<int>(blockIdx.x) * 128 + tid
+                       : qk_total + static_cast<int>(blockIdx.x) * 128 +
+                             (tid - 128))
+        : 2 * qk_total + (static_cast<int>(blockIdx.x) - n_k_heads) * 256 + tid;
+    const bool active = is_qk || (ch < channels);
+    float cv[kToks];
+#pragma unroll
+    for (int j = 0; j < kToks; ++j) cv[j] = 0.0f;
+    float ho0 = 0.0f, ho1 = 0.0f, ho2 = 0.0f;
+    if (active) {
+        if (blockIdx.y == 0) {
+            const float * h = hist + static_cast<size_t>(ch) * 3;
+            ho0 = h[0]; ho1 = h[1]; ho2 = h[2];
+        }
+        const float * w = conv_w + static_cast<size_t>(ch) * 4;
+        const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+        float buf[kToks + 3];
+        if (t0 >= 3 && t0 + kToks <= T) {
+#pragma unroll
+            for (int i = 0; i < kToks + 3; ++i)
+                buf[i] = x[static_cast<size_t>(t0 - 3 + i) * x_row_stride + ch];
+        } else if (t0 >= 3) {
+#pragma unroll
+            for (int i = 0; i < kToks + 3; ++i) {
+                const int ti = t0 - 3 + i;
+                buf[i] = (ti < T)
+                    ? x[static_cast<size_t>(ti) * x_row_stride + ch] : 0.0f;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kToks + 3; ++i) {
+                const int ti = t0 - 3 + i;
+                if (ti < 0)
+                    buf[i] = ti == -3 ? ho0 : (ti == -2 ? ho1 : ho2);
+                else if (ti < T)
+                    buf[i] = x[static_cast<size_t>(ti) * x_row_stride + ch];
+                else
+                    buf[i] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kToks; ++j) {
+            const int t = t0 + j;
+            if (t < T) {
+                const float y = w0 * buf[j] + w1 * buf[j + 1] +
+                                w2 * buf[j + 2] + w3 * buf[j + 3];
+                cv[j] = w3::silu_stable_f32(y);
+            }
+        }
+        if (blockIdx.y == 0) {
+            float * h = hist + static_cast<size_t>(ch) * 3;
+            if (T >= 3) {
+                h[0] = x[static_cast<size_t>(T - 3) * x_row_stride + ch];
+                h[1] = x[static_cast<size_t>(T - 2) * x_row_stride + ch];
+                h[2] = x[static_cast<size_t>(T - 1) * x_row_stride + ch];
+            } else if (T == 2) {
+                h[0] = ho2;
+                h[1] = x[ch];
+                h[2] = x[static_cast<size_t>(x_row_stride) + ch];
+            } else {
+                h[0] = ho1;
+                h[1] = ho2;
+                h[2] = x[ch];
+            }
+        }
+    }
+    if (!is_qk) {
+        if (active) {
+#pragma unroll
+            for (int j = 0; j < kToks; ++j) {
+                const int t = t0 + j;
+                if (t < T)
+                    conv_out[static_cast<size_t>(t) * out_row_stride + ch] = cv[j];
+            }
+        }
+        return;
+    }
+    __shared__ __align__(16) float s_q[kToks][128];
+    __shared__ __align__(16) float s_k[kToks][128];
+    if (tid < 128) {
+#pragma unroll
+        for (int j = 0; j < kToks; ++j) s_q[j][tid] = cv[j];
+    } else {
+#pragma unroll
+        for (int j = 0; j < kToks; ++j) s_k[j][tid - 128] = cv[j];
+    }
+    __syncthreads();
+    const int j = tid >> 5;
+    const int lane = tid & 31;
+    const int t = t0 + j;
+    if (t < T) {
+        const int h = static_cast<int>(blockIdx.x);
+        const float4 qv = reinterpret_cast<const float4 *>(s_q[j])[lane];
+        const float4 kv = reinterpret_cast<const float4 *>(s_k[j])[lane];
+        float sq = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+        float sk = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+        float sqk = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sq += __shfl_xor(sq, o, 32);
+            sk += __shfl_xor(sk, o, 32);
+            sqk += __shfl_xor(sqk, o, 32);
+        }
+        const float invq = rsqrtf(sq + eps);
+        const float invk = rsqrtf(sk + eps);
+        float4 * qrow = reinterpret_cast<float4 *>(
+            conv_out + static_cast<size_t>(t) * out_row_stride +
+            static_cast<size_t>(h) * 128);
+        float4 * krow = reinterpret_cast<float4 *>(
+            conv_out + static_cast<size_t>(t) * out_row_stride + qk_total +
+            static_cast<size_t>(h) * 128);
+        qrow[lane] = make_float4(qv.x * invq, qv.y * invq, qv.z * invq, qv.w * invq);
+        krow[lane] = make_float4(kv.x * invk, kv.y * invk, kv.z * invk, kv.w * invk);
+        if (lane == 0)
+            kq[static_cast<size_t>(t) * n_k_heads + h] = sqk * invq * invk;
+    }
+    if (blockIdx.x == 0) {
+        const int nent = kToks * n_v_heads;
+        for (int idx = tid; idx < nent; idx += 256) {
+            const int jj = idx / n_v_heads;
+            const int hv = idx - jj * n_v_heads;
+            const int tt = t0 + jj;
+            if (tt < T) {
+                const float * bar = ba + static_cast<size_t>(tt) * ba_stride;
+                const float b = w3::sigmoid_stable_f32(bar[hv]);
+                const float alpha =
+                    w3::softplus_stable_f32(bar[n_v_heads + hv] + dt_bias[hv]) *
+                    ssm_a[hv];
+                beta[static_cast<size_t>(tt) * n_v_heads + hv] = b;
+                decay[static_cast<size_t>(tt) * n_v_heads + hv] = expf(alpha);
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) gated_rmsnorm_chunk128_kernel(
     const float * __restrict__ delta, int delta_stride,
     const float * __restrict__ qkvz, int qkvz_stride, int z_off,
-    const float * __restrict__ norm_w, float * __restrict__ y, float eps) {
-    const int hv = blockIdx.x;
-    const int t = blockIdx.y;
-    const int lane = threadIdx.x;
+    const float * __restrict__ norm_w, float * __restrict__ y, float eps,
+    int total_rows) {
+    const int wid = static_cast<int>(threadIdx.x) >> 6;
+    const int lane = static_cast<int>(threadIdx.x) & 63;
+    const int row = static_cast<int>(blockIdx.x) * 4 + wid;
+    if (row >= total_rows) return;
+    const int nvh = delta_stride >> 7;
+    const int t = row / nvh;
+    const int hv = row - t * nvh;
     const size_t off = (size_t)t * delta_stride + (size_t)hv * 128;
     const float2 * x2 = reinterpret_cast<const float2 *>(delta + off);
     const float2 * z2 = reinterpret_cast<const float2 *>(
@@ -282,14 +459,6 @@ extern "C" int si_hip_gfx906_gdn_prefill_chunk_f32(
         n_v_heads <= 0 || n_k_heads <= 0 || qk_dim <= 0 || v_dim <= 0 ||
         n_v_heads % n_k_heads != 0 || conv_k <= 1 || channels < 2 * n_k_heads * qk_dim + n_v_heads * v_dim)
         return -1001;
-    if (si_hip_gfx906_gdn_gate_f32(stream, ba, dt_bias, ssm_a, beta, decay, T,
-                                   n_v_heads, ba_stride) != 0)
-        return -2;
-    if (si_hip_gfx906_gdn_conv1d_silu_f32(stream, qkvz, qkvz_stride, conv_w,
-                                          conv_hist, conv_out, channels, T,
-                                          channels, conv_k, conv_k - 1) != 0)
-        return -3;
-
     const int qk_total = n_k_heads * qk_dim;
     const int heads_qk = 2 * n_k_heads;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
@@ -300,7 +469,6 @@ extern "C" int si_hip_gfx906_gdn_prefill_chunk_f32(
                            reinterpret_cast<uintptr_t>(gated) |
                            reinterpret_cast<uintptr_t>(ssm_norm)) & 7u) == 0 &&
                          (channels & 1) == 0;
-
     const bool aligned16 = aligned &&
         ((reinterpret_cast<uintptr_t>(conv_out) |
           reinterpret_cast<uintptr_t>(state) |
@@ -310,9 +478,22 @@ extern "C" int si_hip_gfx906_gdn_prefill_chunk_f32(
                             static_cast<size_t>(T) * n_k_heads <=
                                 static_cast<size_t>(T) * n_v_heads * v_dim;
     if (fast_chunk) {
-        const int groups = T * n_k_heads;
-        l2norm_qk128_kq_kernel<<<(groups + 3) / 4, 128, 0, s>>>(
-            conv_out, channels, qk_total, gated, n_k_heads, T, eps);
+        const int vchan = n_v_heads * v_dim;
+        const int vblocks = (vchan + 255) / 256;
+        const dim3 grid(static_cast<unsigned>(n_k_heads + vblocks),
+                        static_cast<unsigned>((T + 7) / 8));
+        gdn_conv_l2norm_fused_kernel<<<grid, 256, 0, s>>>(
+            qkvz, qkvz_stride, conv_w, conv_hist, ba, ba_stride, dt_bias,
+            ssm_a, conv_out, channels, gated, beta, decay, T, n_v_heads,
+            n_k_heads, channels, eps);
+    } else if (si_hip_gfx906_gdn_gate_f32(
+                   stream, ba, dt_bias, ssm_a, beta, decay, T, n_v_heads,
+                   ba_stride) != 0) {
+        return -2;
+    } else if (si_hip_gfx906_gdn_conv1d_silu_f32(
+                   stream, qkvz, qkvz_stride, conv_w, conv_hist, conv_out,
+                   channels, T, channels, conv_k, conv_k - 1) != 0) {
+        return -3;
     } else if (qk_dim == 128 && aligned) {
         l2norm_chunk_wave_kernel<<<T * heads_qk, 64, 0, s>>>(
             conv_out, channels, heads_qk, qk_dim, eps);
@@ -364,10 +545,11 @@ extern "C" int si_hip_gfx906_gdn_prefill_chunk_f32(
     }
 
     if (v_dim == 128 && aligned) {
-        dim3 grid((unsigned)n_v_heads, (unsigned)T);
-        gated_rmsnorm_chunk128_kernel<<<grid, 64, 0, s>>>(
+        const int rows = T * n_v_heads;
+        const unsigned g = static_cast<unsigned>((rows + 3) / 4);
+        gated_rmsnorm_chunk128_kernel<<<g, 256, 0, s>>>(
             delta_out, n_v_heads * v_dim, qkvz, qkvz_stride, channels,
-            ssm_norm, gated, eps);
+            ssm_norm, gated, eps, rows);
     } else {
         for (int t = 0; t < T; ++t) {
             if (si_hip_gfx906_gdn_gated_rmsnorm_f32(
