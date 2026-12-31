@@ -387,7 +387,8 @@ bool tile_bm64_shape_ok(int rows, int cols, int m) {
            (rows == 2048 && cols == 1024) ||
            (rows == 8192 && cols == 256) ||
            (rows == 16384 && cols == 256) ||
-           (rows == 260 && cols == 8192);
+           (rows == 260 && cols == 8192) ||
+           (rows == 2048 && cols == 4096);
 }
 
 int tile_bm64_env() {
