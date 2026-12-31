@@ -673,12 +673,12 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
                                  M >= 16 && max_n_pool_actual >= 512;
 
     if (use_tiled_score) {
-        const int scorelaunch = (max_n_pool_actual >= 3072)
-            ? si_gfx906_qsa_idx_score_np2_launch(s, q, pools, scores_out,
-                stats_dev, M, pos0, n_heads, idx_dim, kpool,
-                max_n_pool_actual, n_pool_stride, scale)
-            : SI_QSA_OK;
-        if (max_n_pool_actual >= 3072) {
+        const char * k256_env = std::getenv("SI_QSA_IDX_K256");
+        const bool use_k256 = !(k256_env && k256_env[0] == '0');
+        if (use_k256) {
+            const int scorelaunch = si_gfx906_qsa_idx_score_k256_launch(
+                s, q, pools, scores_out, stats_dev, M, pos0, n_heads,
+                idx_dim, kpool, max_n_pool_actual, n_pool_stride, scale);
             if (scorelaunch != SI_QSA_OK) return scorelaunch;
         } else {
             dim3 score_grid((max_n_pool_actual + 127) / 128, (M + 7) / 8);

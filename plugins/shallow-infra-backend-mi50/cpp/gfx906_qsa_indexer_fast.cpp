@@ -2,6 +2,10 @@
 //
 // Split out of gfx906_qsa_indexer.cpp so the indexer TU stays under the line
 // cap.  All dims are runtime arguments; no model constants here.
+//   * idx_score_k256_kernel: 256-thread LDS-tiled batched score kernel
+//     (BN=256 pools, BQ=8 queries, NH=4 heads, DCH=16 dims) with 2 pools x
+//     4 queries x NH accumulators per thread and coalesced query-tile loads;
+//     bitwise identical accumulation order to the old tiled kernels.
 //   * idx_select_fast2_kernel: same radix/cell semantics as the reference
 //     selection, with warp-prefix radix bin scan (2 barrier pairs instead of
 //     a 16-barrier Hillis-Steele scan) and a leaner chunked compaction scan.
@@ -33,11 +37,14 @@ __device__ __forceinline__ int warp_exclusive_prefix_fast(int v, int lane) {
 }
 
 
-// NP=2 variant of the LDS-tiled score kernel: 128 threads x 2 pools/thread
-// (BN=256) so each LDS query float4 is reused for two pools.  Accumulation
-// order per (m,h,p) is identical to the BN=128 kernel (d ascending).
+// 256-thread LDS-tiled score kernel: BQ=8 queries x BN=256 pools x NH=4
+// heads per block, DCH=16 dims/tile.  Each thread owns 2 pools x 4 queries x
+// NH heads (32 accumulators), so a 256-thread block keeps 3 blocks (12
+// waves) resident per CU instead of 6 waves for the 128-thread version, while
+// preserving the exact per-(m,h,p) d-ascending accumulation order and the
+// same LDS-reads-per-FMA ratio.  Query tile loads are coalesced float4.
 template <int NH, int BQ>
-__global__ void __launch_bounds__(128) idx_score_tiled_np2_kernel(
+__global__ void __launch_bounds__(256) idx_score_k256_kernel(
     const float * __restrict__ q, const float * __restrict__ pools,
     float * __restrict__ scores, int64_t * __restrict__ stats,
     int M, int pos0, int n_heads, int idx_dim, int kpool,
@@ -45,23 +52,27 @@ __global__ void __launch_bounds__(128) idx_score_tiled_np2_kernel(
     (void)n_heads;
     constexpr int BN = 256;
     constexpr int DCH = 16;
-    __shared__ float s_kt[DCH][BN + 1];
+    __shared__ __align__(16) float s_kt[DCH][BN];
     __shared__ __align__(16) float s_q[NH][DCH][BQ];
     const int tid = static_cast<int>(threadIdx.x);
     const int m0 = static_cast<int>(blockIdx.y) * BQ;
     const int p_base = static_cast<int>(blockIdx.x) * BN;
-    const int p0 = p_base + tid;
-    const int p1 = p0 + 128;
-    float acc0[NH][BQ], acc1[NH][BQ];
+    const int pt = tid & 127;
+    const int qh = tid >> 7;
+    const int p0l = pt * 2;
+    const int g0 = qh * 4;
+    float acc[NH][4][2];
 #pragma unroll
     for (int h = 0; h < NH; ++h)
 #pragma unroll
-        for (int g = 0; g < BQ; ++g) { acc0[h][g] = 0.0f; acc1[h][g] = 0.0f; }
+        for (int g = 0; g < 4; ++g)
+#pragma unroll
+            for (int r = 0; r < 2; ++r) acc[h][g][r] = 0.0f;
 
     for (int d0 = 0; d0 < idx_dim; d0 += DCH) {
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int j = tid + k * 128;
+        for (int k = 0; k < 4; ++k) {
+            const int j = tid + k * 256;
             const int pl = j >> 2;
             const int d4 = (j & 3) << 2;
             const int pg = p_base + pl;
@@ -83,72 +94,92 @@ __global__ void __launch_bounds__(128) idx_score_tiled_np2_kernel(
             s_kt[d4 + 2][pl] = v.z;
             s_kt[d4 + 3][pl] = v.w;
         }
-#pragma unroll
-        for (int k = 0; k < (NH * DCH * BQ) / 128; ++k) {
-            const int j = tid + k * 128;
-            const int g = j % BQ;
-            const int rem = j / BQ;
-            const int dl = rem % DCH;
-            const int h = rem / DCH;
+        if (tid < 128) {
+            const int d4 = (tid & 3) << 2;
+            const int g = (tid >> 2) & (BQ - 1);
+            const int h = tid >> 5;
             const int m = m0 + g;
-            const int d = d0 + dl;
-            s_q[h][dl][g] = (m < M && d < idx_dim)
-                ? q[(static_cast<size_t>(m) * n_heads + h) * idx_dim + d] : 0.0f;
+            const int d = d0 + d4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m < M) {
+                if (d + 3 < idx_dim) {
+                    v = *reinterpret_cast<const float4 *>(
+                        q + (static_cast<size_t>(m) * n_heads + h) * idx_dim + d);
+                } else if (d < idx_dim) {
+                    const float * src = q + (static_cast<size_t>(m) * n_heads + h) * idx_dim + d;
+                    v.x = src[0];
+                    if (d + 1 < idx_dim) v.y = src[1];
+                    if (d + 2 < idx_dim) v.z = src[2];
+                }
+            }
+            s_q[h][d4 + 0][g] = v.x;
+            s_q[h][d4 + 1][g] = v.y;
+            s_q[h][d4 + 2][g] = v.z;
+            s_q[h][d4 + 3][g] = v.w;
         }
         __syncthreads();
 #pragma unroll
         for (int dl = 0; dl < DCH; ++dl) {
-            const float kv0 = s_kt[dl][tid];
-            const float kv1 = s_kt[dl][tid + 128];
+            const float2 pv = *reinterpret_cast<const float2 *>(&s_kt[dl][p0l]);
 #pragma unroll
             for (int h = 0; h < NH; ++h) {
-#pragma unroll
-                for (int g = 0; g < BQ; g += 4) {
-                    const float4 qv = *reinterpret_cast<const float4 *>(&s_q[h][dl][g]);
-                    acc0[h][g + 0] += qv.x * kv0;
-                    acc0[h][g + 1] += qv.y * kv0;
-                    acc0[h][g + 2] += qv.z * kv0;
-                    acc0[h][g + 3] += qv.w * kv0;
-                    acc1[h][g + 0] += qv.x * kv1;
-                    acc1[h][g + 1] += qv.y * kv1;
-                    acc1[h][g + 2] += qv.z * kv1;
-                    acc1[h][g + 3] += qv.w * kv1;
-                }
+                const float4 qv = *reinterpret_cast<const float4 *>(&s_q[h][dl][g0]);
+                acc[h][0][0] += qv.x * pv.x;
+                acc[h][0][1] += qv.x * pv.y;
+                acc[h][1][0] += qv.y * pv.x;
+                acc[h][1][1] += qv.y * pv.y;
+                acc[h][2][0] += qv.z * pv.x;
+                acc[h][2][1] += qv.z * pv.y;
+                acc[h][3][0] += qv.w * pv.x;
+                acc[h][3][1] += qv.w * pv.y;
             }
         }
         __syncthreads();
     }
 
     int wrote = 0;
+    const bool align2 = ((n_pool_stride & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(scores) & 7u) == 0);
 #pragma unroll
-    for (int g = 0; g < BQ; ++g) {
-        const int m = m0 + g;
+    for (int g = 0; g < 4; ++g) {
+        const int m = m0 + g0 + g;
         const int np_m = (m < M) ? ((pos0 + m + 1) / kpool) : 0;
-        if (p0 < np_m) {
-            float sc = 0.0f;
+        const int p0 = p_base + p0l;
+        if (p0 + 2 <= np_m && align2) {
+            float sc0 = 0.0f, sc1 = 0.0f;
 #pragma unroll
-            for (int h = 0; h < NH; ++h) sc += fmaxf(acc0[h][g], 0.0f);
-            scores[static_cast<size_t>(m) * n_pool_stride + p0] = sc * scale;
-            wrote++;
-        }
-        if (p1 < np_m) {
-            float sc = 0.0f;
+            for (int h = 0; h < NH; ++h) {
+                sc0 += fmaxf(acc[h][g][0], 0.0f);
+                sc1 += fmaxf(acc[h][g][1], 0.0f);
+            }
+            *reinterpret_cast<float2 *>(
+                scores + static_cast<size_t>(m) * n_pool_stride + p0) =
+                make_float2(sc0 * scale, sc1 * scale);
+            wrote += 2;
+        } else {
 #pragma unroll
-            for (int h = 0; h < NH; ++h) sc += fmaxf(acc1[h][g], 0.0f);
-            scores[static_cast<size_t>(m) * n_pool_stride + p1] = sc * scale;
-            wrote++;
+            for (int r = 0; r < 2; ++r) {
+                const int p = p0 + r;
+                if (p < np_m) {
+                    float sc = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < NH; ++h) sc += fmaxf(acc[h][g][r], 0.0f);
+                    scores[static_cast<size_t>(m) * n_pool_stride + p] = sc * scale;
+                    wrote++;
+                }
+            }
         }
     }
-    __shared__ int s_cnt[128];
-    s_cnt[tid] = wrote;
+    const int wid = tid >> 6;
+    const float wsum = wave_sum(static_cast<float>(wrote));
+    __shared__ int s_wcnt[4];
+    if ((tid & 63) == 0) s_wcnt[wid] = static_cast<int>(wsum);
     __syncthreads();
-    for (int s = 64; s > 0; s >>= 1) {
-        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0 && stats && s_cnt[0] > 0) {
-        atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]),
-                  static_cast<unsigned long long>(s_cnt[0]));
+    if (tid == 0 && stats) {
+        const int tot = s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
+        if (tot > 0)
+            atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]),
+                      static_cast<unsigned long long>(tot));
     }
 }
 
@@ -329,13 +360,13 @@ __global__ void idx_select_fast2_kernel(
 }  // namespace
 
 
-int si_gfx906_qsa_idx_score_np2_launch(
+int si_gfx906_qsa_idx_score_k256_launch(
     void * stream, const float * q, const float * pools, float * scores,
     int64_t * stats, int M, int pos0, int n_heads, int idx_dim, int kpool,
     int max_n_pool, int n_pool_stride, float scale) {
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     dim3 grid((max_n_pool + 255) / 256, (M + 7) / 8);
-    idx_score_tiled_np2_kernel<4, 8><<<grid, 128, 0, s>>>(
+    idx_score_k256_kernel<4, 8><<<grid, 256, 0, s>>>(
         q, pools, scores, stats, M, pos0, n_heads, idx_dim, kpool,
         max_n_pool, n_pool_stride, scale);
     const hipError_t err = hipGetLastError();
