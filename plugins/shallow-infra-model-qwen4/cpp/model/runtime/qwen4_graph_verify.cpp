@@ -104,7 +104,8 @@ bool qwen4_graph_try_verify(
         else if (first_kp != kp) return false;
         const bool indexer_enabled =
             L.qsa.idx_q && L.qsa.idx_k && std::getenv("SI_QSA_DENSE") == nullptr;
-        if (indexer_enabled && pos0 + m > cfg.indexer_top_k) return false;
+        const bool sparse_select =
+            indexer_enabled && (pos0 + m > cfg.indexer_top_k);
         const auto & qd = e.qsa_dev[static_cast<size_t>(L.qsa_idx)];
         if (indexer_enabled && qd.raw_rows > 0 && m > qd.raw_rows - kp)
             return false;  // would split into multiple pos0 patches
@@ -121,6 +122,7 @@ bool qwen4_graph_try_verify(
             return false;
         key = qgraph_mix(key, static_cast<uint64_t>(il));
         key = qgraph_mix(key, static_cast<uint64_t>(indexer_enabled ? 1 : 0));
+        key = qgraph_mix(key, static_cast<uint64_t>(sparse_select ? 1 : 0));
         key = qgraph_mix(key, static_cast<uint64_t>(kp));
         key = qgraph_mix(key, static_cast<uint64_t>(n_new));
         key = qgraph_mix(key, static_cast<uint64_t>(pm->config().kv_elem_bytes));

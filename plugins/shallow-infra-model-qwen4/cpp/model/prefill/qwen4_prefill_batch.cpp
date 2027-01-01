@@ -13,24 +13,6 @@ namespace {
 extern "C" int si_hip_gfx906_device_meminfo(size_t * free_bytes, size_t * total_bytes);
 }  // namespace
 using namespace pfutil;
-bool Qwen4Engine::Impl::ensure_prefill_prob_state() {
-    if (!prefill_prob_state.empty()) return true;
-    if (!gpu || cfg.n_layer <= 0 || cfg.n_experts <= 0) return false;
-    const size_t per = static_cast<size_t>(cfg.n_experts) * sizeof(float);
-    const size_t stride = (per + 255u) & ~size_t(255u);
-    const size_t total = stride * static_cast<size_t>(cfg.n_layer);
-    void * slab = gpu_alloc(gpu, total);
-    if (!slab) return false;
-    gpu_owned.emplace_back(slab, total);
-    prefill_prob_state.resize(static_cast<size_t>(cfg.n_layer), nullptr);
-    for (int il = 0; il < cfg.n_layer; ++il) {
-        prefill_prob_state[static_cast<size_t>(il)] =
-            reinterpret_cast<float *>(static_cast<uint8_t *>(slab) +
-                                      static_cast<size_t>(il) * stride);
-    }
-    return true;
-}
-
 // Returns number of prompt tokens already processed by batched prefill; the
 // caller runs canonical forward() for [done, n_prompt).  Returns 0 on any
 // precheck failure (before touching model state).
@@ -866,6 +848,16 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 !gpu_prefill_hc_combine_batch_f32(gpu, b_res, b_routed, b_inj_f, m, hc, hidden))
                 throw std::runtime_error("prefill batch MoE combine failed");
             p_post.end();
+        }
+        if (prefill_capture_residuals) {
+            std::vector<float> res_chunk((size_t)m * (size_t)hc_dim);
+            if (!gpu_d2h_sync(gpu, res_chunk.data(), b_res,
+                              res_chunk.size() * sizeof(float)))
+                throw std::runtime_error("prefill batch residual capture failed");
+            for (int i = 0; i < m; ++i)
+                trunk_res_hist.emplace_back(
+                    res_chunk.begin() + (size_t)i * (size_t)hc_dim,
+                    res_chunk.begin() + (size_t)(i + 1) * (size_t)hc_dim);
         }
         cache->endStep();
         prof.finish_chunk(prof.active, m);

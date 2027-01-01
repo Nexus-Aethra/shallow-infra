@@ -66,19 +66,19 @@ si_parallel_run "$JOBS" "$TMP_OBJ/logs" CMDS
 ls -lh "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so"
 # Gate: backend must not embed memory implementation or create VramManager.
 if nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
-     grep -Eq 'MemoryInstance|VramManager|si_memory_instance_create|CBackend'; then
+     grep -E 'MemoryInstance|VramManager|si_memory_instance_create|CBackend' >/dev/null; then
   echo "ERROR: backend-mi50 embeds engine memory symbols" >&2; exit 1
 fi
 
 # Driver contract gate: Linux kernel/driver model requires the mandatory
 # si_backend_driver_api() table export (in addition to the raw helper ABI).
 nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
-  grep -q ' T si_backend_driver_api$'
+  grep ' T si_backend_driver_api$' >/dev/null
 nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
-  grep -q ' T si_backend_driver_contract_version$'
+  grep ' T si_backend_driver_contract_version$' >/dev/null
 
 # Backend automation contract: declarative op graph -> continuous script.
 nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
-  grep -q ' T si_mi50_backend_slot_plugin_create$'
+  grep ' T si_mi50_backend_slot_plugin_create$' >/dev/null
 nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_backend_mi50.so" | \
-  grep -q ' T si_mi50_backend_slot_plugin_destroy$'
+  grep ' T si_mi50_backend_slot_plugin_destroy$' >/dev/null

@@ -73,10 +73,10 @@ ls -lh "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so"
 
 # Gate: model plugin must not own memory/runtime.
 if nm -D --defined-only "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so" | \
-     grep -Eq 'MemoryInstance|VramManager|CBackend|si_memory_instance_create'; then
+     grep -E 'MemoryInstance|VramManager|CBackend|si_memory_instance_create' >/dev/null; then
   echo "ERROR: model plugin defines memory/runtime symbols" >&2; exit 1
 fi
 if nm -D "$OUT_DIR/libclevis_shallow_infra_model_qwen4.so" | \
-     grep -Eq 'EngineRuntimeC|EngineRuntimeD|VramManagerC|si_memory_instance_create'; then
+     grep -E 'EngineRuntimeC|EngineRuntimeD|VramManagerC|si_memory_instance_create' >/dev/null; then
   echo "ERROR: model plugin constructs EngineRuntime/VramManager or creates MemoryInstance" >&2; exit 1
 fi
