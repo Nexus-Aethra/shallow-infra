@@ -45,6 +45,9 @@ struct EngineRuntimeOptions {
     int expert_down_w_type = 0;     // 0 -> same as expert_w_type
     std::vector<int> expert_gate_types_by_layer;
     std::vector<int> expert_down_types_by_layer;
+    int mtp_expert_gate_type = 0;   // 0 -> trunk expert_w_type
+    int mtp_expert_down_type = 0;   // 0 -> trunk expert_down_w_type
+    int mtp_expert_slots = 0;       // 0 -> spec.moe.n_experts (full resident)
     size_t compat_scratch_bytes = 0; // 0 -> derive from remaining VRAM
 
     size_t reserve_bytes = 512ULL * 1024ULL * 1024ULL;
@@ -84,6 +87,9 @@ public:
                                      int * gate_type, int * down_type,
                                      std::vector<int> * gate_by_layer,
                                      std::vector<int> * down_by_layer);
+    // MTP draft block expert GGUF types (blk.<first_block> ffn_{gate,up,down}_exps).
+    static void scanMtpExpertQuantTypes(const GgufModel & model, int mtp_block,
+                                        int * gate_type, int * down_type);
 
     // C ABI backend metadata without including HIP headers.
     static std::string backendInfoJson();

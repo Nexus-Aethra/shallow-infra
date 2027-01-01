@@ -21,6 +21,7 @@
 #include "core/gfx906_memory_abi.h"
 #include "gemm/gfx906_prefill_gemm_opt.h"
 #include "gemm/gfx906_qgemm_smallm.h"
+#include "gemm/gfx906_qgemm_q6k_smallm.h"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -289,10 +290,28 @@ extern "C" int si_hip_gfx906_qgemm_on_stream(
         return launch_gemv_on(reinterpret_cast<hipStream_t>(stream_handle), kind,
                               w_dev, x_dev, y_dev, rows, cols, row_bytes);
     }
-    if (kind == 0 && w_type == 8 && m == 4 &&
-        ((rows >= 512 && cols >= 1024) || (rows >= 1024 && cols <= 256))) {
-        if (si_hip_gfx906_qgemm_smallm_q8_on_stream(
-                stream_handle, w_dev, x_dev, y_dev, rows, cols, m, row_bytes) == 0)
+    if (kind == 0 && w_type == 8 && m >= 2 && m <= 4) {
+        if (si_hip_gfx906_qgemm_smallm_q8_shape_ok(rows, cols, m)) {
+            if (si_hip_gfx906_qgemm_smallm_q8_on_stream(
+                    stream_handle, w_dev, x_dev, y_dev, rows, cols, m, row_bytes) == 0)
+                return 0;
+        }
+        // Non-weight-reuse small shapes: keep the decode GEMV per token; it is
+        // faster than the generic token-tiled GEMM for small-row m <= 4.
+        hipStream_t s = reinterpret_cast<hipStream_t>(stream_handle);
+        for (int t = 0; t < m; ++t) {
+            const int rc = launch_gemv_on(
+                s, kind, w_dev, x_dev + static_cast<size_t>(t) * cols,
+                y_dev + static_cast<size_t>(t) * rows, rows, cols, row_bytes);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    if (kind == 3 && w_type == 14 && m >= 2 && m <= 4 &&
+        si_hip_gfx906_qgemm_smallm_q6k_shape_ok(rows, cols, m)) {
+        if (si_hip_gfx906_qgemm_smallm_q6k_on_stream(
+                stream_handle, w_dev, x_dev, y_dev, rows, cols, m, row_bytes,
+                cols, rows) == 0)
             return 0;
     }
     if (kind == 0 && w_type == 8 && rows >= 4096) {

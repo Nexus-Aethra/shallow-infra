@@ -78,6 +78,13 @@ typedef struct SiGfxMoeGroupedArgs {
     const int32_t * assign_counts;
     const int32_t * assign_ends;
     int sorted_assign;
+    // Optional compact active-expert list (device) built by the counting sort:
+    // active_experts[0..*active_count) are the experts with assign_counts>0.
+    // Kernels launch grid.y = min(n_experts, n_tokens*top_k) and map blockIdx.y
+    // through this list, avoiding the mostly-empty expert grid for small verify
+    // batches (n_tokens <= 4).  Null falls back to direct expert-id indexing.
+    const int32_t * active_experts;
+    const int32_t * active_count;
 
     // Optional int8-quantized activation scratch for the V4q sdot4 kernels
     // (enabled by default; SI_MOE_V4Q=0 disables V4q).  Device pointers supplied by the engine:
@@ -111,6 +118,15 @@ int si_hip_gfx906_moe_group_sort_on_stream(
     int n_tokens, int top_k, int n_experts,
     int32_t * sorted_experts, int32_t * sorted_token, float * sorted_weights,
     int32_t * inverse, int32_t * counts, int32_t * offsets);
+
+// Same counting sort plus a compact active-expert list/count written on the
+// same stream (active_experts has capacity n_experts, active_count is 1 int).
+int si_hip_gfx906_moe_group_sort_active_on_stream(
+    void * stream, const int32_t * token_experts, const float * token_weights,
+    int n_tokens, int top_k, int n_experts,
+    int32_t * sorted_experts, int32_t * sorted_token, float * sorted_weights,
+    int32_t * inverse, int32_t * counts, int32_t * offsets,
+    int32_t * active_experts, int32_t * active_count);
 
 #ifdef __cplusplus
 }

@@ -146,6 +146,13 @@ struct QsaIndexerForwardArgs {
     int pools_stride = 0;
     int cells_stride = 0;
     bool indexer_enabled = true;
+    // Reserved row-batch/tree metadata (tree MTP); rejected until wired.
+    const int32_t * pos_dev = nullptr;
+    const int32_t * parent_dev = nullptr;
+    const uint32_t * tree_mask = nullptr;
+    int tree_mask_stride = 0;
+    int grid_rows = 0;
+    int grid_cols = 0;
 };
 int gpu_qsa_indexer_forward_projected(GpuHandle * h, const QsaIndexerForwardArgs & a);
 

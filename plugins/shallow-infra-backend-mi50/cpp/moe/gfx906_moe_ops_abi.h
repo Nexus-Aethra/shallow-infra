@@ -57,6 +57,16 @@ int si_hip_gfx906_moe_pool_topk_f32(
     int32_t * topk_ids, float * topk_weights,
     int tokens, int n_experts, int top_k, float renorm_floor, int renorm);
 
+// Fused router softmax + Mode-A pool-masked top-k + renorm in one launch.
+// Identical numerics/output to router_softmax_topk followed by pool_topk
+// (probs are written exactly as router_softmax_topk does, and selected ids /
+// weights/renorm match pool_topk).  Requires n_experts <= 256; returns -1002
+// otherwise so callers can fall back to the two-kernel pair.
+int si_hip_gfx906_moe_router_pool_topk_f32(
+    void * stream, const float * logits, float * probs,
+    const int32_t * slot_map, int32_t * topk_ids, float * topk_weights,
+    int tokens, int n_experts, int top_k, float renorm_floor, int renorm);
+
 #ifdef __cplusplus
 }
 #endif

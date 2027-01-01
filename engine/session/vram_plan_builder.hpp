@@ -72,6 +72,15 @@ struct VramPlanParams {
     std::vector<int> expert_gate_types_by_layer;
     std::vector<int> expert_down_types_by_layer;
 
+    // MTP draft block private pools (always resident when planned): routed
+    // expert gate/up/down FixedSlot pools, the private KV PageManager pool,
+    // and the private scratch/QSA-temp Arena.  Types 0 -> fall back to the
+    // trunk expert quant types; slots 0 -> spec.moe.n_experts (full resident).
+    int mtp_expert_gate_type = 0;
+    int mtp_expert_down_type = 0;
+    int mtp_expert_slots = 0;
+    size_t mtp_scratch_bytes = 0;   // 0 -> auto estimate from geometry
+
     // Shared control / workspace / staging Arenas.
     size_t control_bytes = 0;       // 0 -> auto estimate
     size_t workspace_bytes = 256ULL * kMiB;
@@ -115,6 +124,9 @@ struct VramPlanResult {
     size_t control_bytes = 0;
     size_t tentative_bytes = 0;
     size_t fixed_non_kv_expert_bytes = 0;
+    size_t mtp_expert_bytes = 0;
+    size_t mtp_kv_bytes = 0;
+    size_t mtp_scratch_bytes = 0;
 
     std::vector<VramExpertLayerGeom> expert_layers;
     std::vector<std::string> warnings;

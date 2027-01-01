@@ -37,7 +37,8 @@ std::vector<float> MtpGpuState::qsa_gpu() {
     ad.rope_base = e.cfg.rope_base;
     ad.rms_eps = e.cfg.rms_eps;
     ad.output_gate = true;
-    e.ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd);
+    e.ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd, 0,
+                              vram_pool::mtpScratch());
 
     // ---- Q/K/V projections (W1 device GEMV) ----
     std::vector<float> qpacked((size_t)q_dim * 2);
@@ -87,9 +88,9 @@ std::vector<float> MtpGpuState::qsa_gpu() {
         ia.cap_cells = cap_cells;
         ia.cap_pools = cap_pools;
         ia.idx_k_norm_w = static_cast<const float *>(
-            chain->constant(e.mtp.layer.qsa.idx_k_norm, (size_t)idim * sizeof(float)));
+            e.device_host_ptr(e.mtp.layer.qsa.idx_k_norm, (size_t)idim * sizeof(float)));
         ia.idx_q_norm_w = static_cast<const float *>(
-            chain->constant(e.mtp.layer.qsa.idx_q_norm, (size_t)idim * sizeof(float)));
+            e.device_host_ptr(e.mtp.layer.qsa.idx_q_norm, (size_t)idim * sizeof(float)));
         ia.scores = static_cast<float *>(qd.scores);
         ia.sel_pools = static_cast<int32_t *>(qd.sel_pools);
         ia.pools_count = static_cast<int32_t *>(qd.pools_count);
@@ -125,9 +126,9 @@ std::vector<float> MtpGpuState::qsa_gpu() {
     pa.q = static_cast<float *>(qd.q);
     pa.k = static_cast<float *>(qd.k);
     pa.q_norm_w = static_cast<const float *>(
-        chain->constant(e.mtp.layer.qsa.q_norm, (size_t)hd * sizeof(float)));
+        e.device_host_ptr(e.mtp.layer.qsa.q_norm, (size_t)hd * sizeof(float)));
     pa.k_norm_w = static_cast<const float *>(
-        chain->constant(e.mtp.layer.qsa.k_norm, (size_t)hd * sizeof(float)));
+        e.device_host_ptr(e.mtp.layer.qsa.k_norm, (size_t)hd * sizeof(float)));
     pa.M = 1;
     pa.pos0 = position;
     pa.n_heads = nq;

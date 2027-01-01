@@ -18,6 +18,8 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_fast_v4q_kernel(
     const int32_t * __restrict__ slot_map,
     const int32_t * __restrict__ assign_counts,
     const int32_t * __restrict__ assign_ends,
+    const int32_t * __restrict__ active_experts,
+    const int32_t * __restrict__ active_count,
     const float * __restrict__ token_weights,
     const int8_t * __restrict__ q_h,
     const int8_t * __restrict__ q_h_lo,
@@ -31,8 +33,9 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_fast_v4q_kernel(
     constexpr int NL = 8 / Lanes;
     constexpr int RowsBlock = 256 / Lanes;
     constexpr int RowsWarp = 64 / Lanes;
-    const int expert = static_cast<int>(blockIdx.y);
-    if (expert < 0 || expert >= n_experts) return;
+    const int expert = moe_v4q_active_expert(
+        active_experts, active_count, n_experts, static_cast<int>(blockIdx.y));
+    if (expert < 0) return;
     const int count = assign_counts[expert];
     if (count <= 0) return;
     const int end = assign_ends[expert];
@@ -209,20 +212,26 @@ template <int KindDown, int TDn>
 inline void launch_v4q_down_fast(hipStream_t stream,
                                  const SiGfxMoeGroupedArgs & a,
                                  size_t rb_d, float * assign_out) {
-    const unsigned n_experts = static_cast<unsigned>(a.n_experts);
+    const int n_assign = a.n_tokens * a.top_k;
+    const unsigned n_experts = static_cast<unsigned>(
+        (a.active_experts && a.active_count)
+            ? (a.n_experts < n_assign ? a.n_experts : n_assign)
+            : a.n_experts);
     const dim3 fg(static_cast<unsigned>((a.hidden + 63) / 64), n_experts);
     if constexpr (TDn == 16) {
         if constexpr (KindDown == 2) {
             moe_down_fast_v4q_kernel<2, 16, 2, 4><<<fg, kThreads, 16 * 640, stream>>>(
                 static_cast<const uint8_t *>(a.down_slots), a.slot_map,
-                a.assign_counts, a.assign_ends, a.token_weights,
+                a.assign_counts, a.assign_ends,
+                a.active_experts, a.active_count, a.token_weights,
                 a.q_h, a.q_h_lo, a.q_h_scale, a.q_h_sum,
                 a.out, assign_out, a.assign_token,
                 a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_down, rb_d);
         } else {
             moe_down_fast_v4q_kernel<3, 16, 3, 4><<<fg, kThreads, 16 * 640, stream>>>(
                 static_cast<const uint8_t *>(a.down_slots), a.slot_map,
-                a.assign_counts, a.assign_ends, a.token_weights,
+                a.assign_counts, a.assign_ends,
+                a.active_experts, a.active_count, a.token_weights,
                 a.q_h, a.q_h_lo, a.q_h_scale, a.q_h_sum,
                 a.out, assign_out, a.assign_token,
                 a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_down, rb_d);
@@ -231,14 +240,16 @@ inline void launch_v4q_down_fast(hipStream_t stream,
         if constexpr (KindDown == 2) {
             moe_down_fast_v4q_kernel<2, 8, 3, 4><<<fg, kThreads, 8 * 640, stream>>>(
                 static_cast<const uint8_t *>(a.down_slots), a.slot_map,
-                a.assign_counts, a.assign_ends, a.token_weights,
+                a.assign_counts, a.assign_ends,
+                a.active_experts, a.active_count, a.token_weights,
                 a.q_h, a.q_h_lo, a.q_h_scale, a.q_h_sum,
                 a.out, assign_out, a.assign_token,
                 a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_down, rb_d);
         } else {
             moe_down_fast_v4q_kernel<3, 8, 3, 4><<<fg, kThreads, 8 * 640, stream>>>(
                 static_cast<const uint8_t *>(a.down_slots), a.slot_map,
-                a.assign_counts, a.assign_ends, a.token_weights,
+                a.assign_counts, a.assign_ends,
+                a.active_experts, a.active_count, a.token_weights,
                 a.q_h, a.q_h_lo, a.q_h_scale, a.q_h_sum,
                 a.out, assign_out, a.assign_token,
                 a.n_slots, a.n_experts, a.hidden, a.ff, a.slot_stride_down, rb_d);

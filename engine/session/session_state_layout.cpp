@@ -145,8 +145,13 @@ ModelLayout buildModelLayout(const ModelSpec & spec, int max_positions_override,
         out.mtp.attn = spec.attention;
         const int elem = kvElemBytes(0);  // MTP draft keeps private f32 KV
         const int kv_token_bytes = 2 * spec.attention.kv_dim() * elem;
-        out.mtp.kv_page_bytes = static_cast<size_t>(spec.attention.page_tokens) *
+        const int mtp_page_tokens =
+            spec.attention.page_tokens > 0 ? spec.attention.page_tokens : 16;
+        out.mtp.kv_page_bytes = static_cast<size_t>(mtp_page_tokens) *
                                 static_cast<size_t>(kv_token_bytes);
+        out.mtp.kv_max_logical_pages =
+            (out.max_positions + mtp_page_tokens - 1) / mtp_page_tokens;
+        out.mtp.kv_active_pages = out.mtp.kv_max_logical_pages + 2;
         if (spec.attention.indexer) {
             const int ratio = std::max(1, spec.attention.compress_ratio);
             out.mtp.indexer_raw_tail_cells = ratio;

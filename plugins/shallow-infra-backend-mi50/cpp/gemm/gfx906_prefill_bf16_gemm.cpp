@@ -16,6 +16,7 @@
 // All shapes/strides are runtime parameters.
 
 #include "gemm/gfx906_prefill_bf16_gemm.h"
+#include "gemm/gfx906_prefill_bf16_smallm.h"
 
 #include "core/mi50_card_api.h"
 #include "core/gfx906_w3_common.h"
@@ -291,6 +292,14 @@ extern "C" int si_hip_gfx906_prefill_bf16_gemm_on_stream(
     if (row_bytes < static_cast<size_t>(cols) * 2) return -1002;
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
     const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
+    static const bool smallm_off = [] {
+        const char * e = std::getenv("SI_BF16_SMALLM");
+        return e && e[0] == '0';
+    }();
+    if (!smallm_off && m >= 2 && m <= 4 &&
+        si_hip_gfx906_prefill_bf16_smallm_on_stream(
+            stream_handle, w_dev, x_dev, y_dev, rows, cols, m, row_bytes) == 0)
+        return 0;
     // BN=32 doubles block parallelism when the BN=64 grid would underfill the
     // GPU (small rows or small token batches).
     const long blocks64 =

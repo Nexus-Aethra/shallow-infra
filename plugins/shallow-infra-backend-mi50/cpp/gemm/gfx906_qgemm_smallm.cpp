@@ -21,7 +21,8 @@ constexpr int kLdsStride = kTileBlocks + 1;  // 33 (bank-conflict padding)
 template <int M, int WARPS>
 __global__ void __launch_bounds__(WARPS * 64) qgemm_smallm_q8_kernel(
     const uint8_t * __restrict__ w, const float * __restrict__ x,
-    float * __restrict__ y, int rows, int cols, size_t row_bytes) {
+    float * __restrict__ y, int rows, int cols, size_t row_bytes,
+    int x_row_stride, int y_row_stride) {
     constexpr int kBlockThreads = WARPS * 64;
     constexpr int kRowsPerBlock = WARPS * 2;
     __shared__ float xs[M][32][kLdsStride];
@@ -43,7 +44,7 @@ __global__ void __launch_bounds__(WARPS * 64) qgemm_smallm_q8_kernel(
         const int nvec = tile_cols >> 2;
 #pragma unroll
         for (int t = 0; t < M; ++t) {
-            const float * src = x + static_cast<size_t>(t) * cols + c0;
+            const float * src = x + static_cast<size_t>(t) * x_row_stride + c0;
             for (int i = tid; i < nvec; i += kBlockThreads) {
                 const float4 v = reinterpret_cast<const float4 *>(src)[i];
                 const int e = i << 2;
@@ -94,7 +95,7 @@ __global__ void __launch_bounds__(WARPS * 64) qgemm_smallm_q8_kernel(
     if ((lane & 31) == 0 && active) {
 #pragma unroll
         for (int t = 0; t < M; ++t)
-            y[static_cast<size_t>(t) * static_cast<size_t>(rows) +
+            y[static_cast<size_t>(t) * static_cast<size_t>(y_row_stride) +
               static_cast<size_t>(row)] = acc[t];
     }
 }
@@ -104,7 +105,8 @@ __global__ void __launch_bounds__(WARPS * 64) qgemm_smallm_q8_kernel(
 template <int M>
 __global__ void __launch_bounds__(512) qgemm_smallm_q8_col8_kernel(
     const uint8_t * __restrict__ w, const float * __restrict__ x,
-    float * __restrict__ y, int rows, int cols, size_t row_bytes) {
+    float * __restrict__ y, int rows, int cols, size_t row_bytes,
+    int x_row_stride, int y_row_stride) {
     __shared__ float xs[M][32][kLdsStride];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 6;
@@ -119,7 +121,7 @@ __global__ void __launch_bounds__(512) qgemm_smallm_q8_col8_kernel(
         const int t = tid / nvec;
         const int i = tid % nvec;
         const float4 v = reinterpret_cast<const float4 *>(
-            x + static_cast<size_t>(t) * cols)[i];
+            x + static_cast<size_t>(t) * x_row_stride)[i];
         const int e = i << 2;
         const int bb = e >> 5;
         const int j = e & 31;
@@ -167,7 +169,7 @@ __global__ void __launch_bounds__(512) qgemm_smallm_q8_col8_kernel(
     if ((lane & 7) == 0 && active) {
 #pragma unroll
         for (int t = 0; t < M; ++t)
-            y[static_cast<size_t>(t) * static_cast<size_t>(rows) +
+            y[static_cast<size_t>(t) * static_cast<size_t>(y_row_stride) +
               static_cast<size_t>(row)] = acc[t];
     }
 }
@@ -177,47 +179,59 @@ __global__ void __launch_bounds__(512) qgemm_smallm_q8_col8_kernel(
 extern "C" int si_hip_gfx906_qgemm_smallm_q8_on_stream(
     void * stream, const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, int m, size_t row_bytes) {
+    return si_hip_gfx906_qgemm_smallm_q8_2d_on_stream(
+        stream, w_dev, x_dev, y_dev, rows, cols, m, row_bytes, cols, rows);
+}
+
+extern "C" int si_hip_gfx906_qgemm_smallm_q8_2d_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    int rows, int cols, int m, size_t row_bytes,
+    int x_row_stride, int y_row_stride) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!stream || !w_dev || !x_dev || !y_dev || rows <= 0 || cols <= 0)
         return -1001;
     if (m < 2 || m > 4) return -1002;
     if ((cols & 31) != 0 || row_bytes != static_cast<size_t>(cols / 32) * 34)
         return -1003;
+    if (x_row_stride <= 0) x_row_stride = cols;
+    if (y_row_stride <= 0) y_row_stride = rows;
+    if (x_row_stride < cols || y_row_stride < rows) return -1004;
+    if ((x_row_stride & 3) != 0) return -1004;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
     if (cols <= 256) {
         const unsigned grid = static_cast<unsigned>((rows + 63) / 64);
         if (m == 2)
             qgemm_smallm_q8_col8_kernel<2><<<grid, 512, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
         else if (m == 3)
             qgemm_smallm_q8_col8_kernel<3><<<grid, 512, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
         else
             qgemm_smallm_q8_col8_kernel<4><<<grid, 512, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
     } else if (rows < 512) {
         const unsigned grid = static_cast<unsigned>((rows + 3) / 4);
         if (m == 2)
             qgemm_smallm_q8_kernel<2, 2><<<grid, 128, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
         else if (m == 3)
             qgemm_smallm_q8_kernel<3, 2><<<grid, 128, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
         else
             qgemm_smallm_q8_kernel<4, 2><<<grid, 128, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
     } else {
         const unsigned grid = static_cast<unsigned>((rows + 15) / 16);
         if (m == 2)
             qgemm_smallm_q8_kernel<2, 8><<<grid, 512, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
         else if (m == 3)
             qgemm_smallm_q8_kernel<3, 8><<<grid, 512, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
         else
             qgemm_smallm_q8_kernel<4, 8><<<grid, 512, 0, s>>>(
-                wb, x_dev, y_dev, rows, cols, row_bytes);
+                wb, x_dev, y_dev, rows, cols, row_bytes, x_row_stride, y_row_stride);
     }
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? 0 : -1000 - static_cast<int>(err);

@@ -336,6 +336,22 @@ void * gpu_alloc(GpuHandle * h, size_t nbytes) {
     return dev;
 }
 
+void * gpu_alloc_named(GpuHandle * h, const char * pool_name, size_t nbytes) {
+    if (!h || !pool_name || nbytes == 0) return nullptr;
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (vm != nullptr && vm->initialized()) {
+        const int idx = vm->find_pool(pool_name);
+        if (idx >= 0) {
+            // The named pool is authoritative when present; an allocation
+            // failure is real pressure and must not silently spill into the
+            // generic compatibility arena.
+            return alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations,
+                                       pool_name);
+        }
+    }
+    return gpu_alloc(h, nbytes);
+}
+
 void gpu_free(GpuHandle * h, void * dev, size_t nbytes) {
     if (!h || !dev) return;
     auto it = h->leases.find(dev);
@@ -884,7 +900,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             const size_t a4 = align256(n_assign * sizeof(int32_t));
             const size_t e4 = align256(static_cast<size_t>(args.n_experts) *
                                        sizeof(int32_t));
-            const size_t need_sort = a4 * 4 + e4 * 2;
+            const size_t need_sort = a4 * 4 + e4 * 3 + 256u;
             if (need_sort > h->moe_sort_scratch_cap) {
                 if (h->moe_sort_scratch) {
                     if (!gpu_compute_sync(h)) return false;
@@ -904,11 +920,14 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             int32_t * inv = reinterpret_cast<int32_t *>(base + a4 * 3);
             int32_t * cnt = reinterpret_cast<int32_t *>(base + a4 * 4);
             int32_t * off = reinterpret_cast<int32_t *>(base + a4 * 4 + e4);
+            int32_t * active = reinterpret_cast<int32_t *>(base + a4 * 4 + e4 * 2);
+            int32_t * active_count =
+                reinterpret_cast<int32_t *>(base + a4 * 4 + e4 * 3);
             const int32_t * orig_te = args.token_experts;
-            if (si_hip_gfx906_moe_group_sort_on_stream(
+            if (si_hip_gfx906_moe_group_sort_active_on_stream(
                     h->compute_stream, orig_te, args.token_weights,
                     args.n_tokens, args.top_k, args.n_experts,
-                    se, st, sw, inv, cnt, off) != 0)
+                    se, st, sw, inv, cnt, off, active, active_count) != 0)
                 return false;
             a.token_experts = se;
             a.token_weights = sw;
@@ -919,6 +938,8 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             // `cnt` still holds the per-expert assignment count.
             a.assign_counts = cnt;
             a.assign_ends = off;
+            a.active_experts = active;
+            a.active_count = active_count;
             a.sorted_assign = 1;
         }
     } else {

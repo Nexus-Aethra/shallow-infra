@@ -382,6 +382,21 @@ __global__ void moe_sort_prefix_kernel(const int32_t * __restrict__ counts,
     }
 }
 
+__global__ void moe_sort_prefix_active_kernel(
+    const int32_t * __restrict__ counts, int32_t * __restrict__ offsets,
+    int32_t * __restrict__ active_experts, int32_t * __restrict__ active_count,
+    int n_experts) {
+    if (threadIdx.x != 0) return;
+    int sum = 0;
+    int na = 0;
+    for (int e = 0; e < n_experts; ++e) {
+        offsets[e] = sum;
+        sum += counts[e];
+        if (counts[e] > 0) active_experts[na++] = e;
+    }
+    *active_count = na;
+}
+
 __global__ void moe_sort_scatter_kernel(
     const int32_t * __restrict__ token_experts,
     const float * __restrict__ token_weights,
@@ -404,16 +419,18 @@ __global__ void moe_sort_scatter_kernel(
 
 }  // namespace
 
-extern "C" int si_hip_gfx906_moe_group_sort_on_stream(
+extern "C" int si_hip_gfx906_moe_group_sort_active_on_stream(
     void * stream_handle, const int32_t * token_experts,
     const float * token_weights, int n_tokens, int top_k, int n_experts,
     int32_t * sorted_experts, int32_t * sorted_token, float * sorted_weights,
-    int32_t * inverse, int32_t * counts, int32_t * offsets) {
+    int32_t * inverse, int32_t * counts, int32_t * offsets,
+    int32_t * active_experts, int32_t * active_count) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (!stream_handle || !token_experts || !token_weights || n_tokens <= 0 ||
         top_k <= 0 || n_experts <= 0 || !sorted_experts || !sorted_token ||
         !sorted_weights || !inverse || !counts || !offsets)
         return -1001;
+    if ((active_experts == nullptr) != (active_count == nullptr)) return -1001;
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
     const int n_assign = n_tokens * top_k;
     const unsigned cblocks = static_cast<unsigned>((n_experts + 255) / 256);
@@ -421,12 +438,28 @@ extern "C" int si_hip_gfx906_moe_group_sort_on_stream(
     const unsigned ablocks = static_cast<unsigned>((n_assign + 255) / 256);
     moe_sort_count_kernel<<<ablocks, 256, 0, stream>>>(
         token_experts, counts, n_assign, n_experts);
-    moe_sort_prefix_kernel<<<1, 32, 0, stream>>>(counts, offsets, n_experts);
+    if (active_experts) {
+        moe_sort_prefix_active_kernel<<<1, 32, 0, stream>>>(
+            counts, offsets, active_experts, active_count, n_experts);
+    } else {
+        moe_sort_prefix_kernel<<<1, 32, 0, stream>>>(counts, offsets, n_experts);
+    }
     moe_sort_scatter_kernel<<<ablocks, 256, 0, stream>>>(
         token_experts, token_weights, offsets, sorted_experts, sorted_token,
         sorted_weights, inverse, n_assign, top_k, n_experts);
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? 0 : -1000 - static_cast<int>(err);
+}
+
+extern "C" int si_hip_gfx906_moe_group_sort_on_stream(
+    void * stream_handle, const int32_t * token_experts,
+    const float * token_weights, int n_tokens, int top_k, int n_experts,
+    int32_t * sorted_experts, int32_t * sorted_token, float * sorted_weights,
+    int32_t * inverse, int32_t * counts, int32_t * offsets) {
+    return si_hip_gfx906_moe_group_sort_active_on_stream(
+        stream_handle, token_experts, token_weights, n_tokens, top_k,
+        n_experts, sorted_experts, sorted_token, sorted_weights, inverse,
+        counts, offsets, nullptr, nullptr);
 }
 
 extern "C" int si_hip_gfx906_moe_grouped_on_stream(

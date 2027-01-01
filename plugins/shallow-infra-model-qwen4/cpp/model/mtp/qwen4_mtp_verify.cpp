@@ -212,73 +212,43 @@ void Qwen4Engine::Impl::mtp_verify_alloc_scratch(MtpVerifyScratch & s, int cap_m
     s.h_all_probs.resize((size_t)cfg.n_layer * M * (size_t)s.n_exp);
 }
 
-bool Qwen4Engine::Impl::mtp_verify_batch_supported() const {
-    if (mtp_verify_disabled) return false;
-    if (!use_gpu || !gpu || !runtime_ || !chain || dump_enabled) return false;
-    if (!device_activation_enabled()) return false;
-    if (!runtime_->sessions() || runtime_->sessionId() < 0) return false;
-    auto * cache = runtime_->experts();
-    if (!cache) return false;
-    if (cache->modeAEnabled()) {
-        static const int warmup = [] {
-            const char * v = std::getenv("SI_W5_MODE_A_WARMUP");
-            return v ? std::max(1, std::atoi(v)) : 16;
-        }();
-        // Before the Mode A warmup the resident pool map is not yet the
-        // canonical frozen map used by batched routing; keep the legacy
-        // single-token verify path for those early tokens.
-        if (moe_mode_a_seq <= (uint64_t)warmup) return false;
-    }
-    if (!mtp.ok || !tok_embd || !output_weight || !head_norm || !head_down || !head_up)
-        return false;
-    return true;
-}
-
-void Qwen4Engine::Impl::mtp_verify_release() {
-    if (!mtp_verify_scratch) return;
-    mtp_verify_scratch->release();
-    delete mtp_verify_scratch;
-    mtp_verify_scratch = nullptr;
-}
-
-void Qwen4Engine::Impl::mtp_verify_fetch_outputs(
-        int m, std::vector<float> & last_logits,
-        std::vector<std::vector<float>> & residuals, bool fetch_logits) {
-    if (!mtp_verify_scratch || m <= 0 || m > mtp_verify_scratch->cap_m)
-        throw std::runtime_error("MTP verify: output fetch without scratch");
-    MtpVerifyScratch & s = *mtp_verify_scratch;
-    if (fetch_logits) {
-        const GpuDownload reqs[2] = {
-            {s.h_logits.data(),
-             s.b_head_logits + (size_t)(m - 1) * (size_t)s.vocab,
-             (size_t)s.vocab * sizeof(float)},
-            {s.h_res.data(), s.b_res, (size_t)m * (size_t)s.hc_dim * sizeof(float)},
-        };
-        if (!chain->downloadSync(reqs, 2))
-            throw std::runtime_error("MTP verify: outputs D2H failed");
-        last_logits = s.h_logits;
-    } else {
-        const GpuDownload req{s.h_res.data(), s.b_res,
-                              (size_t)m * (size_t)s.hc_dim * sizeof(float)};
-        if (!chain->downloadSync(&req, 1))
-            throw std::runtime_error("MTP verify: residual D2H failed");
-        last_logits.clear();
-    }
-    residuals.assign((size_t)m, {});
-    for (int i = 0; i < m; ++i)
-        residuals[(size_t)i].assign(
-            s.h_res.begin() + (size_t)i * s.hc_dim,
-            s.h_res.begin() + (size_t)(i + 1) * s.hc_dim);
-}
-
-void Qwen4Engine::Impl::mtp_verify_run(
-        const std::vector<int> & tokens, int pos0, std::vector<int> & out_ids,
+void Qwen4Engine::Impl::mtp_verify_run_batch(
+        const MtpVerifyBatchDesc & batch, int pos0,
+        std::vector<int> & out_ids,
         std::vector<float> * out_last_logits,
         std::vector<std::vector<float>> * out_residuals,
         bool update_mode_a_pool,
         const std::vector<int> * expected_drafts) {
+    const std::vector<int> & tokens = batch.tokens;
     const int m = static_cast<int>(tokens.size());
     if (m < 2) throw std::runtime_error("MTP verify: requires m >= 2");
+    if (batch.rows > 0 && batch.cols > 0 &&
+        batch.rows * batch.cols != m)
+        throw std::runtime_error("MTP verify: rows*cols != tokens");
+    if (!batch.positions.empty() &&
+        batch.positions.size() != static_cast<size_t>(m))
+        throw std::runtime_error("MTP verify: positions size mismatch");
+    if (!batch.parents.empty() &&
+        batch.parents.size() != static_cast<size_t>(m))
+        throw std::runtime_error("MTP verify: parents size mismatch");
+    if (!batch.attn_mask.empty() || batch.cols > 1)
+        throw std::runtime_error(
+            "MTP verify: tree/2D candidate layouts are reserved but not "
+            "implemented yet");
+    if (!batch.parents.empty()) {
+        for (int i = 0; i < m; ++i) {
+            if (batch.parents[static_cast<size_t>(i)] != i - 1)
+                throw std::runtime_error(
+                    "MTP verify: non-chain tree layout not yet supported");
+        }
+    }
+    if (!batch.positions.empty()) {
+        for (int i = 0; i < m; ++i) {
+            if (batch.positions[static_cast<size_t>(i)] != pos0 + i)
+                throw std::runtime_error(
+                    "MTP verify: non-contiguous positions not yet supported");
+        }
+    }
     if (pos0 != pos) throw std::runtime_error("MTP verify: pos0 mismatch");
     if (!mtp_verify_batch_supported()) throw std::runtime_error("MTP verify: unsupported");
     if (!mtp_verify_scratch || mtp_verify_scratch->cap_m < m) {
@@ -330,40 +300,39 @@ void Qwen4Engine::Impl::mtp_verify_run(
         const int rows = (int)w->rows();
         const int cols = (int)w->ne0();
         const void * wdev = device_tensor(*w);
-        if (generic_gemm || mm <= 1)
+        if (mm <= 4 || generic_gemm || (int)w->type != 8)
             return gpu_matmul(g, wdev, (int)w->type, rows, cols, mm, x, y);
-        if (mm <= 4) {
-            if (mm == 4 && (int)w->type == 8 &&
-                ((rows >= 512 && cols >= 1024) || (rows >= 1024 && cols <= 256)))
-                return gpu_matmul(g, wdev, 8, rows, cols, mm, x, y);
-            // Small batches: the optimized m=1 GEMV is faster than the other
-            // kernels for the remaining (small-row) m <= 4 shapes.
-            for (int t = 0; t < mm; ++t) {
-                if (!gpu_matmul(g, wdev, (int)w->type, rows, cols, 1,
-                                x + (size_t)t * (size_t)cols,
-                                y + (size_t)t * (size_t)rows))
-                    return false;
-            }
-            return true;
-        }
-        if ((int)w->type == 8)
-            return gpu_prefill_gemm_q8(g, wdev, x, y, s.b_gemm_ws, ws_floats, rows,
-                                       cols, mm);
-        return gpu_matmul(g, wdev, (int)w->type, rows, cols, mm, x, y);
+        return gpu_prefill_gemm_q8(g, wdev, x, y, s.b_gemm_ws, ws_floats, rows,
+                                   cols, mm);
     };
-    auto do_hc_mix = [&](const HcW & hw, float * inj_out, float * cur_out, int mm) {
-        const Tensor & down = hw.down_inject ? *hw.down_inject : *hw.head_down;
+    auto do_hc_norm = [&](const HcW & hw) {
         const float * norm_dev = static_cast<const float *>(
-            chain->constant(hw.norm, (size_t)hc_dim * sizeof(float)));
-        bool ok = norm_dev &&
-            gpu_prefill_hc_norm_batch_f32(g, s.b_res, norm_dev, s.b_xn, mm, hc, hidden, cfg.rms_eps);
-        if (ok) ok = gemm_q8(&down, s.b_xn, s.b_li, mm);
+            device_host_ptr(hw.norm, (size_t)hc_dim * sizeof(float)));
+        return norm_dev &&
+               gpu_prefill_hc_norm_batch_f32(g, s.b_res, norm_dev, s.b_xn, m,
+                                             hc, hidden, cfg.rms_eps);
+    };
+    auto do_hc_mix_normed = [&](const HcW & hw, float * inj_out, float * cur_out) {
+        const Tensor & down = hw.down_inject ? *hw.down_inject : *hw.head_down;
+        bool ok = gemm_q8(&down, s.b_xn, s.b_li, m);
         if (ok) ok = gpu_prefill_hc_prepare_batch_f32(
-            g, s.b_li, s.b_lo, inj_out, mm, hc_lr, hc, hw.down_inject != nullptr);
-        if (ok) ok = gemm_q8(hw.up, s.b_lo, s.b_gate, mm);
-        if (ok) ok = gpu_prefill_hc_mix_batch_f32(g, s.b_xn, s.b_gate, cur_out, mm, hc, hidden);
+            g, s.b_li, s.b_lo, inj_out, m, hc_lr, hc, hw.down_inject != nullptr);
+        if (ok) ok = gemm_q8(hw.up, s.b_lo, s.b_gate, m);
+        if (ok) ok = gpu_prefill_hc_mix_batch_f32(g, s.b_xn, s.b_gate, cur_out, m, hc, hidden);
         if (!ok) throw std::runtime_error("MTP verify: HC mix failed");
     };
+    auto do_hc_combine_norm = [&](const float * block, const float * inject,
+                                  const float * next_norm_host) {
+        const float * norm_dev = static_cast<const float *>(
+            device_host_ptr(next_norm_host, (size_t)hc_dim * sizeof(float)));
+        return norm_dev &&
+               gpu_prefill_hc_combine_norm_batch_f32(
+                   g, s.b_res, block, inject, norm_dev, s.b_xn, m, hc, hidden,
+                   cfg.rms_eps);
+    };
+    bool xn_ready = false;
+    const bool ple_at_layer0 =
+        s.has_ple && cfg.ple_layer == 0 && cfg.n_layer > 0;
 
     {
         float * emb_dst = s.map_emb_host ? s.map_emb_host : s.h_emb.data();
@@ -383,6 +352,11 @@ void Qwen4Engine::Impl::mtp_verify_run(
     }
     if (!gpu_prefill_expand_hc_f32(g, s.b_emb, s.b_res, m, hidden, hc))
         throw std::runtime_error("MTP verify: HC expand failed");
+    if (cfg.n_layer > 0 && !ple_at_layer0) {
+        if (!do_hc_norm(layers[0].hc_attn))
+            throw std::runtime_error("MTP verify: initial HC norm failed");
+        xn_ready = true;
+    }
 
     const size_t cur_stride = (size_t)s.cap_m * (size_t)hidden;
     for (int il = 0; il < cfg.n_layer; ++il) {
@@ -461,9 +435,15 @@ void Qwen4Engine::Impl::mtp_verify_run(
                     s.b_ple_qn, s.b_ple_gt, s.b_ple_xn, s.b_ple_gv, m, pd))
                 throw std::runtime_error("MTP verify: PLE apply failed");
             ++chain->counters().w3_vec_ops;
+            xn_ready = false;
         }
 
-        do_hc_mix(L.hc_attn, s.b_inj_a, cur, m);
+        if (!xn_ready) {
+            if (!do_hc_norm(L.hc_attn))
+                throw std::runtime_error("MTP verify: HC norm failed");
+            xn_ready = true;
+        }
+        do_hc_mix_normed(L.hc_attn, s.b_inj_a, cur);
 
         if (L.recr) {
             GdnDeviceState & gds = gdn_dev[(size_t)L.gdn_idx];
@@ -671,10 +651,11 @@ void Qwen4Engine::Impl::mtp_verify_run(
             chain->counters().w2_attention += (uint64_t)m;
         }
 
-        if (!gpu_prefill_hc_combine_batch_f32(g, s.b_res, s.b_block, s.b_inj_a, m, hc, hidden))
+        if (!do_hc_combine_norm(s.b_block, s.b_inj_a, L.hc_ffn.norm))
             throw std::runtime_error("MTP verify: attn HC combine failed");
+        xn_ready = true;
 
-        do_hc_mix(L.hc_ffn, s.b_inj_f, s.b_ffn_cur, m);
+        do_hc_mix_normed(L.hc_ffn, s.b_inj_f, s.b_ffn_cur);
         // Apply the previous round's accepted-prefix Mode A pool update for
         // this layer while the GPU is busy with the enqueued layer prefix.
         mtp_verify_mode_a_apply_layer(il);
@@ -684,30 +665,34 @@ void Qwen4Engine::Impl::mtp_verify_run(
         float * router_probs = keep_probs
             ? s.b_all_probs + (size_t)il * (size_t)s.cap_m * (size_t)n_exp
             : s.b_probs;
-        if (!gpu_moe_router_f32(
-                g, s.b_ffn_cur, device_tensor(rw), (int)rw.type, m, hidden, n_exp,
-                s.b_router_logits, router_probs, s.b_rk_ids, s.b_rk_w, topk,
-                renorm_floor, true))
-            throw std::runtime_error("MTP verify: MoE router failed");
-
         const int32_t * map_dev = nullptr;
         const int32_t * tok_exp = nullptr;
         const float * tok_w = nullptr;
-        if (cache->modeAEnabled()) {
+        if (keep_probs) {
             // Frozen Mode A pool for the whole verify block: no stepModeAPool /
-            // admission while candidates are uncommitted.  The accepted prefix's
-            // pool evolution is handled by the caller after commit.
+            // admission while candidates are uncommitted.  Project while the
+            // slot-map copy is in flight, then one fused softmax+pool-topk.
             const uint64_t map_event = cache->flushSlotMapIfUnchanged(il);
-            if (map_event && !gpu_event_wait_compute(g, map_event))
-                throw std::runtime_error("MTP verify: slot map wait failed");
             map_dev = cache->slotMapDevice(il);
             if (!map_dev) throw std::runtime_error("MTP verify: slot map missing");
-            if (!gpu_moe_pool_topk_f32(g, router_probs, map_dev, s.b_tok_e, s.b_tok_w,
-                                       m, n_exp, topk, renorm_floor, true))
-                throw std::runtime_error("MTP verify: pool topk failed");
+            if (!gpu_moe_router_project_f32(
+                    g, s.b_ffn_cur, device_tensor(rw), (int)rw.type, m, hidden,
+                    n_exp, s.b_router_logits))
+                throw std::runtime_error("MTP verify: MoE router projection failed");
+            if (map_event && !gpu_event_wait_compute(g, map_event))
+                throw std::runtime_error("MTP verify: slot map wait failed");
+            if (!gpu_moe_router_pool_topk_f32(
+                    g, s.b_router_logits, router_probs, map_dev, s.b_tok_e,
+                    s.b_tok_w, m, n_exp, topk, renorm_floor, true))
+                throw std::runtime_error("MTP verify: router pool topk failed");
             tok_exp = s.b_tok_e;
             tok_w = s.b_tok_w;
         } else {
+            if (!gpu_moe_router_f32(
+                    g, s.b_ffn_cur, device_tensor(rw), (int)rw.type, m, hidden,
+                    n_exp, s.b_router_logits, router_probs, s.b_rk_ids,
+                    s.b_rk_w, topk, renorm_floor, true))
+                throw std::runtime_error("MTP verify: MoE router failed");
             // Exact mode: materialize every expert needed by any row of the
             // batch in the target slot pool, then route all rows through the
             // same grouped-MoE launch using the router's per-row top-k.
@@ -750,7 +735,8 @@ void Qwen4Engine::Impl::mtp_verify_run(
                 g, L.moe.gate_shexp, L.moe.up_shexp, L.moe.down_shexp,
                 gate_inp, s.b_ffn_cur, s.b_sh_g, s.b_sh_u, s.b_sh_h,
                 s.b_sh_d, s.b_sh_sg, s.b_gemm_ws, ws_floats, hidden, ff, m,
-                gemm_q8, [&](const Tensor * t) { return device_tensor(*t); }))
+                gemm_q8, [&](const Tensor * t) { return device_tensor(*t); },
+                /*allow_fused=*/m > 4))
             throw std::runtime_error("MTP verify: shared expert failed");
 
         {
@@ -763,10 +749,27 @@ void Qwen4Engine::Impl::mtp_verify_run(
                 throw std::runtime_error("MTP verify: grouped MoE failed");
             ++chain->counters().w4_expert_launches;
         }
-        if (!gpu_moe_shared_scale_add_f32(g, s.b_routed, s.b_sh_d, s.b_sh_sg, m, hidden) ||
-            !gpu_prefill_hc_combine_batch_f32(g, s.b_res, s.b_routed, s.b_inj_f,
-                                              m, hc, hidden))
+        if (!gpu_moe_shared_scale_add_f32(g, s.b_routed, s.b_sh_d, s.b_sh_sg, m, hidden))
             throw std::runtime_error("MTP verify: MoE combine failed");
+        const bool next_is_ple =
+            s.has_ple && cfg.ple_layer == il + 1;
+        if (next_is_ple) {
+            // PLE updates the residual before the next HC norm; keep the
+            // combine separate so the next iteration re-normalizes after PLE.
+            if (!gpu_prefill_hc_combine_batch_f32(g, s.b_res, s.b_routed,
+                                                  s.b_inj_f, m, hc, hidden))
+                throw std::runtime_error("MTP verify: MoE combine failed");
+            xn_ready = false;
+        } else if (il + 1 < cfg.n_layer) {
+            if (!do_hc_combine_norm(s.b_routed, s.b_inj_f,
+                                    layers[(size_t)(il + 1)].hc_attn.norm))
+                throw std::runtime_error("MTP verify: MoE combine failed");
+            xn_ready = true;
+        } else {
+            if (!do_hc_combine_norm(s.b_routed, s.b_inj_f, head_norm))
+                throw std::runtime_error("MTP verify: MoE combine failed");
+            xn_ready = true;
+        }
     }
 
     // Trunk output HC head + batched lm_head + device argmax.
@@ -774,7 +777,12 @@ void Qwen4Engine::Impl::mtp_verify_run(
     head.norm = head_norm;
     head.head_down = head_down;
     head.up = head_up;
-    do_hc_mix(head, s.b_inj_a, s.b_head_cur, m);
+    if (!xn_ready) {
+        if (!do_hc_norm(head))
+            throw std::runtime_error("MTP verify: head HC norm failed");
+        xn_ready = true;
+    }
+    do_hc_mix_normed(head, s.b_inj_a, s.b_head_cur);
     const Tensor & ow = *output_weight;
     const int ow_rows = (int)ow.rows();
     const int ow_cols = (int)ow.ne0();
@@ -782,7 +790,30 @@ void Qwen4Engine::Impl::mtp_verify_run(
     const bool early_stop = expected_drafts != nullptr && out_last_logits == nullptr &&
                             out_residuals == nullptr && m > 1;
     bool lm_ok = false;
+    const bool smallm_head =
+        !generic_gemm && m > 1 && m <= 4 &&
+        gpu_matmul_smallm_batch_supported((int)ow.type, ow_rows, ow_cols, m);
     if (early_stop) {
+        if (smallm_head) {
+            // One weight-reuse lm_head pass for all rows + one argmax/D2H
+            // boundary (eliminates per-row host sync stalls).  Bitwise equal
+            // to the per-token Q6_K GEMV path.
+            if (!gpu_matmul(g, ow_dev, (int)ow.type, ow_rows, ow_cols, m,
+                            s.b_head_cur, s.b_head_logits))
+                throw std::runtime_error("MTP verify: lm_head batched GEMM failed");
+            if (!gpu_argmax_f32(g, s.b_head_logits, s.b_argmax, m, s.vocab))
+                throw std::runtime_error("MTP verify: device argmax failed");
+            const GpuDownload req{s.h_argmax.data(), s.b_argmax,
+                                  (size_t)m * sizeof(int32_t)};
+            if (!chain->downloadSync(&req, 1))
+                throw std::runtime_error("MTP verify: argmax D2H failed");
+            out_ids.resize((size_t)m);
+            for (int i = 0; i < m; ++i)
+                out_ids[(size_t)i] = s.h_argmax[(size_t)i];
+            cache->endStep();
+            if (update_mode_a_pool) mtp_verify_mode_a_commit(m);
+            return;
+        }
         out_ids.assign((size_t)m, 0);
         for (int t = 0; t < m; ++t) {
             if (!gpu_matmul(g, ow_dev, (int)ow.type, ow_rows, ow_cols, 1,
@@ -807,9 +838,9 @@ void Qwen4Engine::Impl::mtp_verify_run(
         if (update_mode_a_pool) mtp_verify_mode_a_commit(m);
         return;
     }
-    if (!generic_gemm && m > 1 && m <= 4) {
-        // m <= 4: per-token GEMV beats the generic batched GEMM for the
-        // Q6_K lm_head projection (measured ~2.5 ms vs ~6.2 ms at m=4).
+    if (!smallm_head && !generic_gemm && m > 1 && m <= 4) {
+        // m <= 4 without a weight-reuse kernel: per-token GEMV beats the
+        // generic batched GEMM for the Q6_K lm_head projection.
         lm_ok = true;
         for (int t = 0; t < m; ++t) {
             if (!gpu_matmul(g, ow_dev, (int)ow.type, ow_rows, ow_cols, 1,

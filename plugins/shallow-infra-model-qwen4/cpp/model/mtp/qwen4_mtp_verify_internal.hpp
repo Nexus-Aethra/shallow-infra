@@ -3,12 +3,50 @@
 
 #include "gpu/gpu.hpp"
 #include "gpu/gpu_gdn.hpp"
+#include "session/vram_pool_names.hpp"
 
 #include <cstdint>
 #include <utility>
 #include <vector>
 
 namespace si {
+
+// Row-batch / 2D candidate tensor description for MTP target verification.
+// The current 1D speculative chain is the special case rows = m, cols = 1
+// with parent[i] = i-1, positions[i] = pos0 + i.  Future tree MTP can feed
+// [rows][cols] candidate matrices with explicit parent/depth/grid coordinates
+// and an optional [m][m] visibility mask without changing operator ABIs
+// (gpu_matmul_2d / QsaAttentionArgs row metadata are already reserved).
+struct MtpVerifyBatchDesc {
+    std::vector<int> tokens;  // flattened row-major candidate rows, m=rows*cols
+    int rows = 0;             // logical rows (e.g. beam / candidate rows)
+    int cols = 1;             // logical columns (chain: 1)
+    int grid_rows = 0;        // optional 2D grid geometry for visualization
+    int grid_cols = 1;
+    std::vector<int32_t> positions;  // optional per-row absolute positions
+    std::vector<int32_t> parents;    // optional per-row parent index (-1 root)
+    std::vector<int32_t> depths;     // optional per-row tree depth
+    std::vector<uint32_t> attn_mask; // optional [m][m] tree visibility mask
+
+    static MtpVerifyBatchDesc chain(const std::vector<int> & toks, int pos0) {
+        MtpVerifyBatchDesc d;
+        const int m = static_cast<int>(toks.size());
+        d.tokens = toks;
+        d.rows = m;
+        d.cols = 1;
+        d.grid_rows = m;
+        d.grid_cols = 1;
+        d.positions.resize(static_cast<size_t>(m));
+        d.parents.resize(static_cast<size_t>(m));
+        d.depths.resize(static_cast<size_t>(m));
+        for (int i = 0; i < m; ++i) {
+            d.positions[static_cast<size_t>(i)] = pos0 + i;
+            d.parents[static_cast<size_t>(i)] = i - 1;
+            d.depths[static_cast<size_t>(i)] = i;
+        }
+        return d;
+    }
+};
 
 struct MtpVerifyScratch {
     GpuHandle * gpu = nullptr;
@@ -28,7 +66,10 @@ struct MtpVerifyScratch {
     int max_qkvz_rows = 0, max_ba_rows = 0;
     int max_qsa_cap_pools = 0;
     int max_qsa_cells_stride = 0;
-    size_t ws_floats = 16ull * 1024 * 1024;
+    // Small-M verify only needs the shared-expert split-K workspace (~0.5 MiB
+    // at M=8) plus occasional m=5..8 prefill-GEMM splits; 2M floats covers a
+    // 4x margin while saving 56 MiB per persistent scratch vs the old 16M.
+    size_t ws_floats = 2ull * 1024 * 1024;
     GdnDims gdims;
 
     std::vector<std::pair<void *, size_t>> owned;
@@ -87,7 +128,7 @@ struct MtpVerifyScratch {
 
     void * alloc(size_t bytes) {
         if (bytes == 0) bytes = 4;
-        void * p = gpu_alloc(gpu, bytes);
+        void * p = gpu_alloc_named(gpu, vram_pool::mtpScratch(), bytes);
         if (!p) throw std::runtime_error("MTP verify scratch allocation failed");
         owned.emplace_back(p, bytes);
         return p;

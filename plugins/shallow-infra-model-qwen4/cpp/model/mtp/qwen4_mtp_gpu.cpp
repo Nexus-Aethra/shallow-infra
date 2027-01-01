@@ -136,8 +136,6 @@ bool MtpGpuState::init(std::string * err) {
     if (page_tokens <= 0) page_tokens = 16;  // kernel page default, not model geometry
     // MTP draft owns a private KV PageManager that stays f32 regardless of
     // the trunk KV dtype (kv_dtype=1 for trunk FP16 KV pools).
-    const int kv_dtype = 0;
-
     const int max_logical = (max_pos + page_tokens - 1) / page_tokens;
     cap_cells = max_logical * page_tokens;
     cap_pools = (cap_cells + kp - 1) / kp;
@@ -146,6 +144,17 @@ bool MtpGpuState::init(std::string * err) {
     auto inner = rt->copyBackend();
     if (!inner) return fail("runtime copy backend is unavailable");
     be = std::make_shared<MtpGpuCopyBackend>(g, std::move(inner));
+
+    auto * vm = &rt->manager();
+    auto plan_pool_slots = [&](const std::string & name) -> int {
+        if (!rt->initialized()) return 0;
+        const int idx = vm->find_pool(name);
+        if (idx < 0) return 0;
+        const auto & spec = vm->plan().pools[static_cast<size_t>(idx)];
+        return spec.slot_bytes > 0
+                   ? static_cast<int>(spec.bytes / spec.slot_bytes)
+                   : 0;
+    };
 
     // ---- Private W4 PageManager for the MTP KV cache ----
     PageManagerConfig pc;
@@ -156,7 +165,9 @@ bool MtpGpuState::init(std::string * err) {
     pc.active_pool_pages = max_logical + 2;
     pc.host_cold_pages = 0;
     pc.layer_id = mtp_il;
-    pm = std::make_unique<PageManager>(pc, be, nullptr);
+    const bool vram_kv = rt->initialized() &&
+                         vm->find_pool(vram_pool::kvPages(mtp_il)) >= 0;
+    pm = std::make_unique<PageManager>(pc, be, vram_kv ? vm : nullptr);
     if (!pm->createTable(sid)) return fail("MTP PageManager createTable failed");
 
     // ---- Private W4 ExpertCache for the MTP routed experts ----
@@ -210,7 +221,13 @@ bool MtpGpuState::init(std::string * err) {
         ec_cfg.pin_host_sources = false;  // full preload: pageable DMA avoids 200ms hostRegister
     }
     ec_cfg.assignment_capacity_tokens = std::max(64, max_pos);
-    ec = std::make_unique<ExpertCache>(ec_cfg, be, nullptr);
+    // Use the planned MTP expert FixedSlot pools when the runtime has them and
+    // the slot count matches the plan.  Explicit SI_MTP_EXPERT_* overrides
+    // keep the legacy compatibility-arena fallback path.
+    const int plan_slots = plan_pool_slots(vram_pool::expertGate(mtp_il));
+    const bool vram_experts = rt->initialized() && plan_slots > 0 &&
+                              slots == plan_slots;
+    ec = std::make_unique<ExpertCache>(ec_cfg, be, vram_experts ? vm : nullptr);
 
     ExpertHostSource src;
     src.gate = gex.data;
@@ -251,8 +268,8 @@ bool MtpGpuState::init(std::string * err) {
 
     // ---- Private MoE activation scratch ----
     const size_t h_bytes = static_cast<size_t>(hidden) * sizeof(float);
-    moe_x = gpu_alloc(g, h_bytes);
-    moe_out = gpu_alloc(g, h_bytes);
+    moe_x = gpu_alloc_named(g, vram_pool::mtpScratch(), h_bytes);
+    moe_out = gpu_alloc_named(g, vram_pool::mtpScratch(), h_bytes);
     if (!moe_x || !moe_out) return fail("MTP MoE scratch allocation failed");
 
     // ---- W2 QSA device scratch (raw cache / cells / attention out) ----
@@ -265,7 +282,8 @@ bool MtpGpuState::init(std::string * err) {
     ad.rope_base = e.cfg.rope_base;
     ad.rms_eps = e.cfg.rms_eps;
     ad.output_gate = true;
-    e.ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd);
+    e.ensure_qsa_device_temps(ad, cap_cells, cap_pools, idim, inh, qd, 0,
+                              vram_pool::mtpScratch());
 
     // ---- Indexer pools: reuse the SessionManager MTP W4 slot when sized ----
     void * sess_pools = rt->sessions()->mtpIndexerPoolsDev(sid, 0);
@@ -275,7 +293,7 @@ bool MtpGpuState::init(std::string * err) {
         pools_from_session = true;
     } else if (idim > 0) {
         const size_t bytes = static_cast<size_t>(cap_pools) * idim * sizeof(float);
-        pools_scratch = gpu_alloc(g, bytes);
+        pools_scratch = gpu_alloc_named(g, vram_pool::mtpScratch(), bytes);
         if (!pools_scratch) return fail("MTP indexer pools scratch allocation failed");
         pools_dev = pools_scratch;
         pools_from_session = false;

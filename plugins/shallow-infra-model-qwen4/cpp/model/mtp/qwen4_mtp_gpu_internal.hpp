@@ -9,6 +9,7 @@
 #include "session/kv_page_store.hpp"
 #include "session/page_manager.hpp"
 #include "session/session_state.hpp"
+#include "session/vram_pool_names.hpp"
 
 #include <fstream>
 #include <memory>
@@ -20,10 +21,10 @@ namespace si {
 
 // Copy/event/stream calls delegate to the runtime's GpuCopyBackend so W4
 // modules share the exact same HIP streams and ordering as the trunk chain.
-// Only alloc/free are redirected to gpu_alloc/gpu_free (compatibility arenas):
-// the runtime VramManager has no w4_kv_L<mtp> / w4_expert_*_L<mtp> named pools
-// for the private draft layer, and routing arbitrary-sized buffers through the
-// Custom-purpose GpuCopyBackend would hit the fixed-slot w4_ple pool.
+// MTP private experts/KV/scratch/dense weights now live in dedicated
+// VramBudgetPlan pools (w4_expert_*_L<mtp>, w4_kv_L<mtp>,
+// w4_mtp_scratch, StaticWeights); this wrapper's alloc/free only cover small
+// miscellaneous compat-arena buffers used by the copy path.
 class MtpGpuCopyBackend : public ICopyBackend {
 public:
     MtpGpuCopyBackend(GpuHandle * gpu, std::shared_ptr<ICopyBackend> inner)

@@ -55,6 +55,7 @@ int gpu_qsa_qk_preprocess(GpuHandle * h, const QsaQkPreprocessArgs & a) {
     if (a.M <= 0 || a.pos0 < 0 || a.head_dim <= 0 || a.eps <= 0.0f || a.rope_base <= 0.0f) {
         return QSA_ERR_ARG;
     }
+    if (a.pos_dev || a.parent_dev || a.tree_mask) return QSA_ERR_ARG;
     const int rc_gqa = qsa_validate_gqa(a.n_heads, a.n_kv_heads);
     if (rc_gqa != QSA_OK) return rc_gqa;
     const int rc_rope = qsa_validate_rope(a.rope_dim, a.head_dim);
@@ -82,6 +83,7 @@ int gpu_qsa_kv_append(GpuHandle * h, const QsaKvAppendArgs & a) {
         a.n_phys_pages <= 0 || a.n_logical_pages <= 0) {
         return QSA_ERR_ARG;
     }
+    if (a.pos_dev || a.parent_dev) return QSA_ERR_ARG;
     if (a.kv_elem_bytes == 2) {
         return si_hip_gfx906_qsa_attn_kv_append_fp16(
             stream_of(h), a.k_new, a.v_new, a.k_pool, a.v_pool, a.block_table,
@@ -102,6 +104,7 @@ int gpu_qsa_attention(GpuHandle * h, const QsaAttentionArgs & a) {
         a.n_phys_pages <= 0 || a.n_logical_pages <= 0) {
         return QSA_ERR_ARG;
     }
+    if (a.pos_dev || a.parent_dev || a.tree_mask) return QSA_ERR_ARG;
     const int rc_gqa = qsa_validate_gqa(a.n_heads, a.n_kv_heads);
     if (rc_gqa != QSA_OK) return rc_gqa;
     if (!a.dense && (!a.cells || !a.cells_count || a.cells_stride <= 0)) {

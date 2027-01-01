@@ -526,6 +526,11 @@ class EngineHandler final : public clevis::plugin::Plugin {
             &ropts.expert_down_types_by_layer);
         if (ropts.expert_w_type > 0 && ropts.expert_down_w_type == 0)
           ropts.expert_down_w_type = ropts.expert_w_type;
+        if (spec.mtp.enabled && spec.mtp.n_blocks > 0) {
+          si::EngineRuntime::scanMtpExpertQuantTypes(
+              *model, spec.mtp.first_block, &ropts.mtp_expert_gate_type,
+              &ropts.mtp_expert_down_type);
+        }
         ropts.verbose = false;
         runtime_ = std::make_unique<si::EngineRuntime>();
         std::string runtime_err;

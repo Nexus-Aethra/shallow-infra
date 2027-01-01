@@ -102,6 +102,9 @@ bool gpu_prefill_hc_combine_batch_f32(GpuHandle * h, float * res,
                                       const float * block,
                                       const float * inject,
                                       int m, int hc, int hidden);
+bool gpu_prefill_hc_combine_norm_batch_f32(
+    GpuHandle * h, float * res, const float * block, const float * inject,
+    const float * norm_w, float * xn, int m, int hc, int hidden, float eps);
 bool gpu_prefill_mean_rows_f32(GpuHandle * h, const float * src, float * dst,
                               int m, int n);
 bool gpu_prefill_prob_mean_update_f32(GpuHandle * h, const float * rows,

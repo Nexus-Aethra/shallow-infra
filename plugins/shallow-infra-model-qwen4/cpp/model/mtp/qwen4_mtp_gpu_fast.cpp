@@ -55,7 +55,8 @@ bool MtpGpuState::init_device_chain(std::string * err) {
     const int ff = e.cfg.expert_ff;
     const int vocab = static_cast<int>(e.output_weight->rows());
     const auto alloc_f = [&](size_t n) -> float * {
-        void * p = gpu_alloc(g, std::max<size_t>(n, 1) * sizeof(float));
+        void * p = gpu_alloc_named(g, vram_pool::mtpScratch(),
+                                   std::max<size_t>(n, 1) * sizeof(float));
         if (!p) throw std::bad_alloc();
         return static_cast<float *>(p);
     };
@@ -73,7 +74,8 @@ bool MtpGpuState::init_device_chain(std::string * err) {
         dv_router_logits = alloc_f((size_t)n_exp);
         dv_probs = alloc_f((size_t)n_exp);
         dv_weights = alloc_f((size_t)topk);
-        dv_ids = static_cast<int32_t *>(gpu_alloc(g, (size_t)topk * sizeof(int32_t)));
+        dv_ids = static_cast<int32_t *>(
+            gpu_alloc_named(g, vram_pool::mtpScratch(), (size_t)topk * sizeof(int32_t)));
         if (!dv_ids) throw std::bad_alloc();
         dv_sh_g = alloc_f((size_t)ff);
         dv_sh_up = alloc_f((size_t)ff);
@@ -334,7 +336,7 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
         const Tensor & down = w.down_inject ? *w.down_inject : *w.head_down;
         const Tensor & up = *w.up;
         const float * norm_dev = static_cast<const float *>(
-            chain->constant(w.norm, (size_t)HC * sizeof(float)));
+            e.device_host_ptr(w.norm, (size_t)HC * sizeof(float)));
         if (!norm_dev ||
             !gpu_hc_norm_f32(g, res_dev, norm_dev, dv_xn, hcd) ||
             !gpu_matmul(g, e.device_tensor(down), (int)down.type, (int)down.rows(),
@@ -398,7 +400,7 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
             ap.idx_dim = idim;
             ap.kpool = kp;
             ap.norm_w = static_cast<const float *>(
-                chain->constant(L.qsa.idx_k_norm, (size_t)idim * 4));
+                e.device_host_ptr(L.qsa.idx_k_norm, (size_t)idim * 4));
             ap.rope_dim = e.cfg.rope_dim;
             ap.rope_base = e.cfg.rope_base;
             ap.eps = eps;
@@ -421,9 +423,9 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
             ia.cap_cells = cap_cells;
             ia.cap_pools = cap_pools;
             ia.idx_k_norm_w = static_cast<const float *>(
-                chain->constant(L.qsa.idx_k_norm, (size_t)idim * 4));
+                e.device_host_ptr(L.qsa.idx_k_norm, (size_t)idim * 4));
             ia.idx_q_norm_w = static_cast<const float *>(
-                chain->constant(L.qsa.idx_q_norm, (size_t)idim * 4));
+                e.device_host_ptr(L.qsa.idx_q_norm, (size_t)idim * 4));
             ia.scores = static_cast<float *>(qd.scores);
             ia.sel_pools = static_cast<int32_t *>(qd.sel_pools);
             ia.pools_count = static_cast<int32_t *>(qd.pools_count);
@@ -461,7 +463,7 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
         if (gpu_qsa_k_preprocess_f32(
                 g, static_cast<float *>(qd.k),
                 static_cast<const float *>(
-                    chain->constant(L.qsa.k_norm, (size_t)hd * 4)),
+                    e.device_host_ptr(L.qsa.k_norm, (size_t)hd * 4)),
                 1, position, nkv, hd, e.cfg.rope_dim, e.cfg.rope_base,
                 eps) != QSA_OK)
             throw std::runtime_error("mtp-fast: k_preprocess failed");
@@ -470,9 +472,9 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
         pa.q = static_cast<float *>(qd.q);
         pa.k = static_cast<float *>(qd.k);
         pa.q_norm_w = static_cast<const float *>(
-            chain->constant(L.qsa.q_norm, (size_t)hd * 4));
+            e.device_host_ptr(L.qsa.q_norm, (size_t)hd * 4));
         pa.k_norm_w = static_cast<const float *>(
-            chain->constant(L.qsa.k_norm, (size_t)hd * 4));
+            e.device_host_ptr(L.qsa.k_norm, (size_t)hd * 4));
         pa.M = 1;
         pa.pos0 = position;
         pa.n_heads = nq;
@@ -559,7 +561,7 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
             throw std::runtime_error("mtp-fast: grouped MoE failed");
         ++chain->counters().w4_expert_launches;
         const float * gate_inp = static_cast<const float *>(
-            chain->constant(L.moe.shexp_gate_inp, (size_t)H * 4));
+            e.device_host_ptr(L.moe.shexp_gate_inp, (size_t)H * 4));
         const Tensor & sg = *L.moe.gate_shexp;
         const Tensor & su = *L.moe.up_shexp;
         const Tensor & sd = *L.moe.down_shexp;
@@ -723,7 +725,7 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
         const Tensor & down = w.down_inject ? *w.down_inject : *w.head_down;
         const Tensor & up = *w.up;
         const float * norm_dev = static_cast<const float *>(
-            chain->constant(w.norm, (size_t)HC * 4));
+            e.device_host_ptr(w.norm, (size_t)HC * 4));
         bool ok = norm_dev &&
             gpu_prefill_hc_norm_batch_f32(g, res_in, norm_dev, dv_seed_xn, n, hc, H, eps) &&
             gemm(&down, dv_seed_xn, dv_seed_li, n) &&
@@ -760,7 +762,7 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
         ap.idx_dim = idim;
         ap.kpool = kp;
         ap.norm_w = static_cast<const float *>(
-            chain->constant(L.qsa.idx_k_norm, (size_t)idim * 4));
+            e.device_host_ptr(L.qsa.idx_k_norm, (size_t)idim * 4));
         ap.rope_dim = e.cfg.rope_dim;
         ap.rope_base = e.cfg.rope_base;
         ap.eps = eps;
@@ -771,7 +773,7 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
     if (gpu_qsa_k_preprocess_f32(
             g, dv_seed_k,
             static_cast<const float *>(
-                chain->constant(L.qsa.k_norm, (size_t)hd * 4)),
+                e.device_host_ptr(L.qsa.k_norm, (size_t)hd * 4)),
             n, position, nkv, hd, e.cfg.rope_dim, e.cfg.rope_base, eps) != QSA_OK)
         throw std::runtime_error("mtp-seed-batch: k_preprocess failed");
     ++chain->counters().w2_qk_preprocess;

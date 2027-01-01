@@ -520,6 +520,11 @@ void configure_w4_chain () ;
 
 void * device_tensor (const Tensor & t) ;
 
+// Dev pointer for a raw host weight pointer (e.g. F32 norm fields parsed from
+// a Tensor).  Uses the static-weight upload when present, otherwise the chain
+// constant cache.
+void * device_host_ptr (const void * host, size_t bytes) ;
+
 
 void ensure_moe_scratch () ;
 
@@ -672,7 +677,7 @@ struct QsaTokenBoundary {
 
 void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
                                   int idx_dim, int idx_heads, QsaDeviceState & qd,
-                                  int raw_rows = 0) ;
+                                  int raw_rows = 0, const char * pool_name = nullptr) ;
 void qsa_token_boundary_request (std::vector<GpuDownload> & reqs, QsaTokenBoundary & b) ;
 void qsa_token_boundary_finish (int position, const QsaTokenBoundary & b) ;
 
@@ -826,6 +831,15 @@ std::vector<int> generate_greedy_mtp (const std::vector<int> & prompt_ids,
                         std::vector<std::vector<float>> * out_residuals,
                         bool update_mode_a_pool = false,
                         const std::vector<int> * expected_drafts = nullptr) ;
+
+    // Row-batch / 2D tensor entry reserved for tree MTP verification.  The
+    // existing 1D chain is a special case (rows=m, cols=1, parent=i-1).
+    void mtp_verify_run_batch(const struct MtpVerifyBatchDesc & batch, int pos0,
+                              std::vector<int> & out_ids,
+                              std::vector<float> * out_last_logits,
+                              std::vector<std::vector<float>> * out_residuals,
+                              bool update_mode_a_pool = false,
+                              const std::vector<int> * expected_drafts = nullptr) ;
 
     void mtp_verify_mode_a_commit(int m) ;
     void mtp_verify_mode_a_prepare(int m) ;

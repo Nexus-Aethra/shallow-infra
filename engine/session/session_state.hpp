@@ -91,6 +91,8 @@ struct MtpLayout {
     int first_block = 0;
     AttentionSpec attn;    // draft block attention geometry (model default)
     size_t kv_page_bytes = 0;
+    int kv_max_logical_pages = 0;
+    int kv_active_pages = 0;
     int indexer_raw_tail_cells = 0;
     size_t indexer_raw_tail_bytes = 0;
     int indexer_pool_capacity = 0;

@@ -156,6 +156,17 @@ bool gpu_prefill_hc_prepare_batch_f32(GpuHandle * h, const float * li,
         1.0f / static_cast<float>(hc), has_down_inject ? 1 : 0));
 }
 
+bool gpu_prefill_hc_combine_norm_batch_f32(
+    GpuHandle * h, float * res, const float * block, const float * inject,
+    const float * norm_w, float * xn, int m, int hc, int hidden, float eps) {
+    if (!h || !res || !block || !inject || !norm_w || !xn || m <= 0 || hc <= 0 ||
+        hidden <= 0)
+        return false;
+    return ok(si_hip_gfx906_prefill_hc_combine_norm_batch_f32(
+        gpu_compute_stream(h), res, block, inject, norm_w, xn, m, hc, hidden,
+        eps));
+}
+
 bool gpu_prefill_hc_mix_batch_f32(GpuHandle * h, const float * xn,
                                   const float * gate, float * mixed,
                                   int m, int hc, int hidden) {

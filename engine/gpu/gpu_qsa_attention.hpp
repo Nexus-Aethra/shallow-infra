@@ -40,6 +40,16 @@ struct QsaQkPreprocessArgs {
     int rope_dim = 0;
     float rope_base = 0.0f;
     float eps = 1e-6f;
+    // Reserved row-batch/tree metadata (tree MTP).  When non-null the kernel
+    // must use per-row positions/parents/visibility mask instead of the
+    // implicit chain pos0 + row; wrappers reject these until wired to a
+    // tree-aware backend kernel so a caller cannot get silent chain results.
+    const int32_t * pos_dev = nullptr;    // [M] absolute positions
+    const int32_t * parent_dev = nullptr; // [M] parent row (-1 root)
+    const uint32_t * tree_mask = nullptr; // optional [M][tree_mask_stride]
+    int tree_mask_stride = 0;
+    int grid_rows = 0;
+    int grid_cols = 0;
 };
 int gpu_qsa_qk_preprocess(GpuHandle * h, const QsaQkPreprocessArgs & a);
 // K-only RMSNorm + partial RoPE (same numerics as the k branch of
@@ -68,6 +78,11 @@ struct QsaKvAppendArgs {
     int page_stride_elems = 0;
     int32_t * err_dev = nullptr;  // optional device int32
     int kv_elem_bytes = 4;         // 4 = f32 KV pool, 2 = f16 KV pool
+    // Reserved tree/row-batch metadata (see QsaQkPreprocessArgs).
+    const int32_t * pos_dev = nullptr;
+    const int32_t * parent_dev = nullptr;
+    int grid_rows = 0;
+    int grid_cols = 0;
 };
 int gpu_qsa_kv_append(GpuHandle * h, const QsaKvAppendArgs & a);
 
@@ -106,6 +121,13 @@ struct QsaAttentionArgs {
     int kv_elem_bytes = 4;        // 4 = f32 KV pool, 2 = f16 KV pool
     void * part_scratch = nullptr; // per-layer split-K scratch (multi-instance safe)
     size_t part_scratch_bytes = 0;
+    // Reserved row-batch/tree metadata (see QsaQkPreprocessArgs).
+    const int32_t * pos_dev = nullptr;
+    const int32_t * parent_dev = nullptr;
+    const uint32_t * tree_mask = nullptr;
+    int tree_mask_stride = 0;
+    int grid_rows = 0;
+    int grid_cols = 0;
 };
 int gpu_qsa_attention(GpuHandle * h, const QsaAttentionArgs & a);
 
