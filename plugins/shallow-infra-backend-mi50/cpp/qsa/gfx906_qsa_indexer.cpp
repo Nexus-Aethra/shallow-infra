@@ -229,6 +229,44 @@ __global__ void idx_score_m1_loop_kernel(const float * __restrict__ q,
     }
 }
 
+// Small-M (verify batches, M=2..15) score kernel with a fixed grid derived
+// from pool capacity.  Each block owns 4 warps and grid-strides over pools;
+// blockIdx.y selects the query row.  Per-pool arithmetic and reduction order
+// match idx_score_kernel, but the launch grid is independent of pos0 so a
+// captured graph can replay across positions with patched pos0.
+__global__ void idx_score_mn_loop_kernel(const float * __restrict__ q,
+                                         const float * __restrict__ pools,
+                                         float * __restrict__ scores,
+                                         int64_t * __restrict__ stats,
+                                         int pos0, int n_heads, int idx_dim,
+                                         int kpool, int n_pool_stride,
+                                         float scale) {
+    const int m = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x) & (kWarp - 1);
+    const int wid = static_cast<int>(threadIdx.x) / kWarp;
+    const int nwarps = static_cast<int>(blockDim.x) / kWarp;
+    const int n_pool = (pos0 + m + 1) / kpool;
+    const float * qm = q + static_cast<size_t>(m) * n_heads * idx_dim;
+    for (int p = static_cast<int>(blockIdx.x) * nwarps + wid; p < n_pool;
+         p += static_cast<int>(gridDim.x) * nwarps) {
+        const float * pk = pools + static_cast<size_t>(p) * idx_dim;
+        float score = 0.0f;
+        for (int h = 0; h < n_heads; ++h) {
+            const float * qh = qm + static_cast<size_t>(h) * idx_dim;
+            float dot = 0.0f;
+            for (int d = lane; d < idx_dim; d += kWarp) dot += qh[d] * pk[d];
+            dot = wave_sum(dot);
+            if (lane == 0) score += fmaxf(dot, 0.0f);
+        }
+        if (lane == 0) {
+            scores[static_cast<size_t>(m) * n_pool_stride + p] = score * scale;
+            if (stats) {
+                atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]), 1ULL);
+            }
+        }
+    }
+}
+
 // Exclusive prefix of one warp's `v`; returns per-lane exclusive value.
 __device__ __forceinline__ int warp_exclusive_prefix(int v, int lane) {
     int inc = v;
@@ -768,6 +806,17 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
         if (score_blocks > 512) score_blocks = 512;
         si_hip_gfx906_graph_annotate_next_arg(10, 4, "pos0");
         idx_score_m1_loop_kernel<<<score_blocks, kBlock, 0, s>>>(
+            q, pools, scores_out, stats_dev, pos0, n_heads, idx_dim, kpool,
+            n_pool_stride, scale);
+    } else if (M < 16) {
+        // Verify-batch small M: same capacity-fixed grid trick as M=1 so
+        // sparse long-context verify graphs replay with patched pos0.
+        int score_blocks = (n_pool_stride + 3) / 4;
+        if (score_blocks < 1) score_blocks = 1;
+        if (score_blocks > 512) score_blocks = 512;
+        si_hip_gfx906_graph_annotate_next_arg(10, 4, "pos0");
+        dim3 score_grid(score_blocks, M);
+        idx_score_mn_loop_kernel<<<score_grid, kBlock, 0, s>>>(
             q, pools, scores_out, stats_dev, pos0, n_heads, idx_dim, kpool,
             n_pool_stride, scale);
     } else if (use_tiled_score) {

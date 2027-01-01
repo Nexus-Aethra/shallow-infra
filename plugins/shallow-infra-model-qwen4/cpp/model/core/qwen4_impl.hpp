@@ -355,6 +355,10 @@ bool qsa_dump_on () const ;
     double prefill_total_ms = 0.0;
     uint64_t prefill_batch_tokens = 0;
     uint64_t prefill_batch_chunks = 0;
+    // Internal: when set, prefill_batch_run appends per-token final trunk
+    // residuals to trunk_res_hist so MTP draft seeding can consume a batched
+    // prefill result instead of a token-by-token forward loop.
+    bool prefill_capture_residuals = false;
 
     // Chunk-staged prefill Mode A pool alignment.  During prompt prefill the
     // canonical per-token path and the batched chunk path advance the expert

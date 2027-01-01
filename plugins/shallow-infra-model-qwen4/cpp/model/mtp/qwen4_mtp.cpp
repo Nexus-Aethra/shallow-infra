@@ -492,12 +492,27 @@ static std::string mtp_gpu_mode() {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         };
 
-        for (int id : prompt_ids) {
-            const double a = now_ms();
-            forward(id);
-            tgt_ms += now_ms() - a;
-            ++tgt_fwd;
+        // Prefill the prompt.  Long prompts use the batched prefill path (with
+        // per-token trunk residual capture for MTP draft seeding); the tail
+        // token(s) still go through canonical forward() to produce logits.
+        const double prefill_t0 = now_ms();
+        int prefill_done = 0;
+        if (prompt_ids.size() >= 64) {
+            const bool prev_capture = prefill_capture_residuals;
+            prefill_capture_residuals = true;
+            try {
+                prefill_done = prefill_batch_run(
+                    prompt_ids, static_cast<int>(prompt_ids.size()));
+            } catch (...) {
+                prefill_capture_residuals = prev_capture;
+                throw;
+            }
+            prefill_capture_residuals = prev_capture;
         }
+        for (int i = prefill_done; i < static_cast<int>(prompt_ids.size()); ++i)
+            forward(prompt_ids[(size_t)i]);
+        tgt_ms += now_ms() - prefill_t0;
+        tgt_fwd += static_cast<uint64_t>(prompt_ids.size());
 
         const int eos = tok.eos_id();
         int pending_y0 = -1;
@@ -546,7 +561,15 @@ static std::string mtp_gpu_mode() {
                 return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "legacy") == 0 ||
                          std::strcmp(v, "off") == 0);
             }();
-            if (verify_batch_on && mtp_verify_batch_supported()) {
+            static const bool force_batch = [] {
+                const char * v = std::getenv("SI_MTP_VERIFY_BATCH_FORCE");
+                return v && v[0] && std::strcmp(v, "0") != 0;
+            }();
+            // Sparse QSA pool selection is discontinuous as well: only allow
+            // the batched M>1 verify when the QSA prefix is dense (or forced).
+            const bool dense_verify = pos + D + 1 <= cfg.indexer_top_k;
+            if (verify_batch_on && (dense_verify || force_batch) &&
+                mtp_verify_batch_supported()) {
                 std::vector<int> feed;
                 feed.reserve((size_t)D + 1);
                 feed.push_back(y0);
@@ -622,51 +645,70 @@ static std::string mtp_gpu_mode() {
             }
 
             mtp_verify_mode_a_flush_pending();
-            // Transactional target verification.  Each candidate feed owns a
-            // W4 SessionManager/PageManager tentative transaction: a matching
-            // draft commits its KV page/device-state writes, while the first
-            // mismatch rolls that feed back and restores the host target
-            // snapshot.  Accepted prefix pages therefore stay canonical and a
-            // rejected tail leaves no dirty/COW page behind.
-            std::vector<int> outs;
-            outs.reserve((size_t)D);
-            int feed_tok = y0;
             int a = 0;
-            for (int j = 1; j <= D; ++j) {
-                TargetTxn txn = begin_target_txn();
+            if (dense_verify && !force_batch) {
+                // Dense short-context path: retain the transactional candidate
+                // verify semantics (tentative COW begin/commit/rollback).
+                std::vector<int> outs;
+                outs.reserve((size_t)D);
+                int feed_tok = y0;
+                for (int j = 1; j <= D; ++j) {
+                    TargetTxn txn = begin_target_txn();
 
-                const double t0 = now_ms();
-                const std::vector<float> & lg = forward(feed_tok);
-                ++tgt_fwd;
-                tgt_ms += now_ms() - t0;
-                const int out_id = argmax_vec(lg);
-                outs.push_back(out_id);
-                const bool match = out_id == drafts[(size_t)(j - 1)];
+                    const double t0 = now_ms();
+                    const std::vector<float> & lg = forward(feed_tok);
+                    ++tgt_fwd;
+                    tgt_ms += now_ms() - t0;
+                    const int out_id = argmax_vec(lg);
+                    outs.push_back(out_id);
+                    const bool match = out_id == drafts[(size_t)(j - 1)];
 
-                if (match) {
-                    ++a;
-                    commit_target_txn(txn);
-                } else {
-                    rollback_target_txn(txn);
-                    break;
+                    if (match) {
+                        ++a;
+                        commit_target_txn(txn);
+                    } else {
+                        rollback_target_txn(txn);
+                        break;
+                    }
+                    if (j < D) feed_tok = drafts[(size_t)(j - 1)];
                 }
-                if (j < D) feed_tok = drafts[(size_t)(j - 1)];
+                const int pending = (a == 0) ? y0 : argmax_vec(logits);
+                {
+                    const double t = now_ms();
+                    forward(pending);
+                    ++tgt_fwd;
+                    tgt_ms += now_ms() - t;
+                }
+            } else {
+                // Exact sequential verification without rollback.  Process each
+                // accepted token with the canonical single-token forward path
+                // and compare the resulting prediction with the next draft; on
+                // the first mismatch stop *before* processing the rejected
+                // draft token.  Every processed token is authoritative and is
+                // never undone, so discontinuous state (Mode A expert pool,
+                // sparse QSA selections, GDN/KV state, residuals) evolves
+                // exactly as in the non-MTP greedy path.
+                for (int j = 0; j <= D; ++j) {
+                    const int feed_tok = (j == 0) ? y0 : drafts[(size_t)(j - 1)];
+                    const double t0 = now_ms();
+                    const std::vector<float> & lg = forward(feed_tok);
+                    ++tgt_fwd;
+                    tgt_ms += now_ms() - t0;
+                    const int out_id = argmax_vec(lg);
+                    if (j < D) {
+                        if (out_id != drafts[(size_t)j]) {
+                            a = j;
+                            break;
+                        }
+                        a = j + 1;
+                    } else {
+                        a = D;
+                    }
+                }
             }
 
             proposed += (uint64_t)D;
             accepted += (uint64_t)a;
-
-            // On rejection logits were restored to the pre-feed boundary, so
-            // pending is the rejected candidate/feed token and is processed
-            // authoritatively outside the tentative transaction.  On full
-            // acceptance pending is the next token after the verified block.
-            const int pending = (a == 0) ? y0 : argmax_vec(logits);
-            {
-                const double t = now_ms();
-                forward(pending);
-                ++tgt_fwd;
-                tgt_ms += now_ms() - t;
-            }
 
             out.push_back(y0);
             for (int j = 1; j <= a; ++j) out.push_back(drafts[(size_t)(j - 1)]);
