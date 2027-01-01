@@ -7,10 +7,11 @@ namespace si {
 
 void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int cap_cells, int cap_pools,
                                   int idx_dim, int idx_heads, QsaDeviceState & qd,
-                                  int raw_rows) {
+                                  int raw_rows, const char * pool_name) {
         if (qd.ready) return;
         const auto alloc = [&](size_t bytes) -> void * {
-            void * p = gpu_alloc(gpu, bytes);
+            void * p = pool_name ? gpu_alloc_named(gpu, pool_name, bytes)
+                                 : gpu_alloc(gpu, bytes);
             if (!p) throw std::runtime_error("W5 QSA scratch allocation failed");
             return p;
         };

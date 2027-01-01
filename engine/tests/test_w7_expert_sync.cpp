@@ -324,8 +324,9 @@ ExpertCacheConfig asyncCfg(int slots = 4) {
     return c;
 }
 
-// Demand miss issues all three matrix copies async: no host sync in
-// issue/plan, compute stream gets 3 waits per slot, endStep finalizes.
+// Demand miss issues all three matrix copies async and coalesces them behind
+// one shared copy-marker event per slot: no host sync in issue/plan, compute
+// stream gets 1 wait per slot, endStep finalizes.
 void test_async_demand_nonblocking_and_finalize() {
     auto be = std::make_shared<EventCountingBackend>();
     ExpertCache cache(asyncCfg(4), be);
@@ -336,23 +337,23 @@ void test_async_demand_nonblocking_and_finalize() {
     W4_CHECK_EQ(p.demand_loads, size_t(2));
     W4_CHECK_EQ(p.demand_hits, size_t(0));
     W4_CHECK_EQ(be->syncCalls(), uint64_t(0));
-    W4_CHECK_EQ(be->waitComputeCalls(), uint64_t(6)); // 2 slots x 3 matrices
+    W4_CHECK_EQ(be->waitComputeCalls(), uint64_t(2)); // 2 slots x 1 shared marker
 
     auto g = cache.globalStats();
     W4_CHECK_EQ(g.demand_async_loads, uint64_t(2));
-    W4_CHECK_EQ(g.demand_async_wait_events, uint64_t(6));
+    W4_CHECK_EQ(g.demand_async_wait_events, uint64_t(2));
     W4_CHECK_EQ(g.demand_async_finalized, uint64_t(0));
     W4_CHECK_EQ(g.demand_miss_wait_slots, uint64_t(0));
     W4_CHECK(cache.slotState(0, p.current_slots[0]) == ExpertSlotState::Loading);
     W4_CHECK(cache.slotState(0, p.current_slots[1]) == ExpertSlotState::Loading);
     const size_t live_before = be->liveEvents();
-    W4_CHECK(live_before >= 11); // 5 persistent map events + 6 matrix events
+    W4_CHECK(live_before >= 7); // 5 persistent map events + 2 shared markers
 
     cache.endStep();
     g = cache.globalStats();
     W4_CHECK_EQ(g.demand_async_finalized, uint64_t(2));
     W4_CHECK_EQ(g.demand_miss_wait_slots, uint64_t(0)); // mock events ready
-    W4_CHECK_EQ(be->liveEvents(), live_before - 6);
+    W4_CHECK_EQ(be->liveEvents(), live_before - 2);
     W4_CHECK(cache.slotState(0, p.current_slots[0]) == ExpertSlotState::Ready);
     W4_CHECK(cache.slotState(0, p.current_slots[1]) == ExpertSlotState::Ready);
     // Idempotent: endStep again finalizes nothing.
@@ -383,7 +384,7 @@ void test_async_demand_loading_prefetch_consumed() {
     W4_CHECK_EQ(pa.demand_loads, size_t(2));
     W4_CHECK(pa.prefetch_loads >= 2);
     W4_CHECK_EQ(be->syncCalls(), uint64_t(0));
-    W4_CHECK_EQ(be->waitComputeCalls(), uint64_t(12)); // 4 loading slots x3
+    W4_CHECK_EQ(be->waitComputeCalls(), uint64_t(4)); // 4 loading slots x1 marker
 
     // Same layer, next step: experts 1,2 are still Loading prefetch slots.
     std::vector<uint16_t> cur_b = {1, 2};
@@ -392,14 +393,14 @@ void test_async_demand_loading_prefetch_consumed() {
     W4_CHECK_EQ(pb.prefetch_hits, size_t(2));
     W4_CHECK_EQ(be->syncCalls(), uint64_t(0));
     // waitForCompute re-arms every Loading slot each plan (idempotent stream
-    // waits): 12 more backend calls; the stats counter dedups per slot.
-    W4_CHECK_EQ(be->waitComputeCalls(), uint64_t(24));
+    // waits): 4 more backend calls; the stats counter dedups per slot.
+    W4_CHECK_EQ(be->waitComputeCalls(), uint64_t(8));
 
     cache.endStep();
     auto g = cache.globalStats();
     W4_CHECK_EQ(g.demand_async_loads, uint64_t(2));   // only miss issues
     W4_CHECK_EQ(g.demand_async_finalized, uint64_t(4));
-    W4_CHECK_EQ(g.demand_async_wait_events, uint64_t(12));
+    W4_CHECK_EQ(g.demand_async_wait_events, uint64_t(4));
     W4_CHECK_EQ(g.demand_hits, uint64_t(2));
     W4_CHECK_EQ(g.prefetch_hits, uint64_t(2));
     for (int s : pb.current_slots)
@@ -504,12 +505,12 @@ void test_legacy_demand_still_syncs_by_default() {
     std::vector<uint16_t> cur = {1};
     LayerExpertPlan p = cache.planLayer(0, cur, nullptr);
     W4_CHECK_EQ(p.demand_loads, size_t(1));
-    W4_CHECK_EQ(be->syncCalls(), uint64_t(3)); // gate/up/down drained inline
+    W4_CHECK_EQ(be->syncCalls(), uint64_t(1)); // shared copy marker drained inline
     auto lg = cache.globalStats();
     W4_CHECK_EQ(lg.demand_async_loads, uint64_t(0));
     // D async/v1 milestone: legacy blocking path counted, batch drain inert.
     W4_CHECK_EQ(lg.demand_blocking_loads, uint64_t(1));
-    W4_CHECK_EQ(lg.demand_blocking_syncs, uint64_t(3));
+    W4_CHECK_EQ(lg.demand_blocking_syncs, uint64_t(1));
     W4_CHECK_EQ(lg.demand_steady_blocking, uint64_t(0)); // no forward wrap in unit harness
     W4_CHECK_EQ(lg.batch_poll_calls, uint64_t(0));        // flag-off early return
     W4_CHECK_EQ(lg.demand_async_finalized, uint64_t(0));

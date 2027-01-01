@@ -59,6 +59,10 @@ inline const char * pleHistory() { return "w4_ple"; }
 // MTP block private indexer cache / hidden-next + residual history.
 inline const char * mtpIndexer() { return "w4_indexer_mtp"; }
 inline const char * mtpState() { return "w4_mtp_state"; }
+// MTP private scratch arena (fast draft buffers, verify batch scratch, QSA
+// device temporaries).  Kept out of the generic compatibility arena so the
+// draft's persistent footprint is planned and accounted with its own lease.
+inline const char * mtpScratch() { return "w4_mtp_scratch"; }
 
 } // namespace vram_pool
 } // namespace si

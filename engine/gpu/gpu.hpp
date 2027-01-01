@@ -52,6 +52,10 @@ bool gpu_copy_sync(GpuHandle * h);         // host blocks until copy stream drai
 // Device memory
 // ---------------------------------------------------------------------------
 void * gpu_alloc(GpuHandle * h, size_t nbytes);      // persistent device buffer (accounted)
+// Lease a buffer from a named formal pool (e.g. w4_mtp_scratch).  Fails with
+// nullptr when the named pool exists but cannot satisfy the request; falls
+// back to gpu_alloc only when no VramManager/named pool is present (tests).
+void * gpu_alloc_named(GpuHandle * h, const char * pool_name, size_t nbytes);
 void gpu_free(GpuHandle * h, void * dev, size_t nbytes);
 void * gpu_upload(GpuHandle * h, const void * host, size_t nbytes); // sync H2D into a new buffer
 bool gpu_h2d_sync(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes);
@@ -72,6 +76,20 @@ uint64_t gpu_h2d_async_on(GpuHandle * h, void * dst_dev, const void * src_host, 
 // (caller unregisters), 1 = already registered (do NOT unregister), <0 = failure.
 int gpu_host_register(void * host_ptr, size_t bytes);
 bool gpu_host_unregister(void * host_ptr);
+// Mapped pinned host memory addressable directly from device kernels (zero-copy
+// streaming for tiny control/activation buffers).  Both host and device
+// pointers are returned; free with gpu_host_free_mapped.
+int gpu_host_alloc_mapped(void ** host_ptr, void ** dev_ptr, size_t nbytes);
+bool gpu_host_free_mapped(void * host_ptr);
+// Async H2D copy without recording an event (caller records one marker for a
+// group of copies on the same stream).
+bool gpu_h2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_host,
+                       size_t nbytes, void * stream);
+// Async D2D copy without recording an event (caller records one copy marker).
+bool gpu_d2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_dev,
+                       size_t nbytes);
+// Record a completion marker on the copy stream.
+uint64_t gpu_copy_marker(GpuHandle * h);
 // Batch H2D: issue count (1..8) independent host->device copies concurrently on
 // the backend's dedicated copy-worker streams.  Each host source copy is a
 // driver-blocking pageable staging copy; running the tensors of one expert
@@ -132,6 +150,48 @@ void gpu_workspace_destroy(GpuWorkspace * ws);
 //   Returns false on validation or launch failure; NEVER synchronizes.
 bool gpu_matmul(GpuHandle * h, const void * w_dev, int w_type, int rows, int cols,
                 int m, const float * x_dev, float * y_dev);
+
+// 2D row-batch tensor view reserved for future tree-MTP verification:
+//   x is [m][cols] with row stride x_row_stride floats (0 => cols),
+//   y is [m][rows] with row stride y_row_stride floats (0 => rows).
+// Row metadata (token id, absolute position, parent row, depth, 2D grid
+// coordinates) and an optional [m][mask_stride] tree attention mask describe
+// non-chain candidate trees.  Operators must treat rows independently and must
+// not assume contiguous positions or a 1D chain; this wrapper currently
+// dispatches strided Q8/Q6K small-M kernels when available and otherwise
+// falls back to per-row gpu_matmul (still async, no host sync).
+struct GpuBatchRowInfo {
+    int32_t token_id = 0;
+    int32_t pos = 0;
+    int32_t parent = -1;
+    int32_t depth = 0;
+    int32_t grid_row = 0;
+    int32_t grid_col = 0;
+};
+
+struct GpuGemm2DView {
+    const float * x = nullptr;
+    float * y = nullptr;
+    int m = 0;
+    int cols = 0;
+    int out_rows = 0;
+    size_t x_row_stride = 0;  // floats; 0 => cols
+    size_t y_row_stride = 0;  // floats; 0 => out_rows
+    const GpuBatchRowInfo * rows = nullptr;  // optional, length m
+    const uint32_t * attn_mask = nullptr;    // optional [m][mask_stride]
+    int mask_stride = 0;
+    int grid_rows = 0;  // 0 => m (chain/1D)
+    int grid_cols = 1;
+};
+
+bool gpu_matmul_2d(GpuHandle * h, const void * w_dev, int w_type,
+                   const GpuGemm2DView & view);
+
+// True when gpu_matmul(w_type, rows, cols, m) will take the weight-reuse
+// small-M kernel (Q8_0 or Q6_K, m in 2..4) rather than per-token GEMV or the
+// generic tile path.  Callers use this to decide whether batching all rows is
+// profitable (e.g. lm_head early-stop).
+bool gpu_matmul_smallm_batch_supported(int w_type, int rows, int cols, int m);
 
 // ---------------------------------------------------------------------------
 // Grouped MoE expert GEMM over resident slot pools (compute stream, async)

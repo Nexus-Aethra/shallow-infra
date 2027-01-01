@@ -292,12 +292,16 @@ inline bool prefill_shared_expert(GpuHandle * gpu, const Tensor * gate_w,
                                   float * g_tmp, float * u_tmp, float * h_tmp,
                                   float * d_tmp, float * sg_tmp, float * ws,
                                   size_t ws_floats, int hidden, int ff, int m,
-                                  GemmFn && gemm, DevFn && dev) {
+                                  GemmFn && gemm, DevFn && dev,
+                                  bool allow_fused = true) {
     static const bool fused = [] {
         const char * e = std::getenv("SI_PREFILL_SHARED_FUSED");
         return !(e && e[0] == '0');
     }();
-    if (fused) {
+    // The fused shared-expert tile kernels use BM32 token tiles; for small
+    // verify batches (m <= 4) the unfused weight-reuse small-M GEMMs are far
+    // faster than padding 4 rows into a 32-row tile.
+    if (fused && allow_fused) {
         if (gpu_prefill_shared_gate_up_f32(gpu, x, dev(gate_w), dev(up_w),
                                            h_tmp, ws, ws_floats, hidden, ff,
                                            m) &&

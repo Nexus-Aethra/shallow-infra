@@ -45,6 +45,23 @@ bool gpu_moe_router_f32(GpuHandle * h, const float * x,
                         int32_t * topk_ids, float * topk_weights,
                         int top_k, float renorm_floor, bool renorm);
 
+// Router projection only (logits written) so a caller can overlap the
+// subsequent slot-map copy and then run one fused softmax+pool-topk launch.
+bool gpu_moe_router_project_f32(GpuHandle * h, const float * x,
+                                const void * router_weight,
+                                int router_weight_type, int tokens,
+                                int hidden, int n_experts, float * logits);
+
+// Fused router-prob softmax + Mode-A pool-masked top-k (+ renorm).  Writes
+// normalized probs exactly like gpu_moe_router_softmax_topk_f32 and pool ids,
+// weights like gpu_moe_pool_topk_f32; falls back internally when the backend
+// wave kernel is unavailable (n_experts > 256 / SI_FAST_TOPK=0).
+bool gpu_moe_router_pool_topk_f32(GpuHandle * h, const float * logits,
+                                  float * probs, const int32_t * slot_map,
+                                  int32_t * topk_ids, float * topk_weights,
+                                  int tokens, int n_experts, int top_k,
+                                  float renorm_floor, bool renorm);
+
 // shared_gate[t] = sigmoid(dot(gate_inp, x[t])).
 bool gpu_moe_shared_gate_f32(GpuHandle * h, const float * x,
                              const float * gate_inp, float * shared_gate,

@@ -428,6 +428,10 @@ public:
     uint64_t slotContentGeneration(int layer, int slot) const;
     uint64_t slotLeaseId(int layer, int slot, int matrix = 0) const;
     bool vramMode() const { return broker_.vram(); }
+    // Deterministic restart: drain in-flight copies, recycle every expert slot
+    // lease/event and reset Mode A residency/EMA/map state so a new generation
+    // starts from the same cold cache state as a fresh process.
+    void resetForNewGeneration();
     ExpertLayerStats layerStats(int layer) const;
     struct GlobalStats {
         uint64_t demand_hits = 0, demand_loads = 0;
@@ -549,6 +553,11 @@ private:
         int sm_cur_idx = -1;
         std::vector<int32_t> sm_ring_last;
         bool sm_ring_valid = false;  // posix_memalign'd registered H2D staging pages
+        bool sm_ring_failed = false; // arena alloc failed: do not retry every flush
+        // Mapped-host slot_map staging for compute-stream kernel copy uploads.
+        void * map_stage_host = nullptr;
+        void * map_stage_dev = nullptr;
+        uint64_t map_stage_ev = 0;
         size_t map_stage_pin_bytes = 0;
         std::vector<int32_t> map_uploaded[2];
         bool map_uploaded_valid[2] = {false, false};

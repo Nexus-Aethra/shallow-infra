@@ -22,6 +22,7 @@
 #include "moe/gfx906_moe_grouped_abi.h"
 #include "moe/gfx906_moe_grouped_helpers.h"
 #include "moe/gfx906_moe_grouped_v4.h"
+#include "moe/gfx906_moe_grouped_v4q_dispatch.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -264,6 +265,8 @@ __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
     const int32_t * __restrict__ slot_map,
     const int32_t * __restrict__ assign_counts,
     const int32_t * __restrict__ assign_ends,
+    const int32_t * __restrict__ active_experts,
+    const int32_t * __restrict__ active_count,
     const int8_t * __restrict__ q_x,
     const int8_t * __restrict__ q_x_lo,
     const int8_t * __restrict__ q_x_lo2,
@@ -273,8 +276,9 @@ __global__ void __launch_bounds__(kThreads, MB) moe_gu_grouped_v4q_kernel(
     const int32_t * __restrict__ assign_token,
     int n_slots, int n_experts, int hidden, int ff,
     size_t stride_gu, size_t rb_gu) {
-    const int expert = static_cast<int>(blockIdx.y);
-    if (expert < 0 || expert >= n_experts) return;
+    const int expert = moe_v4q_active_expert(
+        active_experts, active_count, n_experts, static_cast<int>(blockIdx.y));
+    if (expert < 0) return;
     const int count = assign_counts[expert];
     if (count <= 0) return;
     const int end = assign_ends[expert];
@@ -463,6 +467,8 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_grouped_v4q_kernel(
     const int32_t * __restrict__ slot_map,
     const int32_t * __restrict__ assign_counts,
     const int32_t * __restrict__ assign_ends,
+    const int32_t * __restrict__ active_experts,
+    const int32_t * __restrict__ active_count,
     const float * __restrict__ token_weights,
     const int8_t * __restrict__ q_h,
     const int8_t * __restrict__ q_h_lo,
@@ -474,8 +480,9 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_grouped_v4q_kernel(
     const int32_t * __restrict__ assign_token,
     int n_slots, int n_experts, int hidden, int ff,
     size_t stride_d, size_t rb_d) {
-    const int expert = static_cast<int>(blockIdx.y);
-    if (expert < 0 || expert >= n_experts) return;
+    const int expert = moe_v4q_active_expert(
+        active_experts, active_count, n_experts, static_cast<int>(blockIdx.y));
+    if (expert < 0) return;
     const int count = assign_counts[expert];
     if (count <= 0) return;
     const int end = assign_ends[expert];
@@ -662,28 +669,6 @@ __global__ void __launch_bounds__(kThreads, MB) moe_down_grouped_v4q_kernel(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch helpers (default enabled; SI_MOE_V4Q=0 falls back to V4s/V3).
-// ---------------------------------------------------------------------------
-inline int v4q_env_int(const char * name, int def) {
-    const char * e = getenv(name);
-    if (!e || !e[0]) return def;
-    return atoi(e);
-}
-
-inline bool v4q_enabled(const SiGfxMoeGroupedArgs & a) {
-    static const int mode = []() -> int {
-        const char * e = getenv("SI_MOE_V4Q");
-        return (e != nullptr && e[0] == '0') ? 0 : 1;
-    }();
-    if (!mode) return false;
-    if (!a.q_x || !a.q_x_lo || !a.q_x_scale || !a.q_x_sum ||
-        !a.q_h || !a.q_h_lo || !a.q_h_scale || !a.q_h_sum)
-        return false;
-    if ((a.hidden % 512) != 0 || (a.ff % 256) != 0) return false;
-    return true;
-}
-
 }  // namespace siw1_v4q
 #include "moe/gfx906_moe_grouped_v4q_down.h"
 namespace siw1_v4q {
@@ -702,11 +687,15 @@ inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
     const size_t gu_meta = static_cast<size_t>(TGu) * 32 * sizeof(float2);
     const size_t gu_lds = ((gu_qbytes + gu_meta + TGu * sizeof(int)) + 15u) & ~size_t(15u);
     const unsigned gu_gx = static_cast<unsigned>((a.ff + 15) / 16);
-    const dim3 gg(gu_gx, static_cast<unsigned>(a.n_experts));
+    const int active_gy = (a.active_experts && a.active_count)
+                              ? (a.n_experts < n_assign ? a.n_experts : n_assign)
+                              : a.n_experts;
+    const dim3 gg(gu_gx, static_cast<unsigned>(active_gy));
     moe_gu_grouped_v4q_kernel<KindGu, TGu, 2, GStages><<<gg, kThreads, gu_lds, stream>>>(
         static_cast<const uint8_t *>(a.gate_slots),
         static_cast<const uint8_t *>(a.up_slots),
         a.slot_map, a.assign_counts, a.assign_ends,
+        a.active_experts, a.active_count,
         a.q_x, a.q_x_lo, a.q_x_lo + static_cast<size_t>(a.n_tokens) * a.hidden,
         a.q_x_scale, a.q_x_sum,
         static_cast<float *>(a.scratch), a.assign_token,
@@ -733,10 +722,14 @@ inline void launch_v4q_t(hipStream_t stream, const SiGfxMoeGroupedArgs & a,
         launch_v4q_down_fast<KindDown, TDn>(stream, a, rb_d, assign_out);
     } else {
         const unsigned dn_gx = static_cast<unsigned>((a.hidden + 31) / 32);
-        const dim3 dg(dn_gx, static_cast<unsigned>(a.n_experts));
+        const int dn_gy = (a.active_experts && a.active_count)
+                              ? (a.n_experts < n_assign ? a.n_experts : n_assign)
+                              : a.n_experts;
+        const dim3 dg(dn_gx, static_cast<unsigned>(dn_gy));
         moe_down_grouped_v4q_kernel<KindDown, TDn, (TDn == 16 ? 3 : 2), DStages><<<dg, kThreads, dn_lds, stream>>>(
             static_cast<const uint8_t *>(a.down_slots),
-            a.slot_map, a.assign_counts, a.assign_ends, a.token_weights,
+            a.slot_map, a.assign_counts, a.assign_ends,
+            a.active_experts, a.active_count, a.token_weights,
             a.q_h, a.q_h_lo, a.q_h_lo + static_cast<size_t>(n_assign) * a.ff,
             a.q_h_scale, a.q_h_sum,
             a.out, assign_out, a.assign_token,

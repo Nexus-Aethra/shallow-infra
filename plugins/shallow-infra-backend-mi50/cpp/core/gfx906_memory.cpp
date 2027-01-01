@@ -128,6 +128,26 @@ int si_hip_gfx906_mem_host_alloc(void ** out_ptr, size_t bytes, int pinned) {
     return 0;
 }
 
+int si_hip_gfx906_mem_host_alloc_mapped(void ** out_host, void ** out_dev, size_t bytes) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (out_host == nullptr || out_dev == nullptr || bytes == 0) return -1;
+    void * ptr = nullptr;
+    hipError_t err = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
+    if (err != hipSuccess) {
+        (void)hipGetLastError();
+        return hip_rc(err);
+    }
+    void * dev = nullptr;
+    err = hipHostGetDevicePointer(&dev, ptr, 0);
+    if (err != hipSuccess || dev == nullptr) {
+        (void)hipHostFree(ptr);
+        return hip_rc(err != hipSuccess ? err : hipErrorInvalidDevicePointer);
+    }
+    *out_host = ptr;
+    *out_dev = dev;
+    return 0;
+}
+
 int si_hip_gfx906_mem_host_free(void * ptr, size_t /*bytes*/) {
     if (si_hip_gfx906_apply_device() != 0) return -1;
     if (ptr == nullptr) return 0;

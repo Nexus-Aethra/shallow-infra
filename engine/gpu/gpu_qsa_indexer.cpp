@@ -73,6 +73,7 @@ int gpu_qsa_indexer_forward_projected(GpuHandle * h, const QsaIndexerForwardArgs
     if (a.M <= 0 || a.pos0 < 0 || d.n_heads <= 0 || d.head_dim <= 0 || d.kpool <= 0) {
         return QSA_ERR_ARG;
     }
+    if (a.pos_dev || a.parent_dev || a.tree_mask) return QSA_ERR_ARG;
 
     // 1) append raw k + pool completed blocks (cache maintenance always runs).
     QsaIdxAppendArgs ap;

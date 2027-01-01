@@ -1,4 +1,5 @@
 #include "core/qwen4_impl.hpp"
+#include "expert/expert_cache.hpp"
 #include "mtp/qwen4_mtp_gpu.hpp"
 
 namespace si {
@@ -12,7 +13,11 @@ Qwen4Engine::~Qwen4Engine() = default;
 
 const Qwen4Config & Qwen4Engine::config() const { return impl_->cfg; }
 
-void Qwen4Engine::reset() { impl_->reset_state(); }
+void Qwen4Engine::reset() {
+    if (impl_->runtime_ && impl_->runtime_->experts())
+        impl_->runtime_->experts()->resetForNewGeneration();
+    impl_->reset_state();
+}
 
 const std::vector<float> & Qwen4Engine::forward(int token_id) { return impl_->forward(token_id); }
 

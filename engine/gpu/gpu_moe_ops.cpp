@@ -72,18 +72,13 @@ bool gpu_moe_router_softmax_topk_f32(GpuHandle * h, const float * logits,
         n_experts, top_k, renorm_floor, renorm ? 1 : 0));
 }
 
-bool gpu_moe_router_f32(GpuHandle * h, const float * x,
-                        const void * router_weight, int router_weight_type,
-                        int tokens, int hidden, int n_experts,
-                        float * logits, float * probs,
-                        int32_t * topk_ids, float * topk_weights,
-                        int top_k, float renorm_floor, bool renorm) {
-    if (!h || !x || !router_weight || !logits || !probs || !topk_ids ||
-        !topk_weights || tokens <= 0 || hidden <= 0 || n_experts <= 0 ||
-        top_k <= 0 || top_k > n_experts) return false;
-
-    // Batched prefill (tokens > 1) F32 router weights use the dedicated tiled
-    // GEMM; m == 1 decode and non-F32 types keep the canonical gpu_matmul path.
+bool gpu_moe_router_project_f32(GpuHandle * h, const float * x,
+                                const void * router_weight,
+                                int router_weight_type, int tokens,
+                                int hidden, int n_experts, float * logits) {
+    if (!h || !x || !router_weight || !logits || tokens <= 0 || hidden <= 0 ||
+        n_experts <= 0)
+        return false;
     bool projected = false;
     if (tokens > 1 && router_weight_type == 0) {
         const size_t need =
@@ -97,10 +92,49 @@ bool gpu_moe_router_f32(GpuHandle * h, const float * x,
     if (!projected && !gpu_matmul(h, router_weight, router_weight_type, n_experts,
                                   hidden, tokens, x, logits))
         return false;
+    return true;
+}
+
+bool gpu_moe_router_pool_topk_f32(GpuHandle * h, const float * logits,
+                                  float * probs, const int32_t * slot_map,
+                                  int32_t * topk_ids, float * topk_weights,
+                                  int tokens, int n_experts, int top_k,
+                                  float renorm_floor, bool renorm) {
+    if (!h || !logits || !probs || !slot_map || !topk_ids || !topk_weights ||
+        tokens <= 0 || n_experts <= 0 || top_k <= 0 || top_k > n_experts)
+        return false;
+    if (si_hip_gfx906_moe_router_pool_topk_f32(
+            gpu_compute_stream(h), logits, probs, slot_map, topk_ids,
+            topk_weights, tokens, n_experts, top_k, renorm_floor,
+            renorm ? 1 : 0) == 0)
+        return true;
+    // Fallback: two-kernel path (also writes raw top-k then overwrites with
+    // pool-masked selected ids/weights).
+    if (!gpu_moe_router_softmax_topk_f32(h, logits, probs, topk_ids,
+                                         topk_weights, tokens, n_experts, top_k,
+                                         renorm_floor, renorm))
+        return false;
+    return gpu_moe_pool_topk_f32(h, probs, slot_map, topk_ids, topk_weights,
+                                 tokens, n_experts, top_k, renorm_floor, renorm);
+}
+
+bool gpu_moe_router_f32(GpuHandle * h, const float * x,
+                        const void * router_weight, int router_weight_type,
+                        int tokens, int hidden, int n_experts,
+                        float * logits, float * probs,
+                        int32_t * topk_ids, float * topk_weights,
+                        int top_k, float renorm_floor, bool renorm) {
+    if (!h || !probs || !topk_ids || !topk_weights || top_k <= 0 ||
+        top_k > n_experts)
+        return false;
+    if (!gpu_moe_router_project_f32(h, x, router_weight, router_weight_type,
+                                    tokens, hidden, n_experts, logits))
+        return false;
     return gpu_moe_router_softmax_topk_f32(h, logits, probs, topk_ids,
                                            topk_weights, tokens, n_experts, top_k,
                                            renorm_floor, renorm);
 }
+
 
 bool gpu_moe_shared_gate_f32(GpuHandle * h, const float * x,
                              const float * gate_inp, float * shared_gate,

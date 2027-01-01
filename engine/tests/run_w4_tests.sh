@@ -30,11 +30,14 @@ BIN_DIR="$WT_ROOT/build/w4/bin"
 mkdir -p "$WT_ROOT/build/w4" "$BIN_DIR"
 
 if [[ ! -f "$MEM_LIB" ]]; then
-  echo "==> building shallow-infra-memory static library"
-  bash "$WT_ROOT/memory/build_memory.sh"
+  echo "==> building shallow-infra-memory static library (legacy test lane)"
+  SI_MEMORY_BUILD_LEGACY_STATIC=1 bash "$WT_ROOT/memory/build_memory.sh"
 fi
 
-if [[ ! -f "$HELPER" ]] || ! nm -D "$HELPER" 2>/dev/null | grep -q "si_hip_gfx906_memory_backend"; then
+HELPER_SYMS="$WT_ROOT/build/w4/helper_syms.txt"
+if [[ ! -f "$HELPER" ]] ||
+   ! nm -D "$HELPER" 2>/dev/null > "$HELPER_SYMS" ||
+   ! grep -q "si_hip_gfx906_memory_backend" "$HELPER_SYMS"; then
   echo "==> building gfx906 helper library (missing or stale: memory ABI symbol absent)"
   bash "$WT_ROOT/plugins/shallow-infra-backend-mi50/build_hip_gfx906.sh"
 fi
@@ -67,6 +70,7 @@ W4_SRCS=(
   session/vram_plan_builder.cpp
   session/vram_host_backing.cpp
   gpu/gpu_matmul_ops.cpp
+  gpu/gpu_vec.cpp
 )
 
 # test_vram_w4_integration drives the real si::memory::VramManager state

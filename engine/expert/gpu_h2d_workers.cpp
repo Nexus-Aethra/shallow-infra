@@ -14,7 +14,8 @@
 namespace si {
 namespace {
 
-void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
+void gpu_copy_worker_loop(GpuHandle * h, void * stream,
+                          GpuHandle::CopyWorker * w) {
     si_timeline_name_thread("CPU H2D copy worker");
     for (;;) {
         CopyJob job;
@@ -29,14 +30,35 @@ void gpu_copy_worker_loop(GpuHandle * h, void * stream) {
             SiTraceSpan sp("h2d_worker_job", "copy_worker");
             int rc = -1;
             const void * src = job.src;
+            int slab = -1;
             if (job.stage_dst && job.nbytes > 0) {
                 std::memcpy(job.stage_dst, job.src, job.nbytes);
                 src = job.stage_dst;
+            } else if (w && job.nbytes > 0 &&
+                       job.nbytes <= GpuHandle::CopyWorker::kStageBytes &&
+                       w->stage_host[0] && w->stage_host[1]) {
+                const int slot = w->stage_next;
+                if (w->stage_recorded[slot]) {
+                    int q = 0;
+                    while ((q = si_hip_gfx906_event_query(w->stage_ev[slot])) == 0)
+                        std::this_thread::yield();
+                    if (q < 0) {
+                        w->stage_recorded[slot] = false;
+                    }
+                }
+                std::memcpy(w->stage_host[slot], job.src, job.nbytes);
+                src = w->stage_host[slot];
+                slab = slot;
+                w->stage_next ^= 1;
             }
             if (h->copy_fence_ev)
                 rc = si_hip_gfx906_stream_wait_event(stream, h->copy_fence_ev);
             if (rc == 0)
                 rc = si_hip_gfx906_mem_h2d(job.dst, src, job.nbytes, stream);
+            if (rc == 0 && slab >= 0) {
+                rc = si_hip_gfx906_event_record(w->stage_ev[slab], stream);
+                if (rc == 0) w->stage_recorded[slab] = true;
+            }
             if (rc == 0 && job.stage_idx >= 0)
                 rc = si_hip_gfx906_event_record(h->stage_slabs[job.stage_idx].ev, stream);
             if (rc == 0) rc = si_hip_gfx906_event_record(job.ev, stream);
@@ -74,13 +96,38 @@ void ensure_copy_workers(GpuHandle * h) {
         h->copy_fence_ev = nullptr;
         return;
     }
+    h->copy_workers.reserve(8);
     for (int i = 0; i < n; ++i) {
         void * s = nullptr;
         if (si_hip_gfx906_stream_create(&s, 1) != 0 || !s) break;
         GpuHandle::CopyWorker w;
         w.stream = s;
-        w.th = std::thread(gpu_copy_worker_loop, h, s);
+        for (int b = 0; b < 2; ++b) {
+            void * hp = nullptr;
+            void * ev = nullptr;
+            if (si_hip_gfx906_mem_host_alloc(&hp, GpuHandle::CopyWorker::kStageBytes, 1) == 0 &&
+                hp != nullptr &&
+                si_hip_gfx906_event_create(&ev, 0) == 0 && ev != nullptr) {
+                w.stage_host[b] = hp;
+                w.stage_ev[b] = ev;
+            } else {
+                if (ev) (void)si_hip_gfx906_event_destroy(ev);
+                if (hp) (void)si_hip_gfx906_mem_host_free(hp, GpuHandle::CopyWorker::kStageBytes);
+            }
+        }
+        if (!w.stage_host[0] || !w.stage_host[1]) {
+            for (int b = 0; b < 2; ++b) {
+                if (w.stage_ev[b]) (void)si_hip_gfx906_event_destroy(w.stage_ev[b]);
+                if (w.stage_host[b])
+                    (void)si_hip_gfx906_mem_host_free(
+                        w.stage_host[b], GpuHandle::CopyWorker::kStageBytes);
+                w.stage_host[b] = nullptr;
+                w.stage_ev[b] = nullptr;
+            }
+        }
         h->copy_workers.push_back(std::move(w));
+        GpuHandle::CopyWorker * wp = &h->copy_workers.back();
+        wp->th = std::thread(gpu_copy_worker_loop, h, s, wp);
     }
 }
 

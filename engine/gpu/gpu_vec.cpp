@@ -5,6 +5,7 @@
 #include "gemm/gfx906_vec_abi.h"
 #include "gemm/gfx906_hc_abi.h"
 #include "gemm/gfx906_prefill_gemm_opt.h"
+#include "core/gfx906_mtp_fast_abi.h"
 
 namespace si {
 
@@ -67,6 +68,18 @@ bool gpu_argmax_f32(GpuHandle * h, const float * x, int32_t * out_idx,
     if (!h) return false;
     return ok(si_hip_gfx906_vec_argmax_f32(
         gpu_compute_stream(h), x, out_idx, rows, n));
+}
+
+bool gpu_copy_f32(GpuHandle * h, const float * src, float * dst, int n) {
+    if (!h || !src || !dst || n <= 0) return false;
+    return ok(si_hip_gfx906_vec_copy_f32(gpu_compute_stream(h), src, dst, n));
+}
+
+bool gpu_mtp_pack_eh_f32(GpuHandle * h, const float * e_norm,
+                         const float * h_norm, float * eh, int hc, int hidden) {
+    if (!h || !e_norm || !h_norm || !eh || hc <= 0 || hidden <= 0) return false;
+    return ok(si_hip_gfx906_vec_mtp_pack_eh_f32(
+        gpu_compute_stream(h), e_norm, h_norm, eh, hc, hidden));
 }
 
 bool gpu_hc_norm_f32(GpuHandle * h, const float * res, const float * norm_w,
@@ -141,6 +154,17 @@ bool gpu_prefill_hc_prepare_batch_f32(GpuHandle * h, const float * li,
     return ok(si_hip_gfx906_prefill_hc_prepare_batch_f32(
         gpu_compute_stream(h), li, lo, inject, m, low_rank, hc,
         1.0f / static_cast<float>(hc), has_down_inject ? 1 : 0));
+}
+
+bool gpu_prefill_hc_combine_norm_batch_f32(
+    GpuHandle * h, float * res, const float * block, const float * inject,
+    const float * norm_w, float * xn, int m, int hc, int hidden, float eps) {
+    if (!h || !res || !block || !inject || !norm_w || !xn || m <= 0 || hc <= 0 ||
+        hidden <= 0)
+        return false;
+    return ok(si_hip_gfx906_prefill_hc_combine_norm_batch_f32(
+        gpu_compute_stream(h), res, block, inject, norm_w, xn, m, hc, hidden,
+        eps));
 }
 
 bool gpu_prefill_hc_mix_batch_f32(GpuHandle * h, const float * xn,

@@ -54,6 +54,14 @@ int si_hip_gfx906_prefill_hc_combine_batch_f32(
     void * stream, float * res, const float * block, const float * inject,
     int m, int hc, int hidden);
 
+// Fused HC combine + next RMSNorm: updates res += block * 2*sigmoid(inject)
+// and writes xn = rmsnorm(updated res) * norm_w in one launch.  Computes the
+// exact same per-element update and 64-lane reduction order as the separate
+// combine + norm pair (verify fast path).
+int si_hip_gfx906_prefill_hc_combine_norm_batch_f32(
+    void * stream, float * res, const float * block, const float * inject,
+    const float * norm_w, float * xn, int m, int hc, int hidden, float eps);
+
 int si_hip_gfx906_prefill_mean_rows_f32(
     void * stream, const float * src, float * dst, int m, int n);
 

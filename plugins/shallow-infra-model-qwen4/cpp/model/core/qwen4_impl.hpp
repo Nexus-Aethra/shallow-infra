@@ -75,6 +75,7 @@ enum Qwen4ChainSlot : int {
 };
 
 class MtpGpuAdapter;  // qwen4_mtp_gpu.hpp (GPU migration of the MTP draft block)
+struct MtpVerifyScratch;  // qwen4_mtp_verify.cpp (persistent M-token verify batch)
 
 struct Qwen4Engine::Impl {
     struct GdnW {
@@ -199,6 +200,18 @@ struct Qwen4Engine::Impl {
     // Set permanently after an auto-mode init/step failure so later MTP calls
     // stay on the CPU reference instead of retrying a broken adapter.
     bool mtp_gpu_disabled = false;
+
+    // Persistent scratch/state for the small-M target verify batch
+    // (D+1 tokens through the batched GDN/QSA/MoE/HC/PLE path).
+    MtpVerifyScratch * mtp_verify_scratch = nullptr;
+    // Set permanently when a scratch allocation/init failure disables the
+    // batch verify path (falls back to the legacy single-token verify loop).
+    bool mtp_verify_disabled = false;
+    // Deferred Mode A pool updates from the previous verify round: probs are
+    // downloaded into scratch at round end, then applied one layer at a time
+    // while the next verify enqueues GPU work (hides host pool bookkeeping).
+    int pending_mode_a_k = 0;
+    int pending_mode_a_layer = 0;
 
     // Trunk post-layer residual (pre output-HC-head) for every processed token,
     // used to seed the MTP cache and as the boundary h input. Index == position.
@@ -507,6 +520,11 @@ void configure_w4_chain () ;
 
 void * device_tensor (const Tensor & t) ;
 
+// Dev pointer for a raw host weight pointer (e.g. F32 norm fields parsed from
+// a Tensor).  Uses the static-weight upload when present, otherwise the chain
+// constant cache.
+void * device_host_ptr (const void * host, size_t bytes) ;
+
 
 void ensure_moe_scratch () ;
 
@@ -659,7 +677,7 @@ struct QsaTokenBoundary {
 
 void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int cap_pools,
                                   int idx_dim, int idx_heads, QsaDeviceState & qd,
-                                  int raw_rows = 0) ;
+                                  int raw_rows = 0, const char * pool_name = nullptr) ;
 void qsa_token_boundary_request (std::vector<GpuDownload> & reqs, QsaTokenBoundary & b) ;
 void qsa_token_boundary_finish (int position, const QsaTokenBoundary & b) ;
 
@@ -712,14 +730,33 @@ const std::vector<float> & forward (int token_id) ;
     // / GPU copy events are intentionally NOT snapshotted: they are a rebuildable
     // residency layer and are numerically transparent (CPU fallback equals slot
     // GEMV), so rolling back token state must not invalidate slot bookkeeping.
+    //
+    // On the device-activation GPU path the authoritative GDN/PLE/QSA KV state
+    // lives in the device SessionManager + PageManager and is rolled back by
+    // the W4 tentative COW transaction; only host metadata mutated by forward()
+    // is copied here. The CPU/reference path (or dev_act-disabled debug paths)
+    // keeps the full host-state copy.
     struct TargetSnapshot {
+        bool device_path = false;
+        // Full host copies (only populated when device_path == false).
         std::vector<GdnState> gdn;
         std::vector<QsaState> qsa;
         std::vector<float> ple_hist;
-        std::vector<int> history;
+        // Host metadata mutated by forward() (always populated).
+        struct QsaMeta {
+            uint64_t idx_queries = 0;
+            uint64_t idx_selected_cells_total = 0;
+            uint64_t idx_pools_total = 0;
+            uint64_t idx_pools_available_total = 0;
+            uint64_t idx_dense_fast_queries = 0;
+            uint64_t idx_sparse_select_queries = 0;
+            int64_t w2_kv_pos = -1;
+        };
+        std::vector<QsaMeta> qsa_meta;
+        size_t history_len = 0;
+        size_t res_hist_len = 0;
         std::vector<float> logits;
         int pos = 0;
-        std::vector<std::vector<float>> res_hist;
     };
 
 
@@ -727,6 +764,26 @@ TargetSnapshot snapshot_target () const ;
 
 
 void restore_target (const TargetSnapshot & s) ;
+
+    // Transaction around a target forward that may be rolled back (single-token
+    // verify today; the batch verify path will open one transaction for a whole
+    // candidate block). Owns the host metadata snapshot and the optional W4
+    // SessionManager tentative transaction (device buffers + paged KV COW).
+    struct TargetTxn {
+        TargetSnapshot snap;
+        SessionManager * sessions = nullptr;
+        int sid = -1;
+        bool tx_open = false;
+    };
+
+
+TargetTxn begin_target_txn () ;
+
+
+void commit_target_txn (TargetTxn & t) ;
+
+
+void rollback_target_txn (TargetTxn & t) ;
 
 // One MTP draft step, dispatched to the GPU adapter (when enabled/available)
 // or the CPU reference. h_in is the hc_dim-wide hidden fed to nextn.eh_proj:
@@ -737,6 +794,20 @@ const std::vector<float> & mtp_run (int token_id, const std::vector<float> & h_i
 // CPU reference implementation (private host QSA cache + CPU experts).
 const std::vector<float> & mtp_run_cpu (int token_id, const std::vector<float> & h_in) ;
 
+// Fast draft-chain entry points (GPU device-resident path when available).
+void mtp_seed_step (int token_id, const std::vector<float> & h_in) ;
+
+void mtp_advance (int token_id, const std::vector<float> & h_in) ;
+
+int mtp_argmax (int token_id, const std::vector<float> & h_in) ;
+
+bool mtp_fast_step (int token_id, const std::vector<float> & h_in, int kind,
+                    int * out_id) ;
+
+int mtp_fast_seed_batch (int max_n) ;
+
+void mtp_preinit_gpu () ;
+
 // Ensure the private MTP QSA cache holds cells [0,target_len). Truncates the
     // speculative suffix on rollback; replays missing prefix positions using the
     // stored trunk residuals (the graph_mtp "prefill with target h" semantics).
@@ -745,6 +816,45 @@ uint64_t mtp_seed_to (int target_len) ;
 
 std::vector<int> generate_greedy_mtp (const std::vector<int> & prompt_ids,
                                          int max_tokens, int D, MtpStats * st) ;
+
+    // Batch target verification primitive (M = D+1 candidate tokens):
+    // runs one batched forward through the shared GDN/QSA/MoE/HC/PLE kernels,
+    // updating session device state / paged KV under the caller's TargetTxn,
+    // and returns per-row greedy argmax ids. When out_last_logits is non-null
+    // the last row's logits are downloaded; when out_residuals is non-null the
+    // per-row trunk post-layer HC residuals are downloaded.
+    bool mtp_verify_batch_supported() const ;
+
+    void mtp_verify_run(const std::vector<int> & tokens, int pos0,
+                        std::vector<int> & out_ids,
+                        std::vector<float> * out_last_logits,
+                        std::vector<std::vector<float>> * out_residuals,
+                        bool update_mode_a_pool = false,
+                        const std::vector<int> * expected_drafts = nullptr) ;
+
+    // Row-batch / 2D tensor entry reserved for tree MTP verification.  The
+    // existing 1D chain is a special case (rows=m, cols=1, parent=i-1).
+    void mtp_verify_run_batch(const struct MtpVerifyBatchDesc & batch, int pos0,
+                              std::vector<int> & out_ids,
+                              std::vector<float> * out_last_logits,
+                              std::vector<std::vector<float>> * out_residuals,
+                              bool update_mode_a_pool = false,
+                              const std::vector<int> * expected_drafts = nullptr) ;
+
+    void mtp_verify_mode_a_commit(int m) ;
+    void mtp_verify_mode_a_prepare(int m) ;
+    void mtp_verify_mode_a_apply_layer(int il) ;
+    void mtp_verify_mode_a_flush_pending() ;
+
+    void mtp_verify_fetch_outputs(int m, std::vector<float> & last_logits,
+                                  std::vector<std::vector<float>> & residuals,
+                                  bool fetch_logits = true) ;
+
+    void mtp_verify_restore_prefix(const std::vector<int> & tokens, int k, int pos0) ;
+
+    void mtp_verify_alloc_scratch(MtpVerifyScratch & s, int cap_m) ;
+
+    void mtp_verify_release() ;
 
     std::vector<float> cur_;
 

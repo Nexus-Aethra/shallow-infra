@@ -195,8 +195,17 @@ void gpu_destroy(GpuHandle * h) {
             if (w.th.joinable()) w.th.join();
         for (auto & w : h->copy_workers)
             if (w.stream) (void)si_hip_gfx906_stream_sync(w.stream);
-        for (auto & w : h->copy_workers)
+        for (auto & w : h->copy_workers) {
+            for (int b = 0; b < 2; ++b) {
+                if (w.stage_ev[b]) (void)si_hip_gfx906_event_destroy(w.stage_ev[b]);
+                if (w.stage_host[b])
+                    (void)si_hip_gfx906_mem_host_free(
+                        w.stage_host[b], GpuHandle::CopyWorker::kStageBytes);
+                w.stage_ev[b] = nullptr;
+                w.stage_host[b] = nullptr;
+            }
             if (w.stream) (void)si_hip_gfx906_stream_destroy(w.stream);
+        }
         h->copy_workers.clear();
         if (h->copy_fence_ev) {
             (void)si_hip_gfx906_event_destroy(h->copy_fence_ev);
@@ -327,6 +336,22 @@ void * gpu_alloc(GpuHandle * h, size_t nbytes) {
     return dev;
 }
 
+void * gpu_alloc_named(GpuHandle * h, const char * pool_name, size_t nbytes) {
+    if (!h || !pool_name || nbytes == 0) return nullptr;
+    sm::VramManager * vm = gpu_get_vram_manager();
+    if (vm != nullptr && vm->initialized()) {
+        const int idx = vm->find_pool(pool_name);
+        if (idx >= 0) {
+            // The named pool is authoritative when present; an allocation
+            // failure is real pressure and must not silently spill into the
+            // generic compatibility arena.
+            return alloc_lease_purpose(h, nbytes, sm::Purpose::WorkspaceActivations,
+                                       pool_name);
+        }
+    }
+    return gpu_alloc(h, nbytes);
+}
+
 void gpu_free(GpuHandle * h, void * dev, size_t nbytes) {
     if (!h || !dev) return;
     auto it = h->leases.find(dev);
@@ -379,6 +404,17 @@ bool gpu_d2h_sync(GpuHandle * h, void * dst_host, const void * src_dev, size_t n
     if (si_hip_gfx906_stream_sync(h->compute_stream) != 0) return false;
     if (si_hip_gfx906_mem_d2h(dst_host, src_dev, nbytes, nullptr) != 0) return false;
     h->stats.d2h_bytes += nbytes;
+    ++h->stats.copy_ops;
+    return true;
+}
+
+bool gpu_d2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_dev,
+                       size_t nbytes) {
+    if (!h || !dst_dev || !src_dev || nbytes == 0) return false;
+    if (!h->copy_stream)
+        return si_hip_gfx906_mem_d2d(dst_dev, src_dev, nbytes, nullptr) == 0;
+    if (si_hip_gfx906_mem_d2d(dst_dev, src_dev, nbytes, h->copy_stream) != 0)
+        return false;
     ++h->stats.copy_ops;
     return true;
 }
@@ -467,6 +503,29 @@ int gpu_host_register(void * host_ptr, size_t bytes) {
 
 bool gpu_host_unregister(void * host_ptr) {
     return si_hip_gfx906_mem_host_unregister(host_ptr) == 0;
+}
+
+int gpu_host_alloc_mapped(void ** host_ptr, void ** dev_ptr, size_t nbytes) {
+    return si_hip_gfx906_mem_host_alloc_mapped(host_ptr, dev_ptr, nbytes);
+}
+
+bool gpu_host_free_mapped(void * host_ptr) {
+    return si_hip_gfx906_mem_host_free(host_ptr, 0) == 0;
+}
+
+bool gpu_h2d_copy_only(GpuHandle * h, void * dst_dev, const void * src_host,
+                       size_t nbytes, void * stream) {
+    if (!h || !dst_dev || !src_host || nbytes == 0) return false;
+    void * st = stream ? stream : (h->copy_stream ? h->copy_stream : h->compute_stream);
+    if (si_hip_gfx906_mem_h2d(dst_dev, src_host, nbytes, st) != 0) return false;
+    h->stats.h2d_bytes += nbytes;
+    ++h->stats.copy_ops;
+    return true;
+}
+
+uint64_t gpu_copy_marker(GpuHandle * h) {
+    if (!h || !h->copy_stream) return 0;
+    return record_event_on(h, h->copy_stream);
 }
 
 uint64_t gpu_h2d_async_on(GpuHandle * h, void * dst_dev, const void * src_host, size_t nbytes, void * stream) {
@@ -841,7 +900,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             const size_t a4 = align256(n_assign * sizeof(int32_t));
             const size_t e4 = align256(static_cast<size_t>(args.n_experts) *
                                        sizeof(int32_t));
-            const size_t need_sort = a4 * 4 + e4 * 2;
+            const size_t need_sort = a4 * 4 + e4 * 3 + 256u;
             if (need_sort > h->moe_sort_scratch_cap) {
                 if (h->moe_sort_scratch) {
                     if (!gpu_compute_sync(h)) return false;
@@ -861,11 +920,14 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             int32_t * inv = reinterpret_cast<int32_t *>(base + a4 * 3);
             int32_t * cnt = reinterpret_cast<int32_t *>(base + a4 * 4);
             int32_t * off = reinterpret_cast<int32_t *>(base + a4 * 4 + e4);
+            int32_t * active = reinterpret_cast<int32_t *>(base + a4 * 4 + e4 * 2);
+            int32_t * active_count =
+                reinterpret_cast<int32_t *>(base + a4 * 4 + e4 * 3);
             const int32_t * orig_te = args.token_experts;
-            if (si_hip_gfx906_moe_group_sort_on_stream(
+            if (si_hip_gfx906_moe_group_sort_active_on_stream(
                     h->compute_stream, orig_te, args.token_weights,
                     args.n_tokens, args.top_k, args.n_experts,
-                    se, st, sw, inv, cnt, off) != 0)
+                    se, st, sw, inv, cnt, off, active, active_count) != 0)
                 return false;
             a.token_experts = se;
             a.token_weights = sw;
@@ -876,6 +938,8 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
             // `cnt` still holds the per-expert assignment count.
             a.assign_counts = cnt;
             a.assign_ends = off;
+            a.active_experts = active;
+            a.active_count = active_count;
             a.sorted_assign = 1;
         }
     } else {

@@ -41,11 +41,15 @@ namespace si {
             size_t skipped = 0;
             for (const Tensor * tp : model.all_tensors()) {
                 const Tensor & t = *tp;
-                if (t.name.rfind(mtp_prefix, 0) == 0) continue;
-                if (t.name.find("_exps.weight") != std::string::npos) continue;
-                if (!(t.type == GgufType::Q8_0 || t.type == GgufType::Q4_K ||
-                      t.type == GgufType::Q5_K || t.type == GgufType::Q6_K)) continue;
-                if (t.nbytes < 64 * 1024) continue;
+                if (t.nbytes == 0) continue;
+                if (t.name.find("_exps.weight") != std::string::npos ||
+                    t.name.find(".experts.") != std::string::npos) continue;
+                const bool is_mtp = t.name.rfind(mtp_prefix, 0) == 0;
+                if (!is_mtp) {
+                    if (!(t.type == GgufType::Q8_0 || t.type == GgufType::Q4_K ||
+                          t.type == GgufType::Q5_K || t.type == GgufType::Q6_K)) continue;
+                    if (t.nbytes < 64 * 1024) continue;
+                }
                 void * dev = gpu_upload(gpu, t.data, (size_t)t.nbytes);
                 if (!dev) {
                     ++skipped;
@@ -103,6 +107,14 @@ namespace si {
         auto it = gpu_weights.find(t.data);
         if (it != gpu_weights.end()) return it->second;
         if (chain) return chain->constant(t.data, (size_t)t.nbytes);
+        return nullptr;
+    }
+
+    void * Qwen4Engine::Impl::device_host_ptr(const void * host, size_t bytes) {
+        if (!host) return nullptr;
+        auto it = gpu_weights.find(static_cast<const uint8_t *>(host));
+        if (it != gpu_weights.end()) return it->second;
+        if (chain) return chain->constant(host, bytes);
         return nullptr;
     }
 

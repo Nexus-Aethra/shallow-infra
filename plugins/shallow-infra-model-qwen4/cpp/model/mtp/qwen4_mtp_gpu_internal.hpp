@@ -9,6 +9,7 @@
 #include "session/kv_page_store.hpp"
 #include "session/page_manager.hpp"
 #include "session/session_state.hpp"
+#include "session/vram_pool_names.hpp"
 
 #include <fstream>
 #include <memory>
@@ -20,10 +21,10 @@ namespace si {
 
 // Copy/event/stream calls delegate to the runtime's GpuCopyBackend so W4
 // modules share the exact same HIP streams and ordering as the trunk chain.
-// Only alloc/free are redirected to gpu_alloc/gpu_free (compatibility arenas):
-// the runtime VramManager has no w4_kv_L<mtp> / w4_expert_*_L<mtp> named pools
-// for the private draft layer, and routing arbitrary-sized buffers through the
-// Custom-purpose GpuCopyBackend would hit the fixed-slot w4_ple pool.
+// MTP private experts/KV/scratch/dense weights now live in dedicated
+// VramBudgetPlan pools (w4_expert_*_L<mtp>, w4_kv_L<mtp>,
+// w4_mtp_scratch, StaticWeights); this wrapper's alloc/free only cover small
+// miscellaneous compat-arena buffers used by the copy path.
 class MtpGpuCopyBackend : public ICopyBackend {
 public:
     MtpGpuCopyBackend(GpuHandle * gpu, std::shared_ptr<ICopyBackend> inner)
@@ -45,11 +46,33 @@ public:
     uint64_t h2dAsync(void * d, const void * s, size_t n) override {
         return inner_->h2dAsync(d, s, n);
     }
+    uint64_t h2dAsyncOnStream(void * d, const void * s, size_t n,
+                              void * stream) override {
+        return inner_->h2dAsyncOnStream(d, s, n, stream);
+    }
+    bool h2dCopyOnly(void * d, const void * s, size_t n,
+                     void * stream) override {
+        return inner_->h2dCopyOnly(d, s, n, stream);
+    }
+    uint64_t copyMarker() override { return inner_->copyMarker(); }
+    bool mappedHostAlloc(size_t nbytes, void ** host_ptr, void ** dev_ptr) override {
+        return inner_ && inner_->mappedHostAlloc(nbytes, host_ptr, dev_ptr);
+    }
+    void mappedHostFree(void * host_ptr) override {
+        if (inner_) inner_->mappedHostFree(host_ptr);
+    }
+    bool copyMappedToDeviceOnCompute(void * d, const void * s,
+                                     size_t nbytes) override {
+        return inner_ && inner_->copyMappedToDeviceOnCompute(d, s, nbytes);
+    }
     uint64_t d2hAsync(void * d, const void * s, size_t n) override {
         return inner_->d2hAsync(d, s, n);
     }
     uint64_t d2dAsync(void * d, const void * s, size_t n) override {
         return inner_->d2dAsync(d, s, n);
+    }
+    bool d2dCopyOnly(void * d, const void * s, size_t n) override {
+        return inner_->d2dCopyOnly(d, s, n);
     }
     bool h2dAsyncBatch(int count, void * const * dst, const void * const * src,
                        const size_t * bytes, uint64_t * evs) override {
@@ -155,6 +178,83 @@ struct MtpGpuState {
     void * moe_x = nullptr;
     void * moe_out = nullptr;
 
+    // ---- Device-resident draft chain scratch (SI_MTP_GPU_DEV default on) ----
+    bool dev_ready = false;
+    float * host_eh_pin = nullptr;
+    size_t host_eh_floats = 0;
+    bool host_eh_pinned = false;
+    float * dv_eh = nullptr;
+    float * dv_res = nullptr;
+    float * dv_xn = nullptr;
+    float * dv_li = nullptr;
+    float * dv_lo = nullptr;
+    float * dv_gate = nullptr;
+    float * dv_inj = nullptr;
+    float * dv_mixed = nullptr;
+    float * dv_block = nullptr;
+    float * dv_logits = nullptr;
+    float * dv_router_logits = nullptr;
+    float * dv_probs = nullptr;
+    int32_t * dv_ids = nullptr;
+    float * dv_weights = nullptr;
+    float * dv_sh_g = nullptr;
+    float * dv_sh_up = nullptr;
+    float * dv_sh_h = nullptr;
+    float * dv_sh_d = nullptr;
+    float * dv_sh_sg = nullptr;
+
+    // Zero-copy mapped-host staging + device-resident residual chain.
+    float * dv_hnorm_w = nullptr;
+    float * dv_hnorm = nullptr;
+    float * map_e_norm_host = nullptr;
+    float * map_e_norm_dev = nullptr;
+    float * map_eh_host = nullptr;
+    float * map_eh_dev = nullptr;
+    float * map_hnext_host[2] = {nullptr, nullptr};
+    float * map_hnext_dev[2] = {nullptr, nullptr};
+    int32_t * map_tok_host = nullptr;
+    int32_t * map_tok_dev = nullptr;
+    int32_t * map_bt_host = nullptr;
+    int32_t * map_bt_dev = nullptr;
+    int map_bt_cap = 0;
+    bool dev_res_valid = false;
+    int hnext_cur = 0;
+    int hnext_prev = -1;
+    bool hnext_prev_valid = false;
+
+    // Batched MTP prefix seed scratch (cap = kSeedCap tokens per call).
+    static constexpr int kSeedCap = 64;
+    static constexpr size_t kSeedWsFloats = 4ull * 1024 * 1024;
+    float * dv_seed_eh = nullptr;
+    float * dv_seed_res = nullptr;
+    float * dv_seed_xn = nullptr;
+    float * dv_seed_li = nullptr;
+    float * dv_seed_lo = nullptr;
+    float * dv_seed_gate = nullptr;
+    float * dv_seed_inj = nullptr;
+    float * dv_seed_mixed = nullptr;
+    float * dv_seed_k = nullptr;
+    float * dv_seed_v = nullptr;
+    float * dv_seed_ik = nullptr;
+    float * dv_seed_ws = nullptr;
+    float * seed_eh_map_host[2] = {nullptr, nullptr};
+    float * seed_eh_map_dev[2] = {nullptr, nullptr};
+    uint64_t seed_eh_ev[2] = {0, 0};
+    int seed_eh_slot = 0;
+
+    bool init_device_chain(std::string * err);
+    void release_device_chain();
+    // kind: 0 = seed (QSA KV/indexer only), 1 = advance (no head), 2 = argmax.
+    int run_fast_kind(int token_id, const std::vector<float> & h_in, int kind);
+    // Refresh the private MTP PageManager block table into mapped host memory
+    // (device-visible pointer, no copy-stream H2D) and return it.
+    const int32_t * refresh_mtp_block_table();
+    // Batched prefix seed: feed history[start..start+n) (max kSeedCap) in one
+    // stream of batched kernels, returning the count seeded.
+    int fast_seed_batch(const std::vector<int> & history,
+                        const std::vector<std::vector<float>> & h_hist,
+                        int start, int max_n);
+
     // Latest step outputs (used by the A/B comparator).
     std::vector<float> logits;
     std::vector<float> h_next;
@@ -186,6 +286,10 @@ struct MtpGpuState {
 
     const std::vector<float> & run(int token_id, const std::vector<float> & h_in,
                                     bool shadow);
+    bool fastReady() const;
+    void fast_seed(int token_id, const std::vector<float> & h_in);
+    void fast_advance(int token_id, const std::vector<float> & h_in);
+    int fast_argmax(int token_id, const std::vector<float> & h_in);
     std::vector<float> qsa_gpu();
     std::vector<float> moe_gpu(const Qwen4Engine::Impl::W3Route & route);
 

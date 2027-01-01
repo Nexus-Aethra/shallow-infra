@@ -77,6 +77,33 @@ public:
                                       size_t nbytes, void * stream) {
         (void)stream; return h2dAsync(dst_dev, src_host, nbytes);
     }
+    // Mapped pinned host memory usable directly as a device source for a
+    // compute-stream kernel copy (zero-copy staging, no copy-stream DMA).
+    // Return false when the backend has no mapped-host support (mock/CPU).
+    virtual bool mappedHostAlloc(size_t nbytes, void ** host_ptr, void ** dev_ptr) {
+        (void)nbytes; (void)host_ptr; (void)dev_ptr;
+        return false;
+    }
+    virtual void mappedHostFree(void * host_ptr) { (void)host_ptr; }
+    // Copy a small mapped-host staging buffer into device memory on the
+    // compute stream (ordered with subsequent kernels, no event required).
+    virtual bool copyMappedToDeviceOnCompute(void * dst_dev,
+                                             const void * src_host_mapped,
+                                             size_t nbytes) {
+        (void)dst_dev; (void)src_host_mapped; (void)nbytes;
+        return false;
+    }
+    // H2D without an event; caller records one copyMarker() for a batch of
+    // copies issued on the same stream (FIFO completion).
+    virtual bool h2dCopyOnly(void * dst_dev, const void * src_host, size_t nbytes,
+                             void * stream) {
+        const uint64_t ev = h2dAsyncOnStream(dst_dev, src_host, nbytes, stream);
+        if (!ev) return false;
+        eventRelease(ev);
+        return true;
+    }
+    // Completion marker on the copy stream (default: compute marker).
+    virtual uint64_t copyMarker() { return computeMarker(); }
     // Concurrent batch H2D when the backend supports it (default: sequential
     // h2dAsync).  On failure every event created by this call is released and
     // out_events is zeroed (caller must not release partially-filled entries).
@@ -101,6 +128,13 @@ public:
                 return false;
             }
         }
+        return true;
+    }
+    // D2D copy without an event; caller records one copyMarker() for a batch.
+    virtual bool d2dCopyOnly(void * dst_dev, const void * src_dev, size_t nbytes) {
+        const uint64_t ev = d2dAsync(dst_dev, src_dev, nbytes);
+        if (!ev) return false;
+        eventRelease(ev);
         return true;
     }
     virtual uint64_t d2hAsync(void * dst_host, const void * src_dev, size_t nbytes) = 0;

@@ -6,6 +6,7 @@
 #include "session/vram_pool_names.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -24,7 +25,7 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
         const char * e = std::getenv("SI_W5_SM_COMPUTE_RING");
         return !(e && e[0] == '0');
     }();
-    if (sm_ring_enabled && modeAEnabled()) {
+    if (sm_ring_enabled && modeAEnabled() && !p->sm_ring_failed) {
         const size_t raw_bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
         const size_t stride = (raw_bytes + 4095u) & ~static_cast<size_t>(4095u);
         if (stride > 0) {
@@ -47,6 +48,10 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
                 } else {
                     if (dptr) broker_.freeArena(dptr, slab, lease, 0);
                     p->sm_ring_dev = nullptr; p->sm_ring_pin = nullptr;
+                    // The control arena is fixed at init; retrying this large
+                    // per-layer ring allocation on every flush only spams the
+                    // log and adds host latency.  Fall back permanently.
+                    p->sm_ring_failed = true;
                 }
             }
             if (p->sm_ring_dev && p->sm_ring_pin) {
@@ -78,6 +83,47 @@ uint64_t ExpertCache::flushSlotMapAsync(int layer) {
     }
     p->sm_cur_idx = -1;  // legacy double-buffer upload becomes authoritative
     const int target = 1 - p->map_active;
+    // Prefer a compute-stream kernel copy from mapped host staging over the
+    // copy-stream H2D: it is stream-ordered with MoE kernels and never queues
+    // behind bulk expert H2D traffic.  The single staging buffer is reused
+    // only after its previous copy-kernel marker completes (usually already
+    // ready; the copy kernel precedes the window/layer compute in-stream).
+    if (p->map_stage_host && p->map_stage_dev) {
+        if (p->map_stage_ev) {
+            if (!be_->eventReady(p->map_stage_ev) &&
+                !be_->eventSync(p->map_stage_ev)) {
+                (void)be_->computeSync();
+                return 0;
+            }
+            be_->eventRelease(p->map_stage_ev);
+            p->map_stage_ev = 0;
+        }
+        if (p->map_event[target] != 0) {
+            if (!be_->eventReady(p->map_event[target])) {
+                if (!be_->eventSync(p->map_event[target])) {
+                    (void)be_->computeSync();
+                    return 0;
+                }
+                ++p->stats.slotmap_drain_syncs;
+            }
+            be_->eventRelease(p->map_event[target]);
+            p->map_event[target] = 0;
+        }
+        const size_t bytes = static_cast<size_t>(cfg_.num_experts) * sizeof(int32_t);
+        std::memcpy(p->map_stage_host, p->map_host.data(), bytes);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (be_->copyMappedToDeviceOnCompute(p->map_dev[target], p->map_stage_dev, bytes)) {
+            const uint64_t ev = be_->computeMarker();
+            p->map_stage_ev = ev;
+            p->map_uploaded[target] = p->map_host;
+            p->map_uploaded_valid[target] = true;
+            p->map_active = target;
+            p->map_event[target] = 0;
+            ++p->stats.slot_map_uploads;
+            return 0;  // compute-stream ordered; no cross-stream event wait
+        }
+        // Fall through to the legacy copy-stream upload on failure.
+    }
     if (p->map_event[target] != 0) {
         if (!be_->eventReady(p->map_event[target])) {
             be_->eventSync(p->map_event[target]);

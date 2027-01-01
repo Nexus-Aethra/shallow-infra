@@ -63,6 +63,31 @@ SI_MODEL_QWEN4_API int si_model_qwen4_generate(
     int max_tokens, int * out_ids, int out_cap, int * out_n,
     double * elapsed_ms, int * out_seq_len, char * err, size_t err_cap);
 
+// MTP speculative-decoding statistics returned by generate_mtp.
+typedef struct si_model_qwen4_mtp_stats_s {
+  int enabled;
+  int draft_d;
+  int rounds;
+  int drafts_proposed;
+  int drafts_accepted;
+  int mtp_forwards;
+  int target_forwards;
+  int seed_forwards;
+  int gpu_enabled;
+  double acceptance_rate;
+  double mtp_ms;
+  double target_ms;
+} si_model_qwen4_mtp_stats_t;
+
+// Self-contained greedy speculative generation using the MTP draft head
+// (draft_d >= 1).  Resets state, prefills the prompt, emits up to max_tokens
+// target-authoritative greedy ids, and fills optional MTP stats.
+SI_MODEL_QWEN4_API int si_model_qwen4_generate_mtp(
+    si_model_qwen4_handle_t h, const int * prompt_ids, int n_prompt,
+    int max_tokens, int draft_d, int * out_ids, int out_cap, int * out_n,
+    double * elapsed_ms, int * out_seq_len,
+    si_model_qwen4_mtp_stats_t * out_stats, char * err, size_t err_cap);
+
 // JSON object containing expert/qsa/gpu_chain/mtp_gpu stats.  Returns copied
 // byte count (excluding NUL) or <0 with err.
 SI_MODEL_QWEN4_API int si_model_qwen4_stats_json(

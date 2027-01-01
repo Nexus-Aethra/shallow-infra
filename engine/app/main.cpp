@@ -220,6 +220,11 @@ int main(int argc, char ** argv) {
                              &ropts.expert_down_types_by_layer);
         if (ropts.expert_w_type > 0 && ropts.expert_down_w_type == 0)
             ropts.expert_down_w_type = ropts.expert_w_type;
+        if (gpu_spec.mtp.enabled && gpu_spec.mtp.n_blocks > 0) {
+            EngineRuntime::scanMtpExpertQuantTypes(
+                model, gpu_spec.mtp.first_block,
+                &ropts.mtp_expert_gate_type, &ropts.mtp_expert_down_type);
+        }
         ropts.verbose = verbose;
         runtime = std::make_unique<EngineRuntime>();
         std::string runtime_err;
@@ -276,6 +281,9 @@ int main(int argc, char ** argv) {
     }
 
     if (mtp_d > 0) {
+        // One-time MTP private weight/state preload belongs to model init,
+        // outside the first-token generation latency (lazy init remains as fallback).
+        engine.mtp_preinit();
         // Greedy MTP speculative path (target authoritative; private MTP state).
         MtpStats mst;
         std::vector<int> generated;

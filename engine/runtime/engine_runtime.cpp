@@ -83,26 +83,6 @@ std::vector<fs::path> configDirCandidates() {
     return out;
 }
 
-bool isExpertTensorName(const std::string & name) {
-    return name.find("_exps.weight") != std::string::npos ||
-           name.find(".experts.") != std::string::npos;
-}
-
-bool isMtpTensorName(const std::string & name, const ModelSpec * spec) {
-    if (!spec || !spec->mtp.enabled || spec->mtp.n_blocks <= 0) return false;
-    for (int b = 0; b < spec->mtp.n_blocks; ++b) {
-        const int layer = spec->mtp.first_block + b;
-        const std::string prefix = "blk." + std::to_string(layer) + ".";
-        if (name.rfind(prefix, 0) == 0) return true;
-    }
-    return false;
-}
-
-bool isUploadedQuantType(GgufType type) {
-    return type == GgufType::Q8_0 || type == GgufType::Q4_K ||
-           type == GgufType::Q5_K || type == GgufType::Q6_K;
-}
-
 int selectExpertWeightType(const ModelSpec & spec) {
     const int requested = spec.quant.weight_type > 0 ? spec.quant.weight_type : 8;
     const int hidden = spec.hidden;
@@ -209,18 +189,6 @@ std::string EngineRuntime::resolveSpecPath(const std::string & model_dir,
 
 bool EngineRuntime::loadSpecFile(const std::string & path, ModelSpec & out, std::string * err) {
     return load_model_spec_file(path, out, err);
-}
-
-size_t EngineRuntime::scanStaticWeightBytes(const GgufModel & model, const ModelSpec * spec) {
-    size_t total = 0;
-    for (const Tensor * tp : model.all_tensors()) {
-        const Tensor & t = *tp;
-        if (isExpertTensorName(t.name) || isMtpTensorName(t.name, spec)) continue;
-        if (!isUploadedQuantType(t.type)) continue;
-        if (t.nbytes < 64ULL * 1024ULL) continue;
-        total += static_cast<size_t>(t.nbytes);
-    }
-    return total;
 }
 
 void EngineRuntime::scanExpertQuantTypes(const GgufModel & model, int n_layers,
@@ -344,6 +312,15 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                                     : params.expert_w_type;
     params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
     params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
+    params.mtp_expert_gate_type = options_.mtp_expert_gate_type > 0
+                                      ? options_.mtp_expert_gate_type
+                                      : params.expert_w_type;
+    params.mtp_expert_down_type = options_.mtp_expert_down_type > 0
+                                      ? options_.mtp_expert_down_type
+                                      : params.expert_down_w_type;
+    params.mtp_expert_slots = options_.mtp_expert_slots > 0
+                                  ? options_.mtp_expert_slots
+                                  : std::max(1, spec_.moe.n_experts);
 
     std::string plan_err;
     if (!buildVramBudgetPlan(spec_, params, &plan_, &plan_err)) {
@@ -394,6 +371,15 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                                     : params.expert_w_type;
     params.expert_gate_types_by_layer = options_.expert_gate_types_by_layer;
     params.expert_down_types_by_layer = options_.expert_down_types_by_layer;
+    params.mtp_expert_gate_type = options_.mtp_expert_gate_type > 0
+                                      ? options_.mtp_expert_gate_type
+                                      : params.expert_w_type;
+    params.mtp_expert_down_type = options_.mtp_expert_down_type > 0
+                                      ? options_.mtp_expert_down_type
+                                      : params.expert_down_w_type;
+    params.mtp_expert_slots = options_.mtp_expert_slots > 0
+                                  ? options_.mtp_expert_slots
+                                  : std::max(1, spec_.moe.n_experts);
         if (!buildVramBudgetPlan(spec_, params, &plan_, &plan_err)) {
             if (err) *err = "rebuildVramBudgetPlan failed: " + plan_err;
             return false;
@@ -429,10 +415,11 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                                ? static_cast<size_t>(mb) * 1024ULL * 1024ULL
                                : 0;
         } else {
-            // The chain's compatibility arena only holds transient activation
-            // slots (measured < 200 MiB live).  Hoarding half of the remaining
-            // VRAM here starved the expert tier; keep a 512 MiB default with
-            // 2.5x headroom and let SI_W5_COMPAT_WORKSPACE_MB grow it.
+            // The compatibility arena only holds transient activation slots
+            // (measured < 200 MiB live).  MTP private scratch/experts/KV and
+            // dense weights live in dedicated VramBudgetPlan pools now, so keep
+            // the 512 MiB default with 2.5x headroom and let
+            // SI_W5_COMPAT_WORKSPACE_MB grow it.
             compat_bytes = std::min<size_t>(512ULL * 1024ULL * 1024ULL,
                                             room * 5 / 10);
         }

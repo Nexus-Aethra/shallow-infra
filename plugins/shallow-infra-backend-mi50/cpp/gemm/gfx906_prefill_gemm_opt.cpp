@@ -10,6 +10,7 @@
 // __builtin_memcpy (never unaligned pointer casts).  Static LDS = 13 KiB/block.
 
 #include "gemm/gfx906_prefill_gemm_opt.h"
+#include "gemm/gfx906_prefill_f32_smallm.h"
 #include "gemm/gfx906_prefill_gemm_f16.h"
 #include "gemm/gfx906_prefill_gemm_q8s.h"
 #include "gemm/gfx906_prefill_gemm_tile.h"
@@ -674,6 +675,10 @@ int launch_f32_tiled(hipStream_t stream, const float * w, const float * x,
             sp.kps = cols;
         }
     }
+    if (m >= 2 && m <= 4 && (cols & 3) == 0 &&
+        si_hip_gfx906_prefill_f32_smallm_on_stream(
+            stream, w, x, y, ws, rows, cols, m, sp.kps, sp.reff) == 0)
+        return 0;
     static const int bm64_env = [] {
         const char * e = std::getenv("SI_PREFILL_F32_TILE_BM64");
         if (!e || !e[0]) return -1;

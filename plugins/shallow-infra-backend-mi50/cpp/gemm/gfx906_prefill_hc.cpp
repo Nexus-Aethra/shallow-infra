@@ -55,14 +55,32 @@ __global__ void __launch_bounds__(64) prefill_hc_norm_kernel(
         return;
     }
     float sum = 0.0f;
-    for (int i = tid; i < hidden; i += 64) {
+    int i = tid;
+    for (; i + 3 * 64 < hidden; i += 4 * 64) {
+        const float v0 = xr[i];
+        const float v1 = xr[i + 64];
+        const float v2 = xr[i + 128];
+        const float v3 = xr[i + 192];
+        sum += v0 * v0;
+        sum += v1 * v1;
+        sum += v2 * v2;
+        sum += v3 * v3;
+    }
+    for (; i < hidden; i += 64) {
         const float v = xr[i];
         sum += v * v;
     }
     #pragma unroll
     for (int off = 32; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 64);
     const float inv = rsqrtf(sum / static_cast<float>(hidden) + eps);
-    for (int i = tid; i < hidden; i += 64)
+    i = tid;
+    for (; i + 3 * 64 < hidden; i += 4 * 64) {
+        yr[i] = xr[i] * inv * wr[i];
+        yr[i + 64] = xr[i + 64] * inv * wr[i + 64];
+        yr[i + 128] = xr[i + 128] * inv * wr[i + 128];
+        yr[i + 192] = xr[i + 192] * inv * wr[i + 192];
+    }
+    for (; i < hidden; i += 64)
         yr[i] = xr[i] * inv * wr[i];
 }
 // Four rows per block (one independent 64-lane wave per row).  Each wave
@@ -99,14 +117,32 @@ __global__ void __launch_bounds__(256) prefill_hc_norm_4row_kernel(
         return;
     }
     float sum = 0.0f;
-    for (int i = lane; i < hidden; i += 64) {
+    int i = lane;
+    for (; i + 3 * 64 < hidden; i += 4 * 64) {
+        const float v0 = xr[i];
+        const float v1 = xr[i + 64];
+        const float v2 = xr[i + 128];
+        const float v3 = xr[i + 192];
+        sum += v0 * v0;
+        sum += v1 * v1;
+        sum += v2 * v2;
+        sum += v3 * v3;
+    }
+    for (; i < hidden; i += 64) {
         const float v = xr[i];
         sum += v * v;
     }
     #pragma unroll
     for (int off = 32; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 64);
     const float inv = rsqrtf(sum / static_cast<float>(hidden) + eps);
-    for (int i = lane; i < hidden; i += 64)
+    i = lane;
+    for (; i + 3 * 64 < hidden; i += 4 * 64) {
+        yr[i] = xr[i] * inv * wr[i];
+        yr[i + 64] = xr[i + 64] * inv * wr[i + 64];
+        yr[i + 128] = xr[i + 128] * inv * wr[i + 128];
+        yr[i + 192] = xr[i + 192] * inv * wr[i + 192];
+    }
+    for (; i < hidden; i += 64)
         yr[i] = xr[i] * inv * wr[i];
 }
 __global__ void prefill_hc_prepare_kernel(
@@ -239,6 +275,90 @@ __global__ void __launch_bounds__(512) prefill_hc_combine_t512_kernel(
     }
 }
 
+// Fused combine + next-row RMSNorm: exactly the same element update
+// (res += block * 2*sigmoid(inject)) and 64-lane reduction order as
+// prefill_hc_combine_* followed by prefill_hc_norm_*.
+__global__ void __launch_bounds__(64) prefill_hc_combine_norm_kernel(
+    float * __restrict__ res, const float * __restrict__ block,
+    const float * __restrict__ inject, const float * __restrict__ norm_w,
+    float * __restrict__ xn, int m, int hc, int hidden, float eps) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= m * hc) return;
+    const int t = row / hc;
+    const int c = row - t * hc;
+    const float gain =
+        2.0f * w3::sigmoid_stable_f32(inject[static_cast<size_t>(t) * hc + c]);
+    const int lane = static_cast<int>(threadIdx.x);
+    float * rr = res + static_cast<size_t>(row) * hidden;
+    const float * br = block + static_cast<size_t>(t) * hidden;
+    const float * wr = norm_w + static_cast<size_t>(c) * hidden;
+    float * yr = xn + static_cast<size_t>(row) * hidden;
+    if (hidden <= 2048) {
+        float xv[32];
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int i = lane + j * 64;
+            if (i < hidden) {
+                float v = rr[i];
+                v += br[i] * gain;
+                rr[i] = v;
+                xv[j] = v;
+                sum += v * v;
+            } else {
+                xv[j] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int off = 32; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 64);
+        const float inv = rsqrtf(sum / static_cast<float>(hidden) + eps);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int i = lane + j * 64;
+            if (i < hidden) yr[i] = xv[j] * inv * wr[i];
+        }
+        return;
+    }
+    float sum = 0.0f;
+    int i = lane;
+    for (; i + 3 * 64 < hidden; i += 4 * 64) {
+        float v0 = rr[i];
+        v0 += br[i] * gain;
+        rr[i] = v0;
+        sum += v0 * v0;
+        float v1 = rr[i + 64];
+        v1 += br[i + 64] * gain;
+        rr[i + 64] = v1;
+        sum += v1 * v1;
+        float v2 = rr[i + 128];
+        v2 += br[i + 128] * gain;
+        rr[i + 128] = v2;
+        sum += v2 * v2;
+        float v3 = rr[i + 192];
+        v3 += br[i + 192] * gain;
+        rr[i + 192] = v3;
+        sum += v3 * v3;
+    }
+    for (; i < hidden; i += 64) {
+        float v = rr[i];
+        v += br[i] * gain;
+        rr[i] = v;
+        sum += v * v;
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 64);
+    const float inv = rsqrtf(sum / static_cast<float>(hidden) + eps);
+    i = lane;
+    for (; i + 3 * 64 < hidden; i += 4 * 64) {
+        yr[i] = rr[i] * inv * wr[i];
+        yr[i + 64] = rr[i + 64] * inv * wr[i + 64];
+        yr[i + 128] = rr[i + 128] * inv * wr[i + 128];
+        yr[i + 192] = rr[i + 192] * inv * wr[i + 192];
+    }
+    for (; i < hidden; i += 64)
+        yr[i] = rr[i] * inv * wr[i];
+}
+
 // Deterministic per-row running mean used to build a chunk-level router-prob
 // aggregate shared by the canonical and batched prefill paths.  Canonical
 // calls it with m=1, start_count=pos%C; batched calls it with m=chunk rows and
@@ -294,9 +414,17 @@ extern "C" int si_hip_gfx906_prefill_hc_norm_batch_f32(
     if (!stream || !res || !norm_w || !xn || m <= 0 || hc <= 0 || hidden <= 0)
         return -1001;
     const unsigned rows = static_cast<unsigned>(m * hc);
-    prefill_hc_norm_4row_kernel<<<(rows + 3) / 4, 256, 0,
-        reinterpret_cast<hipStream_t>(stream)>>>(
-        res, norm_w, xn, m, hc, hidden, eps);
+    if (hidden > 2048 || rows <= 64) {
+        // One row per CTA spreads small verify batches across more CUs while
+        // preserving the exact 64-lane per-row reduction order.
+        prefill_hc_norm_kernel<<<rows, 64, 0,
+            reinterpret_cast<hipStream_t>(stream)>>>(
+            res, norm_w, xn, m, hc, hidden, eps);
+    } else {
+        prefill_hc_norm_4row_kernel<<<(rows + 3) / 4, 256, 0,
+            reinterpret_cast<hipStream_t>(stream)>>>(
+            res, norm_w, xn, m, hc, hidden, eps);
+    }
     return hipGetLastError() == hipSuccess ? 0 : -1000;
 }
 extern "C" int si_hip_gfx906_prefill_hc_prepare_batch_f32(
@@ -340,6 +468,19 @@ extern "C" int si_hip_gfx906_prefill_hc_combine_batch_f32(
             reinterpret_cast<hipStream_t>(stream)>>>(
             res, block, inject, m, hc, hidden);
     }
+    return hipGetLastError() == hipSuccess ? 0 : -1000;
+}
+extern "C" int si_hip_gfx906_prefill_hc_combine_norm_batch_f32(
+    void * stream, float * res, const float * block, const float * inject,
+    const float * norm_w, float * xn, int m, int hc, int hidden, float eps) {
+    if (si_hip_gfx906_apply_device() != 0) return -1;
+    if (!stream || !res || !block || !inject || !norm_w || !xn || m <= 0 ||
+        hc <= 0 || hidden <= 0)
+        return -1001;
+    const unsigned rows = static_cast<unsigned>(m * hc);
+    prefill_hc_combine_norm_kernel<<<rows, 64, 0,
+        reinterpret_cast<hipStream_t>(stream)>>>(
+        res, block, inject, norm_w, xn, m, hc, hidden, eps);
     return hipGetLastError() == hipSuccess ? 0 : -1000;
 }
 extern "C" int si_hip_gfx906_prefill_prob_mean_update_f32(
