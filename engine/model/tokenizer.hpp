@@ -48,6 +48,47 @@ public:
             merge_rank_.emplace(std::move(key), (int)i);
         }
 
+        // Control / user-defined tokens are matched literally as single tokens
+        // during encode (e.g. <|im_start|>, <think>, </think>), mirroring how
+        // the model's chat template emits them.
+        auto add_special = [&](size_t idx, const std::string & text) {
+            SpecialSeq seq;
+            seq.cps = utf8_to_cps(text);
+            seq.id = (int)idx;
+            if (!seq.cps.empty()) special_seqs_.push_back(std::move(seq));
+        };
+        auto it_type = meta.find("tokenizer.ggml.token_type");
+        const bool have_type =
+            it_type != meta.end() &&
+            (it_type->second.kind == MetaVal::ARR_INT ||
+             it_type->second.kind == MetaVal::ARR_UINT);
+        if (have_type) {
+            const size_t n = std::min(toks.size(),
+                it_type->second.kind == MetaVal::ARR_INT
+                    ? it_type->second.ai.size() : it_type->second.au.size());
+            for (size_t i = 0; i < n; ++i) {
+                const int ty = it_type->second.kind == MetaVal::ARR_INT
+                    ? (int)it_type->second.ai[i] : (int)it_type->second.au[i];
+                // 3 = CONTROL, 4 = USER_DEFINED
+                if (ty == 3 || ty == 4) add_special(i, id_to_text_[i]);
+            }
+        } else {
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const std::string & mapped = toks[i];
+                const bool pipe_special =
+                    mapped.size() >= 4 && mapped[0] == '<' && mapped[1] == '|' &&
+                    mapped.compare(mapped.size() - 2, 2, "|>") == 0;
+                if (pipe_special || id_to_text_[i] == "<think>" ||
+                    id_to_text_[i] == "</think>")
+                    add_special(i, id_to_text_[i]);
+            }
+        }
+        std::stable_sort(special_seqs_.begin(), special_seqs_.end(),
+            [](const SpecialSeq & a, const SpecialSeq & b) {
+                if (a.cps.size() != b.cps.size()) return a.cps.size() > b.cps.size();
+                return a.id < b.id;
+            });
+
         auto it_eos = meta.find("tokenizer.ggml.eos_token_id");
         eos_id_ = it_eos == meta.end() ? 248046 : (int)it_eos->second.as_u64();
         auto it_pad = meta.find("tokenizer.ggml.padding_token_id");
@@ -81,7 +122,18 @@ public:
         auto cps = utf8_to_cps(text);
         size_t i = 0;
         while (i < cps.size()) {
-            // Special token literal, e.g. <|im_start|>, <|im_end|>.
+            bool matched_special = false;
+            for (const SpecialSeq & sp : special_seqs_) {
+                if (i + sp.cps.size() > cps.size()) continue;
+                if (std::equal(sp.cps.begin(), sp.cps.end(), cps.begin() + (ptrdiff_t)i)) {
+                    out.push_back(sp.id);
+                    i += sp.cps.size();
+                    matched_special = true;
+                    break;
+                }
+            }
+            if (matched_special) continue;
+            // Fallback for tokenizers without token_type metadata.
             if (cps[i] == '<' && i + 1 < cps.size() && cps[i + 1] == '|') {
                 size_t j = i + 2;
                 while (j + 1 < cps.size() && !(cps[j] == '|' && cps[j + 1] == '>')) ++j;
@@ -332,6 +384,11 @@ private:
 
     inline static uint32_t byte_to_cp[256];
     inline static uint16_t cp_to_byte[512];
+    struct SpecialSeq {
+        std::vector<uint32_t> cps;
+        int id = -1;
+    };
+    std::vector<SpecialSeq> special_seqs_;
     std::vector<std::string> id_to_text_;
     std::vector<std::string> id_to_mapped_;
     std::unordered_map<std::string, int> vocab_;

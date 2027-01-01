@@ -2,6 +2,7 @@
 bundle shallow-infra-bundle 0.1.0
 description Shallow Infra inference framework plugins: single engine plugin (memory/scheduling owner) + Qwen4 model plugin + per-card MI50/gfx906 backend plugin
 plugins {
+  plugins/shallow-infra-export
   plugins/shallow-infra-backend-mi50
   plugins/shallow-infra-engine
   plugins/shallow-infra-model-qwen4

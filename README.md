@@ -202,7 +202,7 @@ The memory system is deliberately split into **mechanism here, policy outside**.
 
 > Requirements for the GPU path: ROCm 6.3.3 / HIP toolchain and a built per-card `shallow-infra-backend-mi50` plugin; CPU builds need only a C++17 toolchain. Model weights are not bundled — point the engine at a local Qwen4 GGUF directory.
 
-### Plugin split (three plugins, one engine owner)
+### Plugin split (four plugins, one engine owner)
 
 ```bash
 # Build the per-card MI50 backend plugin (one instance per physical card; card=<n>)
@@ -213,11 +213,15 @@ bash engine/build_engine_core.sh
 bash plugins/shallow-infra-model-qwen4/build_clevis_plugin.sh
 # Build the single engine plugin (owns EngineRuntime/memory/scheduling; loads model plugin via C ABI)
 bash plugins/shallow-infra-engine/build_clevis_plugin.sh
+# Build the export plugin (OpenAI/Anthropic HTTP+SSE + native engine RPC passthrough)
+bash plugins/shallow-infra-export/build_clevis_plugin.sh
 # CPU-only split contract smoke (manifest/linkage/ownership/dlopen)
 bash plugins/shallow-infra-engine/tests/run_split_contract.sh
+# CPU-only export plugin tests (fake engine + real HTTP/SSE)
+bash plugins/shallow-infra-export/tests/run_tests.sh
 ```
 
-`bundle.clevis` lists the three plugins. Deploy **one `backend-mi50` instance per engine/vkernel
+`bundle.clevis` lists the four plugins. Deploy **one `backend-mi50` instance per engine/vkernel
 process** with the same `card=<n>` (or `SI_MI50_CARD_INDEX`) on both the backend plugin and engine
 plugin; a conflicting explicit card is rejected at startup. Point `shallow-infra-engine` at the model
 plugin with `SI_MODEL_PLUGIN_PATH`. The engine is the only component that constructs
@@ -254,7 +258,7 @@ Useful knobs for the GPU expert cache: `SI_GPU_EXPERT_CACHE_MB`, `SI_GPU_EXPERT_
 shallow-infra/
 ├── engine/        C++17 inference engine — GGUF, quant, tokenizer, Qwen4 forward, GPU runner
 ├── memory/        HBM / device adapter — VramManager, page pool, PTE + segment tables, pure C ABI
-├── plugins/       Clevis plugins — shallow-infra-engine (single owner), shallow-infra-model-qwen4 (model), shallow-infra-backend-mi50 (per-card backend)
+├── plugins/       Clevis plugins — shallow-infra-engine (single owner), shallow-infra-model-qwen4 (model), shallow-infra-backend-mi50 (per-card backend), shallow-infra-export (OpenAI/Anthropic/engine HTTP frontend)
 ├── pocs/          Standalone mechanism prototypes (state paging)
 ├── configs/       Runtime and model configuration
 └── docs/
