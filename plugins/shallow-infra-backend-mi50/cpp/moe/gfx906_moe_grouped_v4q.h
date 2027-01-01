@@ -812,6 +812,19 @@ inline bool launch_v4q_grouped(hipStream_t stream, const SiGfxMoeGroupedArgs & a
         if (g2e && g2e[0] == '0') use_gu2 = false;
         else if (g2e && g2e[0] == '1') use_gu2 = gu_gate;
         else use_gu2 = gu_gate;
+        // Single-token decode: T=1 tuning preserves the per-token arithmetic
+        // and stage choice (DStages=3; GStages=2 only when the GU2 branch
+        // below would be taken, i.e. use_gu2 && tdn>=8, else 3) while
+        // dropping the T=8 register/LDS footprint and unrolled shuffle loops.
+        if (a.n_tokens == 1) {
+            if (use_gu2 && tdn >= 8)
+                launch_v4q_t<KindGu, KindDown, 1, 1, 3, 2>(
+                    stream, a, rb_gu, rb_d, assign_out);
+            else
+                launch_v4q_t<KindGu, KindDown, 1, 1, 3, 3>(
+                    stream, a, rb_gu, rb_d, assign_out);
+            return true;
+        }
         // Explicit DOWN2=1 now combines with GU2 (instead of forcing GU2 off);
         // GU2=0 still selects the GU-3-stage + down2 path.
         if (use_gu2 && tdn >= 8) {
