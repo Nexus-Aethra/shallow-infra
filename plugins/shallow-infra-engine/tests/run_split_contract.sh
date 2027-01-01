@@ -23,19 +23,19 @@ grep -q '^plugin shallow-infra-backend-mi50 ' "$REPO/plugins/shallow-infra-backe
 
 # Ownership/linkage gates:
 # - engine core is the only component that NEEDs memory + backend plugin.
-readelf -d "$CORE_SO" | grep -q 'libshallow_infra_memory.so.0'
-readelf -d "$CORE_SO" | grep -q 'libclevis_shallow_infra_backend_mi50.so'
+readelf -d "$CORE_SO" | grep 'libshallow_infra_memory.so.0' >/dev/null
+readelf -d "$CORE_SO" | grep 'libclevis_shallow_infra_backend_mi50.so' >/dev/null
 # - model plugin links engine core only (not memory/backend directly) and does
 #   not construct EngineRuntime/VramManager or create MemoryInstance.
-readelf -d "$MODEL_SO" | grep -q 'libshallow_infra_engine_core.so'
-! readelf -d "$MODEL_SO" | grep -q 'libshallow_infra_memory'
-! readelf -d "$MODEL_SO" | grep -q 'libclevis_shallow_infra_backend_mi50'
-! nm -D "$MODEL_SO" | grep -Eq 'EngineRuntimeC|EngineRuntimeD|VramManagerC|MemoryInstance|si_memory_instance_create'
+readelf -d "$MODEL_SO" | grep 'libshallow_infra_engine_core.so' >/dev/null
+! readelf -d "$MODEL_SO" | grep 'libshallow_infra_memory' >/dev/null
+! readelf -d "$MODEL_SO" | grep 'libclevis_shallow_infra_backend_mi50' >/dev/null
+! nm -D "$MODEL_SO" | grep -E 'EngineRuntimeC|EngineRuntimeD|VramManagerC|MemoryInstance|si_memory_instance_create' >/dev/null
 # - backend plugin owns gfx906 device/kernel C ABI but has no memory service.
-nm -D --defined-only "$BACKEND_SO" | grep -q 'si_hip_gfx906_mem_alloc'
-nm -D --defined-only "$BACKEND_SO" | grep -q 'si_mi50_card_configure'
-! nm -D --defined-only "$BACKEND_SO" | grep -Eq 'MemoryInstance|VramManager|CBackend|si_memory_instance_create'
-! readelf -d "$BACKEND_SO" | grep -q 'libshallow_infra_memory'
+nm -D --defined-only "$BACKEND_SO" | grep 'si_hip_gfx906_mem_alloc' >/dev/null
+nm -D --defined-only "$BACKEND_SO" | grep 'si_mi50_card_configure' >/dev/null
+! nm -D --defined-only "$BACKEND_SO" | grep -E 'MemoryInstance|VramManager|CBackend|si_memory_instance_create' >/dev/null
+! readelf -d "$BACKEND_SO" | grep 'libshallow_infra_memory' >/dev/null
 # per-card binding gates: no hardcoded device 0; memory/kernel/executor entries
 # must apply the bound card device on the calling thread.
 ! grep -RInE 'hipSetDevice\(0\)|hipGetDeviceProperties\([^,]*, 0\)' \
@@ -45,8 +45,8 @@ grep -q 'si_hip_gfx906_apply_device' "$REPO/plugins/shallow-infra-backend-mi50/c
 grep -q 'si_hip_gfx906_apply_device' "$REPO/plugins/shallow-infra-backend-mi50/cpp/core/gfx906_executor.cpp"
 # - engine plugin owns runtime orchestration and loads model plugin by C ABI;
 #   it must not define model implementation symbols.
-nm -D --defined-only "$ENGINE_SO" | grep -q 'clevis_plugin_entry'
-! nm -D --defined-only "$ENGINE_SO" | grep -Eq 'si_model_qwen4_create|si_model_qwen4_forward'
+nm -D --defined-only "$ENGINE_SO" | grep 'clevis_plugin_entry' >/dev/null
+! nm -D --defined-only "$ENGINE_SO" | grep -E 'si_model_qwen4_create|si_model_qwen4_forward' >/dev/null
 
 TMP_BIN="$(mktemp /tmp/si-split-contract.XXXXXX)"
 trap 'rm -f "$TMP_BIN"' EXIT
