@@ -1,0 +1,31 @@
+plugin shallow-infra-export 0.1.0
+description Shallow Infra export plugin: OpenAI-compatible HTTP/SSE, Anthropic Messages-compatible HTTP/SSE and native /shallow-infra/engine RPC passthrough
+mount /shallow-infra/export
+state 1
+concurrency 4
+
+import /shallow-infra/engine 1 {
+  description Shallow Infra engine control-plane RPCs (info/state/reset/begin_step/end_step/step/kv_tentative/hip_info/nexus_map_attach/nexus_map_detach/upload_complete)
+  rpc info(bytes) -> bytes
+  rpc state(bytes) -> bytes
+  rpc reset(bytes) -> bytes
+  rpc begin_step(bytes) -> bytes
+  rpc end_step(bytes) -> bytes
+  rpc step(bytes) -> bytes
+  rpc kv_tentative(bytes) -> bytes
+  rpc hip_info(bytes) -> bytes
+  rpc nexus_map_attach(bytes) -> bytes
+  rpc nexus_map_detach(bytes) -> bytes
+  rpc upload_complete(bytes) -> bytes
+}
+
+provide /shallow-infra/export 1 {
+  description Shallow Infra export frontends: OpenAI-compatible chat/completions, Anthropic Messages-compatible messages and native engine RPC passthrough
+  rpc info(bytes) -> bytes
+  rpc health(bytes) -> bytes
+  rpc models(bytes) -> bytes
+  rpc chat_completions(bytes) -> bytes
+  rpc completions(bytes) -> bytes
+  rpc messages(bytes) -> bytes
+  rpc engine(bytes) -> bytes
+}
