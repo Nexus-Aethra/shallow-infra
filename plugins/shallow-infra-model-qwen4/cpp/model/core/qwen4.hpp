@@ -76,6 +76,7 @@ struct MtpGpuState;    // adapter pimpl state (qwen4_mtp_gpu_internal.hpp)
 
 class Qwen4Engine {
 public:
+    struct Impl;
     Qwen4Engine(const GgufModel & model, const Tokenizer & tok, int n_threads = 0,
                 bool verbose = false, bool use_gpu = false,
                 EngineRuntime * runtime = nullptr);
@@ -121,7 +122,6 @@ public:
 private:
     friend class MtpGpuAdapter;
     friend struct MtpGpuState;
-    struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 

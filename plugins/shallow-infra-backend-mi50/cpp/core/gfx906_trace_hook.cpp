@@ -1,4 +1,5 @@
 #include "core/gfx906_trace_hook.h"
+#include "core/gfx906_graph.h"
 
 #include <hip/hip_runtime.h>
 #include <atomic>
@@ -184,13 +185,24 @@ hipError_t __wrap_hipLaunchKernel(const void * function_address, dim3 numBlocks,
                                  size_t sharedMemBytes, hipStream_t stream) {
     const int m = g_mode.load(std::memory_order_acquire);
     if (!(m & 1) || !g_begin || !g_end) {
-        return __real_hipLaunchKernel(function_address, numBlocks, blockDim,
-                                      args, sharedMemBytes, stream);
+        hipError_t r = __real_hipLaunchKernel(function_address, numBlocks, blockDim,
+                                              args, sharedMemBytes, stream);
+        if (r == hipSuccess)
+            si_hip_gfx906_graph_hook_op(0, function_address,
+                                        reinterpret_cast<void *>(stream));
+        else
+            si_hip_gfx906_graph_drop_pending();
+        return r;
     }
     const char * kn = kernel_name(function_address);
     void * h = g_begin("gpu_kernel", kn, reinterpret_cast<void *>(stream));
     hipError_t r = __real_hipLaunchKernel(function_address, numBlocks, blockDim,
                                          args, sharedMemBytes, stream);
+    if (r == hipSuccess)
+        si_hip_gfx906_graph_hook_op(0, function_address,
+                                    reinterpret_cast<void *>(stream));
+    else
+        si_hip_gfx906_graph_drop_pending();
     g_end(h);
     return r;
 }
@@ -200,13 +212,22 @@ hipError_t __wrap_hipMemcpyAsync(void * dst, const void * src, size_t count,
                                 hipMemcpyKind kind, hipStream_t stream) {
     const int m = g_mode.load(std::memory_order_acquire);
     if (!(m & 2) || !g_begin || !g_end) {
-        return __real_hipMemcpyAsync(dst, src, count, kind, stream);
+        hipError_t r = __real_hipMemcpyAsync(dst, src, count, kind, stream);
+        if (r == hipSuccess)
+            si_hip_gfx906_graph_hook_op(1, nullptr, reinterpret_cast<void *>(stream));
+        else
+            si_hip_gfx906_graph_drop_pending();
+        return r;
     }
     const char * label = "D2D";
     if (kind == hipMemcpyHostToDevice) label = "H2D";
     else if (kind == hipMemcpyDeviceToHost) label = "D2H";
     void * h = g_begin("gpu_copy", label, reinterpret_cast<void *>(stream));
     hipError_t r = __real_hipMemcpyAsync(dst, src, count, kind, stream);
+    if (r == hipSuccess)
+        si_hip_gfx906_graph_hook_op(1, nullptr, reinterpret_cast<void *>(stream));
+    else
+        si_hip_gfx906_graph_drop_pending();
     g_end(h);
     return r;
 }
@@ -216,10 +237,19 @@ hipError_t __wrap_hipMemsetAsync(void * ptr, int value, size_t count,
                                 hipStream_t stream) {
     const int m = g_mode.load(std::memory_order_acquire);
     if (!(m & 2) || !g_begin || !g_end) {
-        return __real_hipMemsetAsync(ptr, value, count, stream);
+        hipError_t r = __real_hipMemsetAsync(ptr, value, count, stream);
+        if (r == hipSuccess)
+            si_hip_gfx906_graph_hook_op(2, nullptr, reinterpret_cast<void *>(stream));
+        else
+            si_hip_gfx906_graph_drop_pending();
+        return r;
     }
     void * h = g_begin("gpu_memset", "memset", reinterpret_cast<void *>(stream));
     hipError_t r = __real_hipMemsetAsync(ptr, value, count, stream);
+    if (r == hipSuccess)
+        si_hip_gfx906_graph_hook_op(2, nullptr, reinterpret_cast<void *>(stream));
+    else
+        si_hip_gfx906_graph_drop_pending();
     g_end(h);
     return r;
 }

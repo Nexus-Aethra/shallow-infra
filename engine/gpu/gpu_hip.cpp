@@ -793,6 +793,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
     const size_t h_bytes = static_cast<size_t>(args.ff) * sizeof(float);
     const size_t need = static_cast<size_t>(args.n_tokens) * args.top_k * h_bytes;
     if (need > h->moe_scratch_cap) {
+        ++h->moe_scratch_gen;
         if (h->moe_scratch) {
             // Batched prefill grows M*top_k scratch while previous grouped
             // kernels may still be reading it.  Freeing that allocation before
@@ -835,6 +836,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
         const size_t oh_sum = align256(oh_s + mh * sizeof(float));
         const size_t need_q = align256(oh_sum + mh * sizeof(int32_t));
         if (need_q > h->moe_q_scratch_cap) {
+            ++h->moe_scratch_gen;
             if (h->moe_q_scratch) {
                 if (!gpu_compute_sync(h)) return false;
                 gpu_free(h, h->moe_q_scratch, h->moe_q_scratch_cap);
@@ -871,6 +873,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
         static_cast<size_t>(args.hidden) * sizeof(float);
     if (moe_det) {
         if (assign_bytes > h->moe_assign_scratch_cap) {
+            ++h->moe_scratch_gen;
             if (h->moe_assign_scratch) {
                 if (!gpu_compute_sync(h)) return false;
                 gpu_free(h, h->moe_assign_scratch, h->moe_assign_scratch_cap);
@@ -902,6 +905,7 @@ bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args) {
                                        sizeof(int32_t));
             const size_t need_sort = a4 * 4 + e4 * 3 + 256u;
             if (need_sort > h->moe_sort_scratch_cap) {
+                ++h->moe_scratch_gen;
                 if (h->moe_sort_scratch) {
                     if (!gpu_compute_sync(h)) return false;
                     gpu_free(h, h->moe_sort_scratch, h->moe_sort_scratch_cap);
@@ -964,5 +968,8 @@ bool gpu_stats(const GpuHandle * h, GpuBackendStats * out) {
 
 size_t gpu_bytes_used(const GpuHandle * h) { return h ? (size_t)h->stats.device_bytes_live : 0; }
 int gpu_upload_count(const GpuHandle * h) { return h ? (int)h->stats.upload_count : 0; }
+uint64_t gpu_moe_scratch_generation(const GpuHandle * h) {
+    return h ? h->moe_scratch_gen : 0;
+}
 
 }  // namespace si

@@ -235,6 +235,9 @@ struct GpuMoeGroupedArgs {
     int layer = -1;
 };
 bool gpu_moe_grouped(GpuHandle * h, const GpuMoeGroupedArgs & args);
+// Generation of the handle-owned grouped-MoE scratch buffers; advances on
+// every reallocation so device graphs embedding those pointers can be dropped.
+uint64_t gpu_moe_scratch_generation(const GpuHandle * h);
 
 // ---------------------------------------------------------------------------
 // Telemetry / accounting (used by M0 gate checks and tests)

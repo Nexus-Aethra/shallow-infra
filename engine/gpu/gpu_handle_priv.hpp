@@ -67,6 +67,10 @@ struct GpuHandle {
     // Optional int8 activation-quantization scratch for the SI_MOE_V4Q path.
     void * moe_q_scratch = nullptr;
     size_t moe_q_scratch_cap = 0;
+    // Bumped whenever any of the grouped-MoE scratch buffers above is
+    // reallocated, so captured graphs that embedded those pointers can be
+    // invalidated instead of replaying with freed addresses.
+    uint64_t moe_scratch_gen = 0;
 
     // W7-01: recycled completed hipEvent handles (bounded pool).  The events
     // map keeps live-lease accounting (events_live); pooled handles are parked

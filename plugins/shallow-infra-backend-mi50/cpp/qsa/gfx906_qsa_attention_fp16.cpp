@@ -3,6 +3,7 @@
 // kernels; only the KV pool storage element is __half while all accumulation
 // stays f32. New C ABI entry points keep the legacy f32 ABI untouched.
 #include "qsa/gfx906_qsa_attention_abi.h"
+#include "core/gfx906_graph_abi.h"
 #include "core/mi50_card_api.h"
 #include "qsa/gfx906_qsa_device_common.cuh"
 
@@ -202,6 +203,7 @@ extern "C" int si_hip_gfx906_qsa_attn_kv_append_fp16(
     const size_t elems = static_cast<size_t>(M) * kv_dim;
     int blocks = static_cast<int>((elems + kBlock - 1) / kBlock);
     blocks = std::min(blocks, 4096);
+    si_hip_gfx906_graph_annotate_next_arg(13, 6, "pos0");
     kv_append_fp16_kernel<<<blocks, kBlock, 0, s>>>(
         k_new, v_new, reinterpret_cast<__half *>(k_pool),
         reinterpret_cast<__half *>(v_pool), block_table, M, pos0, page_tokens,
@@ -235,6 +237,7 @@ extern "C" int si_hip_gfx906_qsa_attn_fp16(
 
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int grid = M * n_heads;
+    si_hip_gfx906_graph_annotate_next_arg(21, 9, "pos0");
     qsa_attn_fp16_kernel<<<grid, kBlock, smem_bytes, s>>>(
         q, reinterpret_cast<const __half *>(k_pool),
         reinterpret_cast<const __half *>(v_pool), block_table, cells, cells_count,

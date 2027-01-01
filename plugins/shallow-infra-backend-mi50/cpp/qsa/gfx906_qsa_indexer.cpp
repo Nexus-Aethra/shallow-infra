@@ -8,6 +8,7 @@
 // All dims are runtime arguments; there are no model constants here.
 // Oracle semantics: engine/qsa_indexer.hpp (read-only reference).
 #include "qsa/gfx906_qsa_indexer_abi.h"
+#include "core/gfx906_graph_abi.h"
 #include "qsa/gfx906_qsa_indexer_fast.h"
 #include "core/mi50_card_api.h"
 
@@ -189,6 +190,41 @@ __global__ void idx_score_kernel(const float * __restrict__ q,
         scores[static_cast<size_t>(m) * n_pool_stride + p] = score * scale;
         if (stats) {
             atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]), 1ULL);
+        }
+    }
+}
+
+// Decode (M=1) score kernel with a fixed grid sized from pool capacity: each
+// warp loops over pools with a grid stride so the launch grid does not depend
+// on pos0 (required for graph replay with patched pos0).  The per-pool dot
+// product and wave reduction order are identical to idx_score_kernel above.
+__global__ void idx_score_m1_loop_kernel(const float * __restrict__ q,
+                                         const float * __restrict__ pools,
+                                         float * __restrict__ scores,
+                                         int64_t * __restrict__ stats,
+                                         int pos0, int n_heads, int idx_dim,
+                                         int kpool, int n_pool_stride,
+                                         float scale) {
+    const int lane = static_cast<int>(threadIdx.x) & (kWarp - 1);
+    const int wid = static_cast<int>(threadIdx.x) / kWarp;
+    const int nwarps = static_cast<int>(blockDim.x) / kWarp;
+    const int n_pool = (pos0 + 1) / kpool;
+    for (int p = static_cast<int>(blockIdx.x) * nwarps + wid; p < n_pool;
+         p += static_cast<int>(gridDim.x) * nwarps) {
+        const float * pk = pools + static_cast<size_t>(p) * idx_dim;
+        float score = 0.0f;
+        for (int h = 0; h < n_heads; ++h) {
+            const float * qh = q + static_cast<size_t>(h) * idx_dim;
+            float dot = 0.0f;
+            for (int d = lane; d < idx_dim; d += kWarp) dot += qh[d] * pk[d];
+            dot = wave_sum(dot);
+            if (lane == 0) score += fmaxf(dot, 0.0f);
+        }
+        if (lane == 0) {
+            scores[p] = score * scale;
+            if (stats) {
+                atomicAdd(reinterpret_cast<unsigned long long *>(&stats[1]), 1ULL);
+            }
         }
     }
 }
@@ -599,13 +635,17 @@ extern "C" int si_hip_gfx906_qsa_idx_append_pool(
     const size_t elems = static_cast<size_t>(M) * idx_dim;
     int blocks = static_cast<int>((elems + kBlock - 1) / kBlock);
     blocks = std::min(blocks, 4096);
+    si_hip_gfx906_graph_annotate_next_arg(6, 3, "pos0");
     idx_raw_append_kernel<<<blocks, kBlock, 0, s>>>(raw_new, raw_cache, M, pos0, idx_dim, 0);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
 
-    if (n_new > 0) {
+    {
         const size_t smem = static_cast<size_t>(idx_dim + kWarps) * sizeof(float);
-        idx_pool_blocks_kernel<<<n_new, kBlock, smem, s>>>(
+        const int launch_n = n_new > 0 ? n_new : 1;
+        si_hip_gfx906_graph_annotate_next_arg(11, 2, "qsa_pool_b_first");
+        si_hip_gfx906_graph_annotate_next_arg(11, 3, "qsa_pool_n_new");
+        idx_pool_blocks_kernel<<<launch_n, kBlock, smem, s>>>(
             raw_cache, pools, b_first, n_new, kpool, idx_dim, norm_w,
             rope_dim, rope_base, eps, 0);
         err = hipGetLastError();
@@ -639,13 +679,17 @@ extern "C" int si_hip_gfx906_qsa_idx_append_pool_ring(
     const size_t elems = static_cast<size_t>(M) * idx_dim;
     int blocks = static_cast<int>((elems + kBlock - 1) / kBlock);
     blocks = std::min(blocks, 4096);
+    si_hip_gfx906_graph_annotate_next_arg(6, 3, "pos0");
     idx_raw_append_kernel<<<blocks, kBlock, 0, s>>>(
         raw_new, raw_cache, M, pos0, idx_dim, raw_rows);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return SI_QSA_ERR_LAUNCH - static_cast<int>(err);
-    if (n_new > 0) {
+    {
         const size_t smem = static_cast<size_t>(idx_dim + kWarps) * sizeof(float);
-        idx_pool_blocks_kernel<<<n_new, kBlock, smem, s>>>(
+        const int launch_n = n_new > 0 ? n_new : 1;
+        si_hip_gfx906_graph_annotate_next_arg(11, 2, "qsa_pool_b_first");
+        si_hip_gfx906_graph_annotate_next_arg(11, 3, "qsa_pool_n_new");
+        idx_pool_blocks_kernel<<<launch_n, kBlock, smem, s>>>(
             raw_cache, pools, b_first, n_new, kpool, idx_dim, norm_w,
             rope_dim, rope_base, eps, raw_rows);
         err = hipGetLastError();
@@ -669,6 +713,7 @@ extern "C" int si_hip_gfx906_qsa_idx_prepare_q(
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const size_t smem = static_cast<size_t>(kWarps + (rope_dim > 0 ? rope_dim : 0)) *
                         sizeof(float);
+    si_hip_gfx906_graph_annotate_next_arg(10, 3, "pos0");
     idx_prepare_q_kernel<<<M, kBlock, smem, s>>>(
         q_in, q_out, M, pos0, n_heads, idx_dim, norm_w, rope_dim, rope_base, eps);
     const hipError_t err = hipGetLastError();
@@ -714,7 +759,18 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     const bool use_tiled_score = use_opt && tiled_enabled && n_heads == 4 &&
                                  M >= 16 && max_n_pool_actual >= 512;
 
-    if (use_tiled_score) {
+    if (M == 1) {
+        // Fixed grid derived from pool capacity (not pos0): 4 warps/block,
+        // capped so small contexts do not over-launch and long contexts get
+        // enough warps to hide memory latency.
+        int score_blocks = (n_pool_stride + 3) / 4;
+        if (score_blocks < 1) score_blocks = 1;
+        if (score_blocks > 512) score_blocks = 512;
+        si_hip_gfx906_graph_annotate_next_arg(10, 4, "pos0");
+        idx_score_m1_loop_kernel<<<score_blocks, kBlock, 0, s>>>(
+            q, pools, scores_out, stats_dev, pos0, n_heads, idx_dim, kpool,
+            n_pool_stride, scale);
+    } else if (use_tiled_score) {
         const char * k256_env = std::getenv("SI_QSA_IDX_K256");
         const bool use_k256 = !(k256_env && k256_env[0] == '0');
         if (use_k256) {
@@ -745,6 +801,7 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
             scale, err_code_dev, M);
         if (selaunch != SI_QSA_OK) return selaunch;
     } else {
+        si_hip_gfx906_graph_annotate_next_arg(19, 8, "pos0");
         idx_select_kernel<<<M, kBlock, 0, s>>>(
             q, pools, scores_out, sel_pools_out, pools_count_out, cells_out,
             cells_count_out, stats_dev, pos0, n_heads, idx_dim, kpool, top_k_cells,
@@ -779,6 +836,7 @@ extern "C" int si_hip_gfx906_qsa_idx_dense_cells(
     const int max_n_cells = pos0 + M;
     if (cells_stride < max_n_cells || cap_cells < max_n_cells) return SI_QSA_ERR_CAP;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
+    si_hip_gfx906_graph_annotate_next_arg(5, 3, "pos0");
     idx_dense_cells_kernel<<<M, kBlock, 0, s>>>(
         cells_out, cells_count_out, stats_dev, pos0, cells_stride);
     const hipError_t err = hipGetLastError();

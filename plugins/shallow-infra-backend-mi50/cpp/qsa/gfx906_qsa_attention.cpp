@@ -10,6 +10,7 @@
 // (query, head)); warps split the cell list and merge online-softmax states.
 // All dims are runtime; no model constants.
 #include "qsa/gfx906_qsa_attention_abi.h"
+#include "core/gfx906_graph_abi.h"
 #include "core/mi50_card_api.h"
 
 #include "qsa/gfx906_qsa_device_common.cuh"
@@ -262,6 +263,7 @@ extern "C" int si_hip_gfx906_qsa_attn_qk_preprocess(
     constexpr int kPreBlock = 256;
     constexpr int kPreWarps = kPreBlock / 64;
     const size_t smem = kPreWarps * sizeof(float);
+    si_hip_gfx906_graph_annotate_next_arg(13, 5, "pos0");
     qk_preprocess_kernel<<<rows, kPreBlock, smem, s>>>(
         q, k, q_norm_w, k_norm_w, M, pos0, n_heads, n_kv_heads, head_dim,
         has_gate, rope_dim, rope_base, eps);
@@ -287,6 +289,7 @@ extern "C" int si_hip_gfx906_qsa_attn_kv_append(
     const size_t elems = static_cast<size_t>(M) * kv_dim;
     int blocks = static_cast<int>((elems + kBlock - 1) / kBlock);
     blocks = std::min(blocks, 4096);
+    si_hip_gfx906_graph_annotate_next_arg(13, 6, "pos0");
     kv_append_kernel<<<blocks, kBlock, 0, s>>>(
         k_new, v_new, k_pool, v_pool, block_table, M, pos0, page_tokens, kv_dim,
         n_phys_pages, n_logical_pages, page_stride_elems, err_code_dev);
@@ -320,6 +323,7 @@ extern "C" int si_hip_gfx906_qsa_attn_f32(
 
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const int grid = M * n_heads;
+    si_hip_gfx906_graph_annotate_next_arg(21, 9, "pos0");
     qsa_attn_f32_kernel<<<grid, kBlock, smem_bytes, s>>>(
         q, k_pool, v_pool, block_table, cells, cells_count, out, err_code_dev,
         M, pos0, n_heads, n_kv_heads, head_dim, page_tokens, n_phys_pages,
