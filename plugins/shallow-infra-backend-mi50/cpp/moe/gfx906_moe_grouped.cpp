@@ -417,6 +417,84 @@ __global__ void moe_sort_scatter_kernel(
     inverse[i] = pos;
 }
 
+// Single-token decode fast sort: replace the four-kernel counting sort
+// (clear/count/serial-prefix/scatter) with one 1-warp kernel for n_assign<=16.
+// Produces the same compact valid-only sorted layout, inverse map, active list
+// and per-expert counts/ends as the general pipeline (duplicates included),
+// and clears all expert counts/offsets so fallback grouped kernels that index
+// experts directly (without active_experts) never observe stale segments.
+__global__ void moe_sort_decode_small_kernel(
+    const int32_t * __restrict__ token_experts,
+    const float * __restrict__ token_weights,
+    int n_assign, int n_experts,
+    int32_t * __restrict__ sorted_experts,
+    int32_t * __restrict__ sorted_token,
+    float * __restrict__ sorted_weights,
+    int32_t * __restrict__ inverse,
+    int32_t * __restrict__ counts,
+    int32_t * __restrict__ offsets,
+    int32_t * __restrict__ active_experts,
+    int32_t * __restrict__ active_count) {
+    const int lane = static_cast<int>(threadIdx.x);
+    for (int e = lane; e < n_experts; e += static_cast<int>(blockDim.x)) {
+        counts[e] = 0;
+        offsets[e] = 0;
+    }
+    __syncthreads();
+    if (lane != 0) return;
+    int order[16];
+    int ex[16];
+    float wt[16];
+    for (int i = 0; i < n_assign; ++i) {
+        order[i] = i;
+        ex[i] = token_experts[i];
+        wt[i] = token_weights[i];
+    }
+    // Stable insertion sort by expert id.
+    for (int i = 1; i < n_assign; ++i) {
+        const int key = order[i];
+        const int ke = ex[key];
+        int j = i - 1;
+        while (j >= 0 && ex[order[j]] > ke) {
+            order[j + 1] = order[j];
+            --j;
+        }
+        order[j + 1] = key;
+    }
+    int na = 0;
+    int out_pos = 0;
+    int cur = -1;
+    int cur_start = 0;
+    int cur_cnt = 0;
+    for (int pos = 0; pos < n_assign; ++pos) {
+        const int orig = order[pos];
+        const int e = ex[orig];
+        if (e < 0 || e >= n_experts) continue;
+        sorted_experts[out_pos] = e;
+        sorted_token[out_pos] = 0;
+        sorted_weights[out_pos] = wt[orig];
+        inverse[orig] = out_pos;
+        if (e != cur) {
+            if (cur >= 0) {
+                counts[cur] = cur_cnt;
+                offsets[cur] = cur_start + cur_cnt;
+            }
+            cur = e;
+            cur_start = out_pos;
+            cur_cnt = 1;
+            active_experts[na++] = e;
+        } else {
+            ++cur_cnt;
+        }
+        ++out_pos;
+    }
+    if (cur >= 0) {
+        counts[cur] = cur_cnt;
+        offsets[cur] = cur_start + cur_cnt;
+    }
+    *active_count = na;
+}
+
 }  // namespace
 
 extern "C" int si_hip_gfx906_moe_group_sort_active_on_stream(
@@ -433,6 +511,14 @@ extern "C" int si_hip_gfx906_moe_group_sort_active_on_stream(
     if ((active_experts == nullptr) != (active_count == nullptr)) return -1001;
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
     const int n_assign = n_tokens * top_k;
+    if (active_experts && active_count && n_tokens == 1 && n_assign <= 16) {
+        moe_sort_decode_small_kernel<<<1, 32, 0, stream>>>(
+            token_experts, token_weights, n_assign, n_experts,
+            sorted_experts, sorted_token, sorted_weights, inverse, counts,
+            offsets, active_experts, active_count);
+        const hipError_t derr = hipGetLastError();
+        return derr == hipSuccess ? 0 : -1000 - static_cast<int>(derr);
+    }
     const unsigned cblocks = static_cast<unsigned>((n_experts + 255) / 256);
     moe_sort_clear_counts_kernel<<<cblocks, 256, 0, stream>>>(counts, n_experts);
     const unsigned ablocks = static_cast<unsigned>((n_assign + 255) / 256);

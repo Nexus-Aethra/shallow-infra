@@ -10,6 +10,7 @@
 //     selection, with warp-prefix radix bin scan (2 barrier pairs instead of
 //     a 16-barrier Hillis-Steele scan) and a leaner chunked compaction scan.
 #include "qsa/gfx906_qsa_indexer_abi.h"
+#include "core/gfx906_graph_abi.h"
 #include "qsa/gfx906_qsa_indexer_fast.h"
 #include "qsa/gfx906_qsa_device_common.cuh"
 
@@ -780,6 +781,7 @@ int si_gfx906_qsa_idx_select_fast_launch(
         if (!e || !e[0]) return 1;
         return std::atoi(e) != 0 ? 1 : 0;
     }();
+    si_hip_gfx906_graph_annotate_next_arg(19, 8, "pos0");
     if (selopt_env) {
         idx_select_opt_kernel<<<M, kBlock, 0, s>>>(
             q, pools, scores, sel_pools, pools_count, cells, cells_count, stats,

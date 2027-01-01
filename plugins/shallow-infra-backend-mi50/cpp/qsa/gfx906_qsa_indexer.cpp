@@ -750,7 +750,7 @@ extern "C" int si_hip_gfx906_qsa_idx_select(
     const bool opt_enabled = !(opt_env && opt_env[0] == '0');
     const char * tiled_env = std::getenv("SI_QSA_IDX_TILED");
     const bool tiled_enabled = !(tiled_env && tiled_env[0] == '0');
-    const bool use_opt = opt_enabled && M > 1 && !all_dense &&
+    const bool use_opt = opt_enabled && M >= 1 && !all_dense &&
                          max_n_pool_actual > 0 &&
                          max_n_pool_actual <= 98304 && top_pools <= 2048;
     // The LDS-tiled score kernel (BQ=32, BN=128) wins once the pool prefix is
