@@ -1,6 +1,7 @@
 // Persistent scratch for the small-M target VerifyBatch primitive.
 #pragma once
 
+#include "core/qwen4_impl.hpp"
 #include "gpu/gpu.hpp"
 #include "gpu/gpu_gdn.hpp"
 #include "session/vram_pool_names.hpp"
@@ -171,5 +172,13 @@ struct MtpVerifyScratch {
         cap_m = 0;
     }
 };
+
+// Host-side embedding/PLE preparation shared by the eager verify body and the
+// graph prepass (kept here so graph capture can skip it while staying
+// byte-identical in eager mode).
+void mtp_verify_fill_embeds(Qwen4Engine::Impl & e, MtpVerifyScratch & s,
+                            const std::vector<int> & tokens, int m);
+void mtp_verify_fill_ple(Qwen4Engine::Impl & e, MtpVerifyScratch & s,
+                         const std::vector<int> & tokens, int pos0, int m);
 
 }  // namespace si

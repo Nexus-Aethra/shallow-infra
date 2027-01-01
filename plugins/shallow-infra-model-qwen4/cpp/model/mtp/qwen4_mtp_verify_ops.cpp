@@ -7,6 +7,7 @@
 #include "expert/expert_cache.hpp"
 #include "gpu/gpu.hpp"
 #include "gpu/gpu_runner.hpp"
+#include "runtime/qwen4_graph.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -39,6 +40,8 @@ bool Qwen4Engine::Impl::mtp_verify_batch_supported() const {
 
 void Qwen4Engine::Impl::mtp_verify_release() {
     if (!mtp_verify_scratch) return;
+    // Captured verify graphs reference scratch pointers; drop them first.
+    qwen4_graph_reset(*this);
     mtp_verify_scratch->release();
     delete mtp_verify_scratch;
     mtp_verify_scratch = nullptr;

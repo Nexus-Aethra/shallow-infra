@@ -1,6 +1,7 @@
 #include "core/qwen4_impl.hpp"
 #include <cstdlib>
 #include "mtp/qwen4_mtp_gpu.hpp"
+#include "runtime/qwen4_graph.hpp"
 
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
@@ -56,6 +57,9 @@ namespace si {
                 perf_moe_route_ms, perf_moe_routed_ms, perf_moe_shared_ms,
                 perf_ple_ms, perf_head_ms);
         }
+        // Destroy captured graphs and graph plan buffers while the GPU handle
+        // is still valid.
+        qwen4_graph_shutdown(*this);
         // Release private MTP GPU PM/EC/scratch while the GpuHandle is still valid.
         delete mtp_gpu;
         mtp_gpu = nullptr;

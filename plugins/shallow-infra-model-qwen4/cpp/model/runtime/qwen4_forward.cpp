@@ -1,6 +1,7 @@
 #include "runtime/timeline_trace_c.h"
 #include "gpu/gpu.hpp"
 #include "core/qwen4_impl.hpp"
+#include "runtime/qwen4_graph.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
     int Qwen4Engine::Impl::ple_hist_len() const { return (cfg.ple_conv_k - 1) * cfg.ple_ngram; }
 
     void Qwen4Engine::Impl::reset_state() {
+        qwen4_graph_reset(*this);
         for (auto & g : gdn_states) {
             g.conv_hist.assign((size_t)gdn_conv_channels() * (cfg.ssm_conv_k - 1), 0.0f);
             g.ssm.assign((size_t)cfg.n_ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim, 0.0f);
@@ -69,6 +71,9 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         }
         si_timeline_token_tick(pos);
         SiTraceSpan tl_tok("forward", "token", pos);
+        // Unified device graph: when eligible and captured, the whole decode
+        // layer stack replays from one graph and this returns the logits.
+        if (qwen4_graph_decode_forward(*this, token_id)) return logits;
         // QSA now supports long context via block indexer sparse selection;
         // SI_QSA_DENSE=1 forces the full dense cell list (debug/reference).
         begin_token_experts();

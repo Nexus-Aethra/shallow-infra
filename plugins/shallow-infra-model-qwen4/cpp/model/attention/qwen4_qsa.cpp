@@ -1,4 +1,5 @@
 #include "core/qwen4_impl.hpp"
+#include "runtime/qwen4_graph.hpp"
 
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
@@ -97,24 +98,36 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         const int inh = cfg.indexer_heads;
         const int kp = L.qsa.kpool > 0 ? L.qsa.kpool : cfg.compress_ratio;
 
+        const bool gbody = qwen4_graph_body_active();
         auto * pm = runtime_->pageManagerForLayer(il);
         const int sid = runtime_->sessionId();
         // In an MTP tentative transaction, W2 is about to overwrite the tail
         // page that may already contain accepted-prefix KV.  COW it before the
         // append/kernel write; outside a transaction this is a cheap no-op.
+        // Graph capture/replay performs these host PageManager steps in its
+        // prepass and binds fixed block-table/KV pointers inside the body.
         const int page_tokens = pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
-        pm->cowTouchPage(sid, position / page_tokens);
-        if (pm->appendTokens(sid, position + 1) < 0)
-            throw std::runtime_error("W4 PageManager appendTokens failed");
-        if (!pm->drainCopiesOnComputeStream())
-            throw std::runtime_error("W4 PageManager non-blocking copy fence failed");
-        const uint64_t bt_event = pm->flushBlockTableAsync(sid, /*only_dirty=*/true);
-        if (bt_event && !gpu_event_wait_compute(gpu, bt_event))
-            throw std::runtime_error("W4 block table event wait failed");
-        const int32_t * bt = pm->blockTableDevice(sid);
-        if (!bt) throw std::runtime_error("W4 block table device pointer is null");
-
-        W4SplitKvView view = chain->bindSplitKv(pm);
+        const int32_t * bt = nullptr;
+        W4SplitKvView view;
+        if (!gbody) {
+            pm->cowTouchPage(sid, position / page_tokens);
+            if (pm->appendTokens(sid, position + 1) < 0)
+                throw std::runtime_error("W4 PageManager appendTokens failed");
+            if (!pm->drainCopiesOnComputeStream())
+                throw std::runtime_error("W4 PageManager non-blocking copy fence failed");
+            const uint64_t bt_event = pm->flushBlockTableAsync(sid, /*only_dirty=*/true);
+            if (bt_event && !gpu_event_wait_compute(gpu, bt_event))
+                throw std::runtime_error("W4 block table event wait failed");
+            bt = pm->blockTableDevice(sid);
+            if (!bt) throw std::runtime_error("W4 block table device pointer is null");
+            view = chain->bindSplitKv(pm);
+        } else {
+            bt = qwen4_graph_body_bt(il);
+            const W4SplitKvView * bv = qwen4_graph_body_kv(il);
+            if (!bt || !bv)
+                throw std::runtime_error("W4 graph body block table/KV view missing");
+            view = *bv;
+        }
         if (!view.k_pool || !view.v_pool || view.physical_pages <= 0)
             throw std::runtime_error("W4 PageManager KV pool view is invalid");
         const int max_logical = pm->config().max_logical_pages;
@@ -232,10 +245,12 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
             const int rc = gpu_qsa_indexer_forward_projected(gpu, ia);
             if (rc != QSA_OK) throw std::runtime_error("W2 indexer forward rc=" + std::to_string(rc));
             ++chain->counters().w2_indexer_chunks;
-            if (sparse_pool_selection) ++st.idx_sparse_select_queries;
-            else ++st.idx_dense_fast_queries;
+            if (!gbody) {
+                if (sparse_pool_selection) ++st.idx_sparse_select_queries;
+                else ++st.idx_dense_fast_queries;
+            }
         } else {
-            ++st.idx_dense_fast_queries;
+            if (!gbody) ++st.idx_dense_fast_queries;
             const int rc = gpu_qsa_idx_dense_cells(
                 gpu, static_cast<int32_t *>(qd.cells),
                 static_cast<int32_t *>(qd.cells_count),
@@ -325,7 +340,7 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         // W2 attention keeps KV in the paged device pool; the legacy host
         // k_cache/v_cache mirror is never read on this path, so only track
         // the logical prefix length (host mirror vectors stay empty).
-        st.w2_kv_pos = static_cast<int64_t>(position) + 1;
+        if (!gbody) st.w2_kv_pos = static_cast<int64_t>(position) + 1;
 
         // dev_act: hand the device-resident projected output straight to the
         // HC combine kernel and skip the per-layer boundary sync. Kernel error

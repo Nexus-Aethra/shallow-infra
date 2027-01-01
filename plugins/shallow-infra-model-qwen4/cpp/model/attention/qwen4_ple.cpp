@@ -1,4 +1,5 @@
 #include "core/qwen4_impl.hpp"
+#include "runtime/qwen4_graph.hpp"
 
 namespace si {
 // Equivalent method definitions moved from the former monolithic qwen4.cpp.
@@ -67,9 +68,13 @@ namespace si {
             !conv_out || !gate_vals)
             throw std::runtime_error("W3 PLE scratch allocation failed");
 
-        bool ok = chain->uploadAsync(emb.data(), emb.size(), emb_dev);
-        if (ok && !res_device)
-            ok = chain->uploadAsync(res.data(), (size_t)hc_dim, res_dev);
+        const bool gbody = qwen4_graph_body_active();
+        bool ok = true;
+        if (!gbody) {
+            ok = chain->uploadAsync(emb.data(), emb.size(), emb_dev);
+            if (ok && !res_device)
+                ok = chain->uploadAsync(res.data(), (size_t)hc_dim, res_dev);
+        }
         const float * nk = static_cast<const float *>(
             chain->constant(ple_norm_key, hc_bytes));
         const float * nq = static_cast<const float *>(

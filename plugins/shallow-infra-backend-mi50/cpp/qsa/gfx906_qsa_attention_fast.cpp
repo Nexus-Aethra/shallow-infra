@@ -10,6 +10,7 @@
 //   * merges S partials with a tiny deterministic reduce kernel (or writes
 //     directly when S == 1).
 #include "qsa/gfx906_qsa_attention_abi.h"
+#include "core/gfx906_graph_abi.h"
 #include "qsa/gfx906_qsa_attention_q2.h"
 #include "qsa/gfx906_qsa_attention_q3.h"
 #include "qsa/gfx906_qsa_attention_q4.h"
@@ -743,6 +744,7 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
     }
     if (gh > 0) {
         const int grid = M * n_heads / gh;
+        si_hip_gfx906_graph_annotate_next_arg(22, 9, "pos0");
         if (gh == 2)
             qsa_attn_prefill_group_kernel<T, DPL, 2><<<grid, kFastBlock, 0, s>>>(
                 q, k_pool, v_pool, block_table, cells, cells_count, out, err_code,
@@ -766,6 +768,7 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
     }
 
     const int grid = M * n_heads * num_splits;
+    si_hip_gfx906_graph_annotate_next_arg(24, 11, "pos0");
     qsa_attn_split_kernel<T, DPL><<<grid, kFastBlock, 0, s>>>(
         q, k_pool, v_pool, block_table, cells, cells_count, out, part_out, part_ml,
         err_code, M, pos0, n_heads, n_kv_heads, hd, page_tokens, n_phys_pages,

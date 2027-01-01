@@ -76,6 +76,7 @@ enum Qwen4ChainSlot : int {
 
 class MtpGpuAdapter;  // qwen4_mtp_gpu.hpp (GPU migration of the MTP draft block)
 struct MtpVerifyScratch;  // qwen4_mtp_verify.cpp (persistent M-token verify batch)
+struct Qwen4GraphState;    // runtime/qwen4_graph.cpp (unified device graph layer)
 
 struct Qwen4Engine::Impl {
     struct GdnW {
@@ -204,6 +205,7 @@ struct Qwen4Engine::Impl {
     // Persistent scratch/state for the small-M target verify batch
     // (D+1 tokens through the batched GDN/QSA/MoE/HC/PLE path).
     MtpVerifyScratch * mtp_verify_scratch = nullptr;
+    Qwen4GraphState * graph_state = nullptr;
     // Set permanently when a scratch allocation/init failure disables the
     // batch verify path (falls back to the legacy single-token verify loop).
     bool mtp_verify_disabled = false;
