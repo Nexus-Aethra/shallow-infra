@@ -12,6 +12,7 @@
 #include "gpu/gpu_runner.hpp"
 #include "model/qsa_indexer.hpp"
 #include "expert/expert_slot_manager.hpp"
+#include "runtime/qwen4_prefix_cache.hpp"
 #include "core/qwen4_math.hpp"
 
 #include <algorithm>
@@ -23,6 +24,8 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <numeric>
@@ -35,6 +38,10 @@
 #endif
 
 namespace si {
+
+// Residual row shared by prefix-branch snapshots (rows are immutable once
+// produced; branches share the prefix rows by shared_ptr instead of copying).
+using ResidualRow = std::shared_ptr<std::vector<float>>;
 
 // Resident device slot ids for the Qwen4 GPU chain (>= kUserSlotBase; slots 0
 // and 1 are the runner's shared activation input / output staging).  Each slot
@@ -217,7 +224,7 @@ struct Qwen4Engine::Impl {
 
     // Trunk post-layer residual (pre output-HC-head) for every processed token,
     // used to seed the MTP cache and as the boundary h input. Index == position.
-    std::vector<std::vector<float>> trunk_res_hist;
+    std::vector<ResidualRow> trunk_res_hist;
 
     // PLE weights / metadata.
     const Tensor * tok_embd = nullptr;
@@ -266,15 +273,14 @@ struct Qwen4Engine::Impl {
     // Assigned in parse_config() from hc.count * hidden.
     int hc_dim = 0;
 
-
 int gdn_conv_channels () const ;
-
 
 int ple_hist_len () const ;
 
 int prefill_batch_run (const std::vector<int> & prompt_ids, int n_prompt) ;
+int prefill_plan_grid (int start_pos, int n_prompt, int chunk_cap,
+                       int * warm_out, int * end_batch_out) ;
 bool ensure_prefill_prob_state () ;
-
 
     bool dump_enabled = false;
 
@@ -289,7 +295,6 @@ bool ensure_prefill_prob_state () ;
     std::set<int> qsa_dump_pos;
 
     int qsa_topk_override = 0; // SI_QSA_TOPK_CELLS; 0 = GGUF indexer.top_k
-
 
 bool qsa_dump_on () const ;
 
@@ -373,6 +378,45 @@ bool qsa_dump_on () const ;
     int prefill_chunk = 0;
     int prefill_warm = 0;
     std::vector<float *> prefill_prob_state;  // [n_layer] device states [n_exp]
+
+    // ---- Cross-request prefix cache (multi-branch prefix tree) ----
+    struct PrefixBranch {
+        int id = 0;
+        std::vector<int> tokens;          // processed token history
+        std::vector<ResidualRow> residuals;
+        std::map<int, std::shared_ptr<PrefixCheckpoint>> checkpoints;
+        uint64_t last_used = 0;
+    };
+    std::map<int, std::shared_ptr<PrefixCheckpoint>> prefix_checkpoints;
+    std::map<int, std::shared_ptr<PrefixBranch>> prefix_branches;
+    std::map<uint64_t, std::shared_ptr<PrefixCheckpoint>> prefix_registry;
+    size_t prefix_cache_bytes = 0;
+    uint64_t prefix_next_checkpoint_id = 1;
+    uint64_t prefix_next_branch_table_id = 1;
+    int prefix_next_branch_id = 1;
+    uint64_t prefix_use_clock = 1;
+    PrefixRestoreSeed prefix_seed;
+    bool prefix_seed_pending = false;
+    int prefix_last_reuse_tokens = 0;
+    int prefix_last_prefill_done = 0;
+
+    bool prefix_cache_enabled() const;
+    void prefix_cache_clear();          // clear active + branches + registry
+    void prefix_cache_clear_active();   // clear active fields only
+    bool prefix_prepare_request(const std::vector<int> & prompt_ids, bool for_mtp);
+    bool prefix_capture_checkpoint(int position, const float * prev2,
+                                   const float * prev1, const uint8_t * has2,
+                                   const uint8_t * has1, int n_layer, int n_exp);
+    void prefix_maybe_capture(int position, bool full_chunk, const float * prev2,
+                              const float * prev1, const uint8_t * has2,
+                              const uint8_t * has1, int n_layer, int n_exp);
+    bool prefix_restore_checkpoint(const PrefixCheckpoint & ck, bool branch_switch);
+    bool prefix_archive_active_branch();
+    void prefix_prune_branches();
+    void prefix_collect_garbage();
+    void prefix_gc_budget();
+    void prefix_destroy_checkpoint(const std::shared_ptr<PrefixCheckpoint> & ck);
+    void prefix_reset_for_fresh_request();
     bool prefill_staged_active() const {
         return prefill_n_prompt > 0 && !prefill_prob_state.empty();
     }
@@ -505,28 +549,21 @@ ExpertPredictionMap parse_prediction_file (const std::string & path) ;
 // / configs directory.  Returns nullptr when no spec can be loaded.
 const ModelSpec * model_spec () ;
 
-
 void dump_i32 (const std::string & name, int il, const int * data, size_t n) ;
 
-
 void dump (const std::string & name, int il, const float * data, size_t n) ;
-
 
 Impl (const GgufModel & m, const Tokenizer & t, int n_threads, bool vb, bool gpu_requested,
          EngineRuntime * rt = nullptr) ;
 
-
 ~Impl () ;
-
 
 void init_gpu () ;
 
 // ---- Dynamic expert slot cache wiring (policy = ExpertSlotManager) ----
 void init_expert_cache () ;
 
-
 void configure_w4_chain () ;
-
 
 void * device_tensor (const Tensor & t) ;
 
@@ -535,33 +572,25 @@ void * device_tensor (const Tensor & t) ;
 // constant cache.
 void * device_host_ptr (const void * host, size_t bytes) ;
 
-
 void ensure_moe_scratch () ;
-
 
 const Tensor * expert_tensor (int il, int j) const ;
 
-
 size_t expert_slice_bytes (const Tensor & t) const ;
 
-
 const uint8_t * expert_slice_host (const Tensor & t, int e) const ;
-
 
 void ensure_slot_device (int il, int si) ;
 
 // Execute the copy ops emitted by plan_layer; map policy events to HIP.
 void execute_expert_ops (int il, const std::vector<ExpertCopyOp> & ops) ;
 
-
 void wait_demand_events (const std::vector<uint64_t> & policy_events) ;
 
 // Poll copy-stream prefetch events and promote Loading -> Ready.
 void poll_prefetch_events () ;
 
-
 void begin_token_experts () ;
-
 
 void end_token_experts () ;
 
@@ -574,25 +603,18 @@ const std::vector<uint16_t> * resolve_next_prediction (
 bool expert_slot_gemv (int il, int si, int j, const Tensor & t, int rows, int cols,
                           const float * x, float * y) ;
 
-
 std::string expert_stats_json () const ;
 
-
 std::string qsa_stats_json () const ;
-
 
 bool device_activation_enabled () const ;
 std::string gpu_chain_stats_json () const ;
 
-
 void set_external_prediction (const ExpertPredictionMap & prediction) ;
-
 
 static const Tensor & need (const GgufModel & m, const std::string & name) ;
 
-
 void parse_config () ;
-
 
 void bind_weights () ;
 
@@ -601,19 +623,14 @@ void bind_weights () ;
     // Structural mirror of the trunk non-recurrent (QSA) layer binding.
 void bind_mtp () ;
 
-
 void reset_state () ;
-
 
 void matvec_raw (const uint8_t * base, GgufType type, uint64_t cols, uint64_t rows,
                     const float * x, float * y) const ;
 
-
 void matvec (const Tensor & t, const float * x, float * y) const ;
 
-
 const uint8_t * expert_ptr (const Tensor & t, int e) const ;
-
 
 // W7-01 Stage-3 P2: launch the device HC-mix kernels and return the resident
 // mixed buffer.  When res_device is true the wide residual is read from
@@ -634,7 +651,6 @@ void hc_mix (const std::vector<float> & res, const HcW & w, std::vector<float> &
                 const char * tag, int il,
                 bool res_device = false, bool keep_inject_device = false) ;
 
-
 void hc_combine_w3 (std::vector<float> & res, const std::vector<float> & block,
                        const std::vector<float> & inject) ;
 
@@ -649,35 +665,26 @@ void hc_combine_device (const std::vector<float> * block_host,
 // Async upload the wide residual into kSlotHcRes (one-time init / PLE refresh).
 void hc_res_upload (const std::vector<float> & res) ;
 
-
 void hc_combine (std::vector<float> & res, const std::vector<float> & block,
                     const std::vector<float> & inject) ;
 
-
 void compute_ple_emb (int token_id, std::vector<float> & emb) ;
-
 
 void apply_ple_w3 (std::vector<float> & res, const std::vector<float> & emb, bool res_device = false) ;
 
-
 void apply_ple (std::vector<float> & res, const std::vector<float> & emb) ;
 
-
 void ensure_gdn_device_temps (const GdnDims & d, GdnDeviceState & gd) ;
-
 
 std::vector<float> gdn_forward_w3 (const LayerW & L, int il,
                                          const float * x_override = nullptr,
                                          float ** out_dev = nullptr) ;
 
-
 void sync_gdn_device_from_host (int il) ;
-
 
 std::vector<float> gdn_forward (const LayerW & L, int il,
                                       const float * x_override = nullptr,
                                       float ** out_dev = nullptr) ;
-
 
 struct QsaTokenBoundary {
     std::vector<int64_t> stats;
@@ -691,11 +698,9 @@ void ensure_qsa_device_temps (const QsaAttentionDims & ad, int cap_cells, int ca
 void qsa_token_boundary_request (std::vector<GpuDownload> & reqs, QsaTokenBoundary & b) ;
 void qsa_token_boundary_finish (int position, const QsaTokenBoundary & b) ;
 
-
 std::vector<float> qsa_forward_w2 (const LayerW & L, QsaState & st, int position, int il,
                                          const float * x_override = nullptr,
                                          float ** out_dev = nullptr) ;
-
 
 std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, int il,
                                       const float * x_override = nullptr,
@@ -707,9 +712,7 @@ std::vector<float> qsa_forward (const LayerW & L, QsaState & st, int position, i
         std::vector<float> probs;
     };
 
-
 W3Route moe_route_w3 (const LayerW & L, const float * x_dev, bool need_weights = true) ;
-
 
 std::vector<float> run_w3_shared_expert (const LayerW & L,
                                             float * routed_out_dev,
@@ -717,13 +720,11 @@ std::vector<float> run_w3_shared_expert (const LayerW & L,
                                             bool keep_device = false,
                                             float ** out_dev = nullptr) ;
 
-
 // Returns the device-resident grouped-MoE output (the shared expert consumes
 // it on the compute stream; the single host boundary happens afterwards).
 float * run_w4_routed_experts (
             const LayerW & L, int il, const std::vector<int> & experts,
             const std::vector<float> & probs, const float * x_dev) ;
-
 
 std::vector<float> moe_forward (const LayerW & L, int il,
                                       const float * x_override = nullptr,
@@ -732,7 +733,6 @@ std::vector<float> moe_forward (const LayerW & L, int il,
 std::vector<float> moe_forward_mode_a (const LayerW & L, int il,
                                       const float * x_dev, float ** out_dev,
                                       bool defer_end_step) ;
-
 
 const std::vector<float> & forward (int token_id) ;
 
@@ -769,9 +769,7 @@ const std::vector<float> & forward (int token_id) ;
         int pos = 0;
     };
 
-
 TargetSnapshot snapshot_target () const ;
-
 
 void restore_target (const TargetSnapshot & s) ;
 
@@ -786,12 +784,9 @@ void restore_target (const TargetSnapshot & s) ;
         bool tx_open = false;
     };
 
-
 TargetTxn begin_target_txn () ;
 
-
 void commit_target_txn (TargetTxn & t) ;
-
 
 void rollback_target_txn (TargetTxn & t) ;
 
@@ -833,7 +828,6 @@ void mtp_preinit_gpu () ;
     // speculative suffix on rollback; replays missing prefix positions using the
     // stored trunk residuals (the graph_mtp "prefill with target h" semantics).
 uint64_t mtp_seed_to (int target_len) ;
-
 
 std::vector<int> generate_greedy_mtp (const std::vector<int> & prompt_ids,
                                          int max_tokens, int D, MtpStats * st) ;

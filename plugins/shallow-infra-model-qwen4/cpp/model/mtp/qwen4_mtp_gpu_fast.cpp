@@ -30,13 +30,13 @@ void MtpGpuAdapter::fast_seed(int token_id, const std::vector<float> & h_in) {
     st_->run_fast_kind(token_id, h_in, 0);
 }
 int MtpGpuAdapter::fast_seed_batch(const std::vector<int> & history,
-                                   const std::vector<std::vector<float>> & h_hist,
+                                   const std::vector<ResidualRow> & h_hist,
                                    int start, int max_n) {
     return st_->fast_seed_batch(history, h_hist, nullptr, start, max_n);
 }
 int MtpGpuAdapter::fast_seed_batch_dev(
         const std::vector<int> & history,
-        const std::vector<std::vector<float>> & h_hist,
+        const std::vector<ResidualRow> & h_hist,
         const float * h_res_dev, int start, int max_n) {
     return st_->fast_seed_batch(history, h_hist, h_res_dev, start, max_n);
 }

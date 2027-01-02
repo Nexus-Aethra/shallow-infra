@@ -49,6 +49,7 @@ g++ -O3 -fPIC -std=c++17 -I. -I"$WT_ROOT/memory/include" -I"$KERNEL_INC" \
 W4_SRCS=(
   session/kv_page_store.cpp
   session/page_manager.cpp
+  session/page_manager_branch.cpp
   session/page_manager_tentative.cpp
   session/session_state.cpp
   session/session_state_layout.cpp
@@ -59,6 +60,7 @@ W4_SRCS=(
   expert/gpu_h2d_workers.cpp
   expert/expert_slot_pool.cpp
   expert/expert_slot_pool_load.cpp
+  expert/expert_checkpoint.cpp
   expert/expert_slot_map.cpp
   expert/expert_assignment.cpp
   expert/expert_slot_stats.cpp

@@ -816,7 +816,8 @@ bool qwen4_graph_decode_forward(Qwen4Engine::Impl & e, int token_id) {
     e.chain->pipe().endToken();
     qgraph_apply_counter_delta(e, P, key);
     ++e.chain->counters().w3_vec_ops;
-    e.trunk_res_hist.push_back(st->decode_res_host);
+    e.trunk_res_hist.push_back(
+        std::make_shared<std::vector<float>>(st->decode_res_host));
     e.history.push_back(token_id);
     ++e.pos;
     st->decode_last_graph = true;

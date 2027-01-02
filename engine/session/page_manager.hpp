@@ -177,6 +177,27 @@ public:
     // Pin the newest n logical pages of a session (LRU victim skip).
     void setPinTail(int session_id, int n_pages);
 
+    // ---- shared pages / branch tables (cross-session prefix reuse) --------
+    // Physical pages carry a reference count over all table mappings.  A
+    // branch table is an immutable snapshot of a session table's prefix
+    // mapping (logical page -> physical page); its references pin those
+    // physical pages so another session can truncate/overwrite its own table
+    // without corrupting the cached prefix.  Writing a page with refcount>1
+    // or branch refs through cowTouchPage() transparently copy-on-writes.
+    bool createBranch(int branch_id, int session_id, int n_tokens);
+    // Replace the session table's mapping with the branch snapshot truncated
+    // to n_tokens (n_tokens < 0 uses the branch's captured token count).
+    bool restoreBranch(int session_id, int branch_id, int n_tokens = -1);
+    bool destroyBranch(int branch_id);
+    bool branchExists(int branch_id) const;
+    int branchTokensValid(int branch_id) const;
+    int branchLogicalPages(int branch_id) const;
+    int32_t branchPhysicalPage(int branch_id, int logical_page) const;
+    size_t branchCount() const;
+    int physicalPageRefCount(int phys) const;
+    int physicalPageBranchRefCount(int phys) const;
+    bool logicalPageShared(int session_id, int logical_page) const;
+
     // ---- device block table (W2 contract) ----
     // Upload bt_host to the inactive device buffer asynchronously.  Returns
     // the copy event (0 on failure); the kernel must wait it before reading
@@ -261,6 +282,10 @@ public:
         uint64_t truncations = 0;
         uint64_t block_table_uploads = 0;
         uint64_t alloc_failures = 0;
+        uint64_t branches_created = 0;
+        uint64_t branches_restored = 0;
+        uint64_t branches_destroyed = 0;
+        uint64_t shared_cow_pages = 0;
     };
     const Stats & stats() const;
     void resetStats();
@@ -280,6 +305,16 @@ private:
         bool copy_to_host = false; // Loading: D2H eviction (vs H2D prefetch)
         uint64_t lease_id = 0;     // VramManager slot lease (0 = mock)
         bool retiring = false;     // lease retired, awaiting fence/reap
+        int refcount = 0;          // table mappings referencing this page
+        int branch_refs = 0;       // branch-table references (pin; no evict)
+    };
+
+    struct BranchTable {
+        int id = -1;
+        int source_session = -1;
+        int logical_pages = 0;
+        int tokens_valid = 0;
+        std::vector<int32_t> phys;
     };
 
     PageManagerConfig cfg_;
@@ -292,6 +327,7 @@ private:
     size_t pool_bytes_ = 0;
 
     std::unordered_map<int, std::unique_ptr<PageTable>> tables_;
+    std::unordered_map<int, std::unique_ptr<BranchTable>> branches_;
     std::vector<PhysPage> phys_;
     std::vector<int> free_list_;
     // (session, logical_page) -> host cold slot for evicted pages.
@@ -310,6 +346,12 @@ private:
     int allocPhysical(int session_id, int logical_page); // may evict; -1 fail
     int evictVictim(int protected_session);
     void releasePhysical(int phys, uint64_t fence_event = 0);
+    // Drop one mapping reference (branch_refs too when branch==true); when
+    // the last reference goes away the physical page is released (batched by
+    // callers that drop many references via defer_reap).
+    void dropPageRef(int phys, bool branch, bool defer_reap = false);
+    void freeSessionCold(int session_id);
+    PageTable * findTableMapping(int phys, int * logical_out = nullptr) const;
     void acquirePageLease(int phys, int session_id, int logical_page);
     size_t reapRetired();
     void syncBlockTableHost(PageTable & t);

@@ -18,6 +18,12 @@ using namespace pfutil;
 // precheck failure (before touching model state).
 int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                                          int n_prompt) {
+    // For a prefix-restored request pos/history already cover start_pos
+    // tokens; a disabled/unsupported batch path must return start_pos so the
+    // caller continues canonical forward at the right index.
+    const int start_pos = pos;
+    const int chunk_cap = env_chunk_tokens();
+    const bool host_prob_path = chunk_cap > 32;
     static const bool batch_on = [] {
         const char * e = std::getenv("SI_PREFILL_BATCH");
         return !(e && e[0] == '0');
@@ -30,7 +36,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     // the batched path, keeping the READY mask bit-identical between them.
     prefill_n_prompt = n_prompt > 0 ? n_prompt : 0;
     {
-        const int c = env_chunk_tokens();
+        const int c = chunk_cap;
         static const int mode_a_warmup_cfg = [] {
             const char * e = std::getenv("SI_W5_MODE_A_WARMUP");
             return e ? std::max(1, std::atoi(e)) : 16;
@@ -54,12 +60,12 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     }
     if (prefill_n_prompt > 0 && !ensure_prefill_prob_state())
         prefill_n_prompt = 0;
-    if (!batch_on || prompt_ids.empty() || n_prompt < 64) return 0;
+    if (!batch_on || prompt_ids.empty() || n_prompt < 64) return start_pos;
     if (!gpu || !chain || !runtime_ || !runtime_->experts() ||
         !runtime_->sessions() || !device_activation_enabled() || dump_enabled)
-        return 0;
+        return start_pos;
     auto * cache = runtime_->experts();
-    if (!cache->modeAEnabled()) return 0;
+    if (!cache->modeAEnabled()) return start_pos;
 
     const int hidden = cfg.hidden;
     const int hc = cfg.hc;
@@ -67,7 +73,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     const int topk = cfg.n_experts_used;
     const int ff = cfg.expert_ff;
     if (hidden <= 0 || hc <= 0 || hc_dim != hc * hidden || n_exp <= 0 ||
-        topk <= 0 || ff <= 0 || !tok_embd || !output_weight) return 0;
+        topk <= 0 || ff <= 0 || !tok_embd || !output_weight) return start_pos;
 
     const GdnDims gdims = make_gdn_dims(runtime_->spec().recurrent);
     const int gdn_qw = si::gdn_qkvz_width(gdims);
@@ -93,58 +99,58 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         const LayerW & L = layers[(size_t)il];
         if (!L.hc_attn.norm || !L.hc_ffn.norm || !q8_type(L.hc_attn.up) ||
             !q8_type(L.hc_ffn.up))
-            return 0;
+            return start_pos;
         const Tensor * ad = L.hc_attn.down_inject ? L.hc_attn.down_inject : L.hc_attn.head_down;
         const Tensor * fd = L.hc_ffn.down_inject ? L.hc_ffn.down_inject : L.hc_ffn.head_down;
         const size_t li_a = (size_t)cfg.hc_lr + (L.hc_attn.down_inject ? (size_t)hc : 0);
         const size_t li_f = (size_t)cfg.hc_lr + (L.hc_ffn.down_inject ? (size_t)hc : 0);
         if (!q8_type(ad) || !q8_type(fd) || ad->ne0() != (uint64_t)hc_dim ||
             fd->ne0() != (uint64_t)hc_dim || ad->rows() != li_a || fd->rows() != li_f)
-            return 0;
+            return start_pos;
         if (!q8_type(L.moe.gate_shexp) || !q8_type(L.moe.up_shexp) ||
             !q8_type(L.moe.down_shexp) || !L.moe.router ||
             !L.moe.shexp_gate_inp ||
             L.moe.gate_shexp->ne0() != (uint64_t)hidden ||
             L.moe.down_shexp->ne0() != (uint64_t)ff ||
             L.moe.down_shexp->rows() != (uint64_t)hidden)
-            return 0;
+            return start_pos;
         if (L.recr) {
             if (!q8_type(L.gdn.qkv_gate) || !q8_type(L.gdn.beta_alpha) ||
                 !q8_type(L.gdn.ssm_out) || !L.gdn.conv_weight ||
                 !L.gdn.dt_bias || !L.gdn.ssm_a || !L.gdn.ssm_norm)
-                return 0;
+                return start_pos;
             if (L.gdn.qkv_gate->ne0() != (uint64_t)hidden ||
                 L.gdn.beta_alpha->ne0() != (uint64_t)hidden ||
                 L.gdn.ssm_out->ne0() != (uint64_t)gdn_gw ||
                 L.gdn.ssm_out->rows() != (uint64_t)hidden ||
                 L.gdn.qkv_gate->rows() < (uint64_t)gdn_qw ||
                 L.gdn.beta_alpha->rows() < (uint64_t)(2 * gdims.n_v_heads))
-                return 0;
+                return start_pos;
             max_qkvz_rows = std::max(max_qkvz_rows, (size_t)L.gdn.qkv_gate->rows());
             max_ba_rows = std::max(max_ba_rows, (size_t)L.gdn.beta_alpha->rows());
         } else {
             if (!q8_type(L.qsa.wq) || !q8_type(L.qsa.wk) || !q8_type(L.qsa.wv) ||
                 !q8_type(L.qsa.wo) || !L.qsa.q_norm || !L.qsa.k_norm)
-                return 0;
+                return start_pos;
             if ((size_t)L.qsa.wq->rows() != (size_t)q_row ||
                 L.qsa.wq->ne0() != (uint64_t)hidden ||
                 L.qsa.wk->rows() != (uint64_t)kv_dim ||
                 L.qsa.wv->rows() != (uint64_t)kv_dim ||
                 L.qsa.wo->ne0() != (uint64_t)(nq * hd) ||
                 L.qsa.wo->rows() != (uint64_t)hidden)
-                return 0;
+                return start_pos;
             if (L.qsa.idx_q && L.qsa.idx_k) {
                 if ((size_t)L.qsa.idx_k->rows() != (size_t)idim ||
                     (size_t)L.qsa.idx_q->rows() != (size_t)(inh * idim) ||
                     L.qsa.idx_k->ne0() != (uint64_t)hidden ||
                     L.qsa.idx_q->ne0() != (uint64_t)hidden ||
                     !L.qsa.idx_k_norm || !L.qsa.idx_q_norm)
-                    return 0;
+                    return start_pos;
             }
             auto * pm = runtime_->pageManagerForLayer(il);
-            if (!pm) return 0;
+            if (!pm) return start_pos;
             const int kp = L.qsa.kpool > 0 ? L.qsa.kpool : cfg.compress_ratio;
-            if (kp <= 0) return 0;
+            if (kp <= 0) return start_pos;
             const int pt = pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
             const size_t cap_cells = (size_t)pm->config().max_logical_pages * (size_t)pt;
             const size_t cap_pools = (cap_cells + (size_t)kp - 1) / (size_t)kp;
@@ -161,35 +167,12 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         }
     }
 
-    // Warmup single-token forwards so Mode A warmup gate is passed, GDN/QSA
-    // device states and temps are initialized, and pos/history align.
-    static const int mode_a_warmup = [] {
-        const char * e = std::getenv("SI_W5_MODE_A_WARMUP");
-        return e ? std::max(1, std::atoi(e)) : 16;
-    }();
-    int w_need = 0;
-    if (moe_mode_a_seq <= static_cast<uint64_t>(mode_a_warmup))
-        w_need = mode_a_warmup - static_cast<int>(moe_mode_a_seq) + 1;
-    bool temps_ready = true;
-    for (int il = 0; il < cfg.n_layer; ++il) {
-        const LayerW & L = layers[(size_t)il];
-        if (L.recr) {
-            const GdnDeviceState & gds = gdn_dev[(size_t)L.gdn_idx];
-            if (!gds.ready || !gds.state) { temps_ready = false; break; }
-        } else {
-            if (!qsa_dev[(size_t)L.qsa_idx].ready) { temps_ready = false; break; }
-        }
-    }
-    if (!temps_ready) w_need = std::max(w_need, 2);
-    w_need = std::max(w_need, 1);  // ensure fresh device states this session
-    const int end_batch = n_prompt - 1;  // last prompt token uses canonical forward
-    // Staged prefill anchors the chunk grid at the first Mode A token; only
-    // the pre-staged path needs the legacy moe_mode_a_seq warmup count.
-    const int warm = prefill_staged_active() ? prefill_warm
-                                             : std::max(w_need, prefill_warm);
-    if (warm < 0 || warm >= end_batch - 4) return 0;
-
-    const int chunk_cap = env_chunk_tokens();
+    // Fresh requests warm 16 canonical forwards; prefix-restored requests
+    // must start on the same full-prefill chunk grid and reuse restored state.
+    int warm = 0;
+    int end_batch = n_prompt - 1;
+    if (prefill_plan_grid(start_pos, n_prompt, chunk_cap, &warm, &end_batch) != 0)
+        return start_pos;
     const int pool_step = prefill_chunk;  // fixed staged-pool/MoE sub-window
     auto * sessions = runtime_->sessions();
     const int sid = runtime_->sessionId();
@@ -208,13 +191,15 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     size_t free_b = 0, tot_b = 0;
     if (si_hip_gfx906_device_meminfo(&free_b, &tot_b) != 0 ||
         free_b < est_bytes + (size_t)256 * 1024 * 1024)
-        return 0;
+        return start_pos;
 
     auto tn = [&]() { return std::chrono::steady_clock::now(); };
     auto t_start = tn(), hp_t = t_start;
     prefill_total_ms = 0.0;
-    for (int i = 0; i < warm; ++i) forward(prompt_ids[(size_t)i]);
-    mtp_prefill_seed_warm(warm);
+    if (start_pos == 0) {
+        for (int i = 0; i < warm; ++i) forward(prompt_ids[(size_t)i]);
+        mtp_prefill_seed_warm(warm);
+    }
     static const bool hprof = std::getenv("SI_PREFILL_HOST_PROF") != nullptr;
     double hp_warm = std::chrono::duration<double, std::milli>(tn() - hp_t).count(); hp_t = tn();
 
@@ -257,6 +242,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     pool_tk.init(gpu, b_probs, b_tok_e, b_tok_w, n_exp, topk);
     ModeAProbHost prob_host;
     prob_host.init(gpu, sc, cfg.n_layer, n_exp, max_moe_subs);
+    prob_host.seed_from_prefix(host_prob_path, prefix_seed_pending,
+                               prefix_seed, cfg.n_layer, n_exp);
     static const int merge_cfg = [] {
         const char * e = std::getenv("SI_PREFILL_MOE_RUNMERGE");
         return e ? std::atoi(e) : -1;
@@ -423,7 +410,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                                 b_tok_e, b_tok_w, hidden, topk);
     });
     ModeAPreEvictHookGuard moe_hook_guard(cache);
-    int cur_pos = warm;  // chunk loop = aligned prefill grid from warm
+    int cur_pos = start_pos > 0 ? start_pos : warm;  // aligned prefill grid
     while (cur_pos + 1 < end_batch) {
         const int m = std::min(chunk_cap, end_batch - cur_pos);
         if (m <= 1) break;
@@ -739,7 +726,6 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
             const bool moe_merge_windows =
                 (m > pool_step) && !moe_batch_windows &&
                 (merge_cfg > 0 || (merge_cfg < 0 && chunk_cap > 32));
-            const bool host_prob_path = chunk_cap > 32;
             int prob_n_win = 1;
             if (host_prob_path) {
                 prob_n_win = (m + pool_step - 1) / pool_step;
@@ -856,9 +842,9 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                               res_chunk.size() * sizeof(float)))
                 throw std::runtime_error("prefill batch residual capture failed");
             for (int i = 0; i < m; ++i)
-                trunk_res_hist.emplace_back(
+                trunk_res_hist.push_back(std::make_shared<std::vector<float>>(
                     res_chunk.begin() + (size_t)i * (size_t)hc_dim,
-                    res_chunk.begin() + (size_t)(i + 1) * (size_t)hc_dim);
+                    res_chunk.begin() + (size_t)(i + 1) * (size_t)hc_dim));
         }
         cache->endStep();
         prof.finish_chunk(prof.active, m);
@@ -870,6 +856,11 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
         cur_pos += m;
         prefill_batch_tokens += (uint64_t)m;
         ++prefill_batch_chunks;
+        if (host_prob_path && m == chunk_cap) {
+            prefix_maybe_capture(pos, true, prob_host.prev2.data(),
+                                 prob_host.prev1.data(), prob_host.has2.data(),
+                                 prob_host.has1.data(), cfg.n_layer, n_exp);
+        }
         if (hprof) { double dt = std::chrono::duration<double, std::milli>(tn() - hp_t).count(); hp_t = tn();
             std::fprintf(stderr, "[hp] chunk %llu %.2f ms\n", (unsigned long long)prefill_batch_chunks, dt); }
     }

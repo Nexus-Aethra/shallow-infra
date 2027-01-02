@@ -85,7 +85,13 @@ public:
     Qwen4Engine & operator=(const Qwen4Engine &) = delete;
 
     const Qwen4Config & config() const;
+    // Explicit hard reset: clears model/session/expert state and the
+    // cross-request prefix cache.
     void reset();
+    // Request entry point: reuse a cached token-prefix checkpoint when the
+    // new prompt extends a previously processed prefix (GPU MTP path), else
+    // fall back to reset().  Call instead of reset() before prefill/generate.
+    void prepare_request(const std::vector<int> & prompt_ids, bool for_mtp);
     // Optional one-time preload of the MTP GPU adapter (private draft expert
     // weights / QSA pools) during model initialization, outside first-token
     // latency.  Lazy init still works if this is not called.

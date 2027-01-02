@@ -22,7 +22,7 @@
 namespace si {
 
 int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
-                                 const std::vector<std::vector<float>> & h_hist,
+                                 const std::vector<ResidualRow> & h_hist,
                                  const float * h_res_dev, int start,
                                  int max_n) {
     if (max_n <= 0) return 0;
@@ -30,9 +30,11 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
     if (h_res_dev && (fault_mode != 0 || max_n < 8)) return 0;
     if (fault_mode != 0 || max_n < 8) {
         int done = 0;
-        for (; done < max_n; ++done)
-            run_fast_kind(history[(size_t)(start + done)],
-                          h_hist[(size_t)(start + done)], 0);
+        for (; done < max_n; ++done) {
+            const ResidualRow & row = h_hist[(size_t)(start + done)];
+            if (!row) throw std::runtime_error("mtp-seed-batch: missing residual row");
+            run_fast_kind(history[(size_t)(start + done)], *row, 0);
+        }
         return done;
     }
     if (!ensure_session())
@@ -90,7 +92,8 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
             for (int i = 0; i < n; ++i) {
                 if (h_bad.load(std::memory_order_relaxed)) continue;
                 const int tok = history[(size_t)(start + i)];
-                if (static_cast<int>(h_hist[(size_t)(start + i)].size()) != HC) {
+                if (!h_hist[(size_t)(start + i)] ||
+                    static_cast<int>(h_hist[(size_t)(start + i)]->size()) != HC) {
                     h_bad.store(true, std::memory_order_relaxed);
                     continue;
                 }
@@ -108,11 +111,12 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
         for (int i = 0; i < n; ++i) {
             if (h_bad.load(std::memory_order_relaxed)) continue;
             const int tok = history[(size_t)(start + i)];
-            const std::vector<float> & hi = h_hist[(size_t)(start + i)];
-            if (static_cast<int>(hi.size()) != HC) {
+            const ResidualRow & rowp = h_hist[(size_t)(start + i)];
+            if (!rowp || static_cast<int>(rowp->size()) != HC) {
                 h_bad.store(true, std::memory_order_relaxed);
                 continue;
             }
+            const std::vector<float> & hi = *rowp;
             std::vector<float> emb((size_t)H), en((size_t)H), hn((size_t)HC);
             dequantize_row(tok_embd_data + (uint64_t)tok * tok_embd_row_bytes,
                            tok_embd_type, (size_t)H, emb.data());
@@ -264,8 +268,9 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
     const auto t_dbg_launch = std::chrono::steady_clock::now();
     for (int i = 0; i < n; ++i) {
         const size_t si = (size_t)(start + i);
+        if (!h_hist[si]) throw std::runtime_error("mtp-seed-batch: missing residual row");
         primary_inputs.push_back(MtpReplayInput::borrow(
-            history[si], h_hist[si].data(), h_hist[si].size()));
+            history[si], h_hist[si]->data(), h_hist[si]->size()));
     }
     committed_steps += (uint64_t)n;
     steps += (uint64_t)n;

@@ -2,6 +2,7 @@
 #include "gpu/gpu.hpp"
 #include "core/qwen4_impl.hpp"
 #include "runtime/qwen4_graph.hpp"
+#include "mtp/qwen4_mtp_gpu.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
 
     void Qwen4Engine::Impl::reset_state() {
         qwen4_graph_reset(*this);
+        prefix_cache_clear_active();
         for (auto & g : gdn_states) {
             g.conv_hist.assign((size_t)gdn_conv_channels() * (cfg.ssm_conv_k - 1), 0.0f);
             g.ssm.assign((size_t)cfg.n_ssm_v_heads * cfg.ssm_head_dim * cfg.ssm_head_dim, 0.0f);
@@ -52,6 +54,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         pos = 0;
         logits.clear();
         trunk_res_hist.clear();
+        if (mtp_gpu) mtp_gpu->truncate_to(0);
         mtp_qsa = QsaState{};
         mtp_pos = 0;
         mtp_h.clear();
@@ -200,7 +203,8 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
         // before the output HC head. Indexed by the position just processed.
         // In device-activation mode host `res` is refreshed by the TOKEN-boundary
         // D2H below, so defer the push until that sync completes.
-        if (!dev_act) trunk_res_hist.push_back(res);
+        if (!dev_act)
+            trunk_res_hist.push_back(std::make_shared<std::vector<float>>(res));
 
         HcW head;
         head.norm = head_norm;
@@ -289,7 +293,7 @@ static inline double perf_ms(std::chrono::steady_clock::time_point t0) {
             if (runtime_->experts()) runtime_->experts()->endStep();
             chain->pipe().endToken();
             ++chain->counters().w3_vec_ops;  // head HC mix launch parity with legacy
-            trunk_res_hist.push_back(res);
+            trunk_res_hist.push_back(std::make_shared<std::vector<float>>(res));
         } else {
             hc_mix(res, head, inject, "head", -1); // result in mixed_
             dump("result_norm", -1, mixed_.data(), mixed_.size());
