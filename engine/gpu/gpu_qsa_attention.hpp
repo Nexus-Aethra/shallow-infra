@@ -119,6 +119,7 @@ struct QsaAttentionArgs {
     bool has_gate = false;
     float scale = 0.0f;  // 0 -> 1/sqrt(head_dim)
     int kv_elem_bytes = 4;        // 4 = f32 KV pool, 2 = f16 KV pool
+    bool prefer_fast_f32 = false; // opt-in fast split-K path for f32 KV
     void * part_scratch = nullptr; // per-layer split-K scratch (multi-instance safe)
     size_t part_scratch_bytes = 0;
     // Reserved row-batch/tree metadata (see QsaQkPreprocessArgs).

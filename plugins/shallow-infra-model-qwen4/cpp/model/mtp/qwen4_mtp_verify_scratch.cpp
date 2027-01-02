@@ -161,6 +161,11 @@ void Qwen4Engine::Impl::mtp_verify_alloc_scratch(MtpVerifyScratch & s, int cap_m
     s.q_ccnt = s.alloc_i(M);
     s.b_head_logits = s.alloc_f(M * (size_t)s.vocab);
     s.b_argmax = s.alloc_i(M);
+    const size_t qsa_part_floats =
+        (size_t)16 * M * (size_t)s.n_heads * (size_t)s.head_dim +
+        (size_t)16 * M * (size_t)s.n_heads * 2;
+    s.b_qsa_part = s.alloc_f(qsa_part_floats);
+    s.b_qsa_part_bytes = qsa_part_floats * sizeof(float);
 
     s.h_emb.resize(M * (size_t)s.hidden);
     s.h_ple.resize(s.has_ple ? M * (size_t)s.ple_dim : 0);

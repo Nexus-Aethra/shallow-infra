@@ -166,7 +166,7 @@ struct MtpGpuState {
     // Inputs of committed non-shadow steps in position order.  Truncated to
     // target_len on seed rollback; consumed once by the auto-mode CPU fallback
     // to deterministically rebuild the host QSA/MoE cache.
-    std::vector<std::pair<int, std::vector<float>>> primary_inputs;
+    std::vector<MtpReplayInput> primary_inputs;
 
     // W2 indexer pools: prefer the SessionManager MTP slot (W4 session
     // buffer); fall back to a private scratch allocation if unavailable.
@@ -223,7 +223,7 @@ struct MtpGpuState {
     bool hnext_prev_valid = false;
 
     // Batched MTP prefix seed scratch (cap = kSeedCap tokens per call).
-    static constexpr int kSeedCap = 64;
+    static constexpr int kSeedCap = 256;
     static constexpr size_t kSeedWsFloats = 4ull * 1024 * 1024;
     float * dv_seed_eh = nullptr;
     float * dv_seed_res = nullptr;
@@ -239,8 +239,24 @@ struct MtpGpuState {
     float * dv_seed_ws = nullptr;
     float * seed_eh_map_host[2] = {nullptr, nullptr};
     float * seed_eh_map_dev[2] = {nullptr, nullptr};
+    float * seed_en_map_host[2] = {nullptr, nullptr};
+    float * seed_en_map_dev[2] = {nullptr, nullptr};
     uint64_t seed_eh_ev[2] = {0, 0};
     int seed_eh_slot = 0;
+
+    // One-time dequantized BF16 copies of the MTP block's Q5_K/Q4_K/Q6_K
+    // weights used only by batched seed (JIT-cached in mtp_scratch; the draft
+    // path keeps the original quantized weights).  Empty when disabled or if
+    // allocation fell back to the quant path.
+    struct SeedWeightCopy {
+        const void * src = nullptr;
+        void * dev = nullptr;
+        size_t bytes = 0;
+    };
+    std::vector<SeedWeightCopy> seed_weight_copies;
+    bool seed_weights_ready = false;
+    bool seed_cache_f16 = false;     // cached copy format actually uploaded
+    uint32_t seed_cache_gen = 0;     // tuning generation used to build the cache
 
     bool init_device_chain(std::string * err);
     void release_device_chain();
@@ -251,9 +267,17 @@ struct MtpGpuState {
     const int32_t * refresh_mtp_block_table();
     // Batched prefix seed: feed history[start..start+n) (max kSeedCap) in one
     // stream of batched kernels, returning the count seeded.
+    // When h_res_dev is non-null it points at [max_n][hc_dim] device
+    // residuals for tokens [start, start+max_n) and the eh_proj input is
+    // built on device (rmsnorm + pack) instead of host-mapped memory.
     int fast_seed_batch(const std::vector<int> & history,
                         const std::vector<std::vector<float>> & h_hist,
-                        int start, int max_n);
+                        const float * h_res_dev, int start, int max_n);
+    // Build/free the optional BF16 seed-weight copies; lookup returns the
+    // dequantized device pointer for a cached Tensor or nullptr.
+    void ensure_seed_weights();
+    void release_seed_weights();
+    void * seed_weight_bf16(const Tensor & w) const;
 
     // Latest step outputs (used by the A/B comparator).
     std::vector<float> logits;
@@ -298,7 +322,7 @@ struct MtpGpuState {
     void compare_cpu(const std::vector<float> & cpu_logits);
     void write_summary();
 
-    std::vector<std::pair<int, std::vector<float>>> take_inputs() {
+    std::vector<MtpReplayInput> take_inputs() {
         return std::move(primary_inputs);
     }
 };

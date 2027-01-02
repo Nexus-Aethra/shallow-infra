@@ -359,6 +359,77 @@ __global__ void __launch_bounds__(64) prefill_hc_combine_norm_kernel(
         yr[i] = rr[i] * inv * wr[i];
 }
 
+
+// Vectorized combine + norm for small hidden (<=2048, multiple of 4).  One
+// 256-thread block per (token, stream) row: 8 floats per thread held in
+// registers across the FP32 reduction, so the combine/norm pair is a single
+// pass over res/block/norm/xn.  Matches the exact element update
+// res += block * 2*sigmoid(inject) and RMSNorm math (different sum order).
+__global__ void __launch_bounds__(256) prefill_hc_combine_norm_fast_kernel(
+    float * __restrict__ res, const float * __restrict__ block,
+    const float * __restrict__ inject, const float * __restrict__ norm_w,
+    float * __restrict__ xn, int m, int hc, int hidden, float eps) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= m * hc) return;
+    const int t = row / hc;
+    const int c = row - t * hc;
+    const float gain =
+        2.0f * w3::sigmoid_stable_f32(inject[static_cast<size_t>(t) * hc + c]);
+    const int tid = static_cast<int>(threadIdx.x);
+    float * rr = res + static_cast<size_t>(row) * hidden;
+    const float * br = block + static_cast<size_t>(t) * hidden;
+    const float * wr = norm_w + static_cast<size_t>(c) * hidden;
+    float * yr = xn + static_cast<size_t>(row) * hidden;
+    const int hv = hidden >> 2;
+    float v[8];
+    float sum = 0.0f;
+    int nv = 0;
+    for (int i = tid; i < hv; i += 256) {
+        float4 b;
+        __builtin_memcpy(&b, br + static_cast<size_t>(i) * 4, 16);
+        float4 r;
+        __builtin_memcpy(&r, rr + static_cast<size_t>(i) * 4, 16);
+        r.x += b.x * gain;
+        r.y += b.y * gain;
+        r.z += b.z * gain;
+        r.w += b.w * gain;
+        __builtin_memcpy(rr + static_cast<size_t>(i) * 4, &r, 16);
+        v[nv * 4 + 0] = r.x;
+        v[nv * 4 + 1] = r.y;
+        v[nv * 4 + 2] = r.z;
+        v[nv * 4 + 3] = r.w;
+        sum += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        ++nv;
+    }
+    __shared__ float wsum[4];
+    __shared__ float inv_s;
+    const int lane = tid & 63;
+    const int wid = tid >> 6;
+    for (int off = 32; off > 0; off >>= 1) sum += __shfl_xor(sum, off, 64);
+    if (lane == 0) wsum[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 4) ? wsum[lane] : 0.0f;
+        for (int off = 2; off > 0; off >>= 1) s += __shfl_xor(s, off);
+        if (lane == 0)
+            inv_s = rsqrtf(s / static_cast<float>(hidden) + eps);
+    }
+    __syncthreads();
+    const float inv = inv_s;
+    int nv2 = 0;
+    for (int i = tid; i < hv; i += 256) {
+        float4 w;
+        __builtin_memcpy(&w, wr + static_cast<size_t>(i) * 4, 16);
+        float4 o;
+        o.x = v[nv2 * 4 + 0] * inv * w.x;
+        o.y = v[nv2 * 4 + 1] * inv * w.y;
+        o.z = v[nv2 * 4 + 2] * inv * w.z;
+        o.w = v[nv2 * 4 + 3] * inv * w.w;
+        __builtin_memcpy(yr + static_cast<size_t>(i) * 4, &o, 16);
+        ++nv2;
+    }
+}
+
 // Deterministic per-row running mean used to build a chunk-level router-prob
 // aggregate shared by the canonical and batched prefill paths.  Canonical
 // calls it with m=1, start_count=pos%C; batched calls it with m=chunk rows and
@@ -434,8 +505,9 @@ extern "C" int si_hip_gfx906_prefill_hc_prepare_batch_f32(
     if (!stream || !li || !lo || m <= 0 || low_rank <= 0 || hc <= 0) return -1001;
     if (has_inject && !inject) return -1001;
     const size_t n = static_cast<size_t>(m) * (low_rank > hc ? low_rank : hc);
-    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
-    prefill_hc_prepare_kernel<<<blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+    const int threads = n >= 8192 ? 256 : 64;
+    const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
+    prefill_hc_prepare_kernel<<<blocks, threads, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         li, lo, inject, m, low_rank, hc, inv_hc, has_inject);
     return hipGetLastError() == hipSuccess ? 0 : -1000;
 }
@@ -447,8 +519,9 @@ extern "C" int si_hip_gfx906_prefill_hc_mix_batch_f32(
         return -1001;
     size_t n = static_cast<size_t>(m) * hidden;
     if ((hidden & 3) == 0) n >>= 2;
-    const unsigned blocks = static_cast<unsigned>((n + 255) / 256);
-    prefill_hc_mix_kernel<<<blocks, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+    const int threads = n >= 16384 ? 256 : 64;
+    const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
+    prefill_hc_mix_kernel<<<blocks, threads, 0, reinterpret_cast<hipStream_t>(stream)>>>(
         xn, gate, mixed, m, hc, hidden);
     return hipGetLastError() == hipSuccess ? 0 : -1000;
 }
@@ -478,9 +551,15 @@ extern "C" int si_hip_gfx906_prefill_hc_combine_norm_batch_f32(
         hc <= 0 || hidden <= 0)
         return -1001;
     const unsigned rows = static_cast<unsigned>(m * hc);
-    prefill_hc_combine_norm_kernel<<<rows, 64, 0,
-        reinterpret_cast<hipStream_t>(stream)>>>(
-        res, block, inject, norm_w, xn, m, hc, hidden, eps);
+    if (hidden <= 2048 && (hidden & 3) == 0) {
+        prefill_hc_combine_norm_fast_kernel<<<rows, 256, 0,
+            reinterpret_cast<hipStream_t>(stream)>>>(
+            res, block, inject, norm_w, xn, m, hc, hidden, eps);
+    } else {
+        prefill_hc_combine_norm_kernel<<<rows, 64, 0,
+            reinterpret_cast<hipStream_t>(stream)>>>(
+            res, block, inject, norm_w, xn, m, hc, hidden, eps);
+    }
     return hipGetLastError() == hipSuccess ? 0 : -1000;
 }
 extern "C" int si_hip_gfx906_prefill_prob_mean_update_f32(

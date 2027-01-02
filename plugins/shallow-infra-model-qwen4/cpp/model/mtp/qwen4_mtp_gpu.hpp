@@ -30,6 +30,34 @@ namespace si {
 
 struct MtpGpuState;
 
+// One recorded MTP step for CPU replay after a GPU fault.  Seed-batch tokens
+// borrow the engine's residual vectors (already resident as trunk_res_hist)
+// instead of duplicating 32 KiB per prompt token into the adapter.
+struct MtpReplayInput {
+    int token = 0;
+    const float * borrowed = nullptr;
+    size_t borrowed_n = 0;
+    std::vector<float> owned;
+
+    MtpReplayInput() = default;
+    MtpReplayInput(int t, const std::vector<float> & v)
+        : token(t), owned(v) {}
+    MtpReplayInput(int t, std::vector<float> && v)
+        : token(t), owned(std::move(v)) {}
+    static MtpReplayInput borrow(int t, const float * p, size_t n) {
+        MtpReplayInput r;
+        r.token = t;
+        r.borrowed = p;
+        r.borrowed_n = n;
+        return r;
+    }
+    std::vector<float> take() {
+        if (borrowed)
+            return std::vector<float>(borrowed, borrowed + borrowed_n);
+        return std::move(owned);
+    }
+};
+
 class MtpGpuAdapter {
 public:
     explicit MtpGpuAdapter(Qwen4Engine::Impl & impl);
@@ -55,6 +83,9 @@ public:
     int fast_seed_batch(const std::vector<int> & history,
                         const std::vector<std::vector<float>> & h_hist,
                         int start, int max_n);
+    int fast_seed_batch_dev(const std::vector<int> & history,
+                            const std::vector<std::vector<float>> & h_hist,
+                            const float * h_res_dev, int start, int max_n);
     void fast_advance(int token_id, const std::vector<float> & h_in);
     int fast_argmax(int token_id, const std::vector<float> & h_in);
 
@@ -83,7 +114,7 @@ public:
     // Move out the (token, h_in) inputs of committed non-shadow steps, in
     // position order.  Used by the auto-mode CPU fallback to rebuild the host
     // QSA cache deterministically before re-running the failed step.
-    std::vector<std::pair<int, std::vector<float>>> take_replay_inputs();
+    std::vector<MtpReplayInput> take_replay_inputs();
 
 private:
     std::unique_ptr<MtpGpuState> st_;

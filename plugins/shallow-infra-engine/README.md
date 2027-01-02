@@ -27,5 +27,12 @@ bash plugins/shallow-infra-engine/build_clevis_plugin.sh
 创建/嵌入 memory 服务或自行分配全局显存，只提供模型实现和每卡原始设备/算子能力。
 
 RPC 方法（控制面）：`info state reset begin_step end_step step kv_tentative hip_info
-nexus_map_attach nexus_map_detach upload_complete`。CPU/无卡环境可只调用 `info` 验证插件加载，
+nexus_map_attach nexus_map_detach upload_complete config set_config`。CPU/无卡环境可只调用 `info` 验证插件加载，
 不会初始化 GPU。
+
+MTP 调优配置：`config` 返回 `{"ok":true,"config":{...}}`；`set_config` 接收同样字段的 JSON 补丁
+（`mtp_verify_share_experts`、`mtp_verify_cell_reuse`、`mtp_seed_f16`、`mtp_seed_bf16`、
+`mtp_seed_threads`），透传给 model 插件的 `si_model_qwen4_config_get/set` 纯 C ABI（结构体
+`si_model_qwen4_config_t` 定义在 `plugins/shallow-infra-model-qwen4/cpp/plugin/model_qwen4_api.h`）。
+默认值为精确路径；前两项为近似开关（默认 0），`mtp_seed_bf16` 默认 1。运行时修改在下一步
+verify/seed 生效，seed 权重格式变化会自动重建缓存。

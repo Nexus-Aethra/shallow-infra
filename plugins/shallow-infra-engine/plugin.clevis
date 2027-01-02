@@ -17,4 +17,6 @@ provide /shallow-infra/engine 1 {
   rpc nexus_map_attach(bytes) -> bytes
   rpc nexus_map_detach(bytes) -> bytes
   rpc upload_complete(bytes) -> bytes
+  rpc config(bytes) -> bytes
+  rpc set_config(bytes) -> bytes
 }

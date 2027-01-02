@@ -14,7 +14,7 @@ namespace shallow_infra_engine {
 inline constexpr const char* PLUGIN_ID = "shallow-infra-engine";
 inline constexpr const char* PLUGIN_VERSION = "0.1.0";
 inline constexpr const char* PLUGIN_DESCRIPTION = "Shallow Infra engine plugin (single owner): process-wide EngineRuntime, memory service/VRAM manager, session/expert/KV/GDN/indexer scheduling, model-plugin orchestration and MI50 per-card backend binding";
-inline constexpr ::std::uint64_t INTERFACE_HASH = 0x423fc6c1855cb6b8ULL;
+inline constexpr ::std::uint64_t INTERFACE_HASH = 0xc209b5f95d39f1edULL;
 inline constexpr ::std::uint32_t STATE_SCHEMA = 1u;
 inline constexpr const char* PACKAGE_NAME = "shallow_infra_engine";
 

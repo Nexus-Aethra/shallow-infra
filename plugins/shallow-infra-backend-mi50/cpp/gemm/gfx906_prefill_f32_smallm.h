@@ -11,6 +11,9 @@ extern "C" {
 int si_hip_gfx906_prefill_f32_smallm_on_stream(
     void * stream, const float * w_dev, const float * x_dev, float * y_dev,
     float * ws_dev, int rows, int cols, int m, int kps, int n_split);
+int si_hip_gfx906_prefill_f32_smallm_fast_on_stream(
+    void * stream, const float * w_dev, const float * x_dev, float * y_dev,
+    int rows, int cols, int m);
 
 #ifdef __cplusplus
 }

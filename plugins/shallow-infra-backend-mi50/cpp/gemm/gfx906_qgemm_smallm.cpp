@@ -12,6 +12,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstdlib>
+
 namespace {
 
 constexpr int kTileCols = 1024;
@@ -197,6 +199,28 @@ extern "C" int si_hip_gfx906_qgemm_smallm_q8_2d_on_stream(
     if (y_row_stride <= 0) y_row_stride = rows;
     if (x_row_stride < cols || y_row_stride < rows) return -1004;
     if ((x_row_stride & 3) != 0) return -1004;
+    // Int8 sdot4 kernel is the default Q8 small-M path (exact arithmetic,
+    // faster weight streaming on gfx906).
+    if ((size_t)rows * (size_t)cols >= 262144 &&
+        si_hip_gfx906_qgemm_smallm_q8_sdot_try_on_stream(
+            stream, w_dev, x_dev, y_dev, rows, cols, m, row_bytes,
+            x_row_stride, y_row_stride) == 0)
+        return 0;
+    static const bool wide_fast_on = [] {
+        const char * e = std::getenv("SI_Q8_SMALLM_WIDE_FAST");
+        return e && e[0] == '1';
+    }();
+    if (wide_fast_on && rows >= 512 && cols >= 1024 &&
+        si_hip_gfx906_qgemm_smallm_q8_wide_on_stream(
+            stream, w_dev, x_dev, y_dev, rows, cols, m, row_bytes,
+            x_row_stride, y_row_stride) == 0)
+        return 0;
+    // Narrow-row fast kernel is the default for rows < 512.
+    if (rows < 512 && cols >= 1024 &&
+        si_hip_gfx906_qgemm_smallm_q8_rows_fast_on_stream(
+            stream, w_dev, x_dev, y_dev, rows, cols, m, row_bytes,
+            x_row_stride, y_row_stride) == 0)
+        return 0;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
     if (cols <= 256) {

@@ -24,6 +24,20 @@ int si_hip_gfx906_qgemm_smallm_q8_2d_on_stream(
     void * stream, const void * w_dev, const float * x_dev, float * y_dev,
     int rows, int cols, int m, size_t row_bytes,
     int x_row_stride, int y_row_stride);
+int si_hip_gfx906_qgemm_smallm_q8_rows_fast_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    int rows, int cols, int m, size_t row_bytes,
+    int x_row_stride, int y_row_stride);
+int si_hip_gfx906_qgemm_smallm_q8_wide_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    int rows, int cols, int m, size_t row_bytes,
+    int x_row_stride, int y_row_stride);
+// Two-level int8 sdot4 fast path (requires cols%256==0 and 16B-aligned w/x).
+// Returns nonzero without launching when the shape/layout is unsupported.
+int si_hip_gfx906_qgemm_smallm_q8_sdot_try_on_stream(
+    void * stream, const void * w_dev, const float * x_dev, float * y_dev,
+    int rows, int cols, int m, size_t row_bytes,
+    int x_row_stride, int y_row_stride);
 
 #ifdef __cplusplus
 }

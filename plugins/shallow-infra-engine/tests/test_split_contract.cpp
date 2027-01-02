@@ -1,5 +1,7 @@
 // CPU-only contract probe for the three-plugin split:
 // engine (single runtime/memory owner) + Qwen4 model + per-card MI50 backend.
+#include "../../shallow-infra-model-qwen4/cpp/plugin/model_qwen4_api.h"
+
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -55,6 +57,35 @@ int main(int argc, char ** argv) {
     check(desc && std::string(desc()).find("Qwen4") != std::string::npos,
           "model plugin descriptor reports Qwen4");
     check(create != nullptr && destroy != nullptr, "model C ABI create/destroy present");
+    auto cfg_defaults = sym<int (*)(si_model_qwen4_config_t *)>(
+        model, "si_model_qwen4_config_defaults");
+    auto cfg_get = sym<int (*)(si_model_qwen4_config_t *)>(
+        model, "si_model_qwen4_config_get");
+    auto cfg_set = sym<int (*)(const si_model_qwen4_config_t *, char *, size_t)>(
+        model, "si_model_qwen4_config_set");
+    check(cfg_defaults && cfg_get && cfg_set,
+          "model C ABI tuning config present");
+    if (cfg_defaults && cfg_get && cfg_set) {
+      si_model_qwen4_config_t c{};
+      char err[128] = {0};
+      check(cfg_defaults(&c) == 0 && c.struct_size == sizeof(c) &&
+                c.version == SI_MODEL_QWEN4_CONFIG_VERSION,
+            "config defaults populate struct header");
+      const int32_t saved = c.mtp_verify_share_experts;
+      c.mtp_verify_share_experts = saved ? 0 : 1;
+      check(cfg_set(&c, err, sizeof(err)) == 0,
+            "config set accepts valid struct");
+      si_model_qwen4_config_t got{};
+      check(cfg_get(&got) == 0 &&
+                got.mtp_verify_share_experts == c.mtp_verify_share_experts,
+            "config get returns applied value");
+      c.mtp_seed_threads = 99;
+      err[0] = '\0';
+      check(cfg_set(&c, err, sizeof(err)) != 0 && err[0] != '\0',
+            "config set rejects out-of-range threads");
+      check(cfg_defaults(&c) == 0 && cfg_set(&c, err, sizeof(err)) == 0,
+            "config defaults restore succeeds");
+    }
     check(sym<void *>(model, "MemoryInstance") == nullptr &&
               sym<void *>(model, "VramManager") == nullptr,
           "model plugin does not expose memory owner symbols");

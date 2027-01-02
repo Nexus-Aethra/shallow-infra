@@ -5,6 +5,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstdlib>
+
 namespace {
 
 constexpr int kS = 33;
@@ -134,6 +136,14 @@ extern "C" int si_hip_gfx906_prefill_f32_smallm_on_stream(
     if (kps <= 0 || n_split <= 0) return -1002;
     if (n_split > 1 && !ws_dev) return -1003;
     if ((cols & 3) != 0) return -1004;
+    static const bool fast_on = [] {
+        const char * e = std::getenv("SI_F32_SMALLM_FAST");
+        return !(e && e[0] == '0');
+    }();
+    if (fast_on && rows <= 1024 &&
+        si_hip_gfx906_prefill_f32_smallm_fast_on_stream(
+            stream, w_dev, x_dev, y_dev, rows, cols, m) == 0)
+        return 0;
     hipStream_t s = reinterpret_cast<hipStream_t>(stream);
     if (m == 2) return launch_sm<2>(s, w_dev, x_dev, y_dev, ws_dev, rows, cols, kps, n_split);
     if (m == 3) return launch_sm<3>(s, w_dev, x_dev, y_dev, ws_dev, rows, cols, kps, n_split);

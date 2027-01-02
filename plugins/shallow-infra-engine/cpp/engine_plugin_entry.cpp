@@ -11,6 +11,7 @@
 #include "../../common/cpp/clevis_plugin.hpp"
 #include "../../shallow-infra-model-qwen4/cpp/plugin/model_qwen4_api.h"
 #include "../../shallow-infra-backend-mi50/cpp/core/mi50_card_api.h"
+#include "tuning_config_json.hpp"
 #include "runtime/engine_runtime.hpp"
 #include "runtime/timeline_trace_c.h"
 #include "gpu/gpu.hpp"
@@ -251,6 +252,8 @@ struct ModelApi {
                                 int, int *, int, int *, double *, int *,
                                 si_model_qwen4_mtp_stats_t *, char *, size_t);
   using StatsFn = int (*)(si_model_qwen4_handle_t, char *, size_t);
+  using ConfigGetFn = int (*)(si_model_qwen4_config_t *);
+  using ConfigSetFn = int (*)(const si_model_qwen4_config_t *, char *, size_t);
 
   void * lib = nullptr;
   AbiVersionFn abi_version = nullptr;
@@ -267,6 +270,16 @@ struct ModelApi {
   GenerateFn generate = nullptr;
   GenerateMtpFn generate_mtp = nullptr;
   StatsFn stats = nullptr;
+  ConfigGetFn config_get = nullptr;
+  ConfigSetFn config_set = nullptr;
+
+  template <typename T>
+  bool bind_optional(const char * name, T & out) {
+    void * p = dlsym(lib, name);
+    if (!p) return false;
+    out = reinterpret_cast<T>(p);
+    return true;
+  }
 
   template <typename T>
   void bind(const char * name, T & out) {
@@ -301,6 +314,9 @@ struct ModelApi {
     bind("si_model_qwen4_generate", generate);
     bind("si_model_qwen4_generate_mtp", generate_mtp);
     bind("si_model_qwen4_stats_json", stats);
+    // Optional so an engine plugin can still load older model plugins.
+    bind_optional("si_model_qwen4_config_get", config_get);
+    bind_optional("si_model_qwen4_config_set", config_set);
     if (abi_version() != SI_MODEL_QWEN4_ABI_VERSION) {
       throw std::runtime_error("model plugin ABI version mismatch");
     }
@@ -339,6 +355,8 @@ class EngineHandler final : public clevis::plugin::Plugin {
     }
     const std::string text(payload.begin(), payload.end());
     if (method == "info") return json_bytes(info_json());
+    if (method == "config" || method == "set_config")
+      return json_bytes(model_config_json(method, text));
     if (method == "hip_info") return json_bytes(hip_info_json());
     if (method == "state") return json_bytes(state_json());
     if (method == "reset") {
@@ -373,6 +391,41 @@ class EngineHandler final : public clevis::plugin::Plugin {
   }
 
  private:
+  void ensure_model_lib() {
+    if (model_api_.lib) return;
+    const std::string configured = json_string(config_, "model_plugin", "");
+    try {
+      model_api_.load(resolve_model_plugin_path(configured));
+    } catch (const std::exception & e) {
+      model_api_.unload();
+      throw rpc_fail("ENGINE_LOAD_FAILED", e.what());
+    }
+  }
+
+  std::string model_config_json(const std::string & method,
+                                const std::string & text) {
+    ensure_model_lib();
+    if (!model_api_.config_get || !model_api_.config_set)
+      throw rpc_fail("NOT_SUPPORTED", "model plugin lacks tuning config ABI");
+    si_model_qwen4_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.version = SI_MODEL_QWEN4_CONFIG_VERSION;
+    if (model_api_.config_get(&cfg) != 0)
+      throw rpc_fail("ENGINE_ERROR", "model config get failed");
+    if (method == "set_config") {
+      std::string err;
+      if (!si_engine_tuning::parse_config_patch(text, cfg, &err))
+        throw rpc_fail("INVALID_ARGUMENT", err);
+      char cerr[256] = {0};
+      if (model_api_.config_set(&cfg, cerr, sizeof(cerr)) != 0)
+        throw rpc_fail("INVALID_ARGUMENT", cerr);
+      if (model_api_.config_get(&cfg) != 0)
+        throw rpc_fail("ENGINE_ERROR", "model config get failed");
+    }
+    return "{\"ok\":true,\"config\":" +
+           si_engine_tuning::format_config(cfg) + "}";
+  }
+
   std::string timeline_trace_json(const std::string & payload) {
     auto jbool = [&](const char * key, bool def) -> bool {
       if (!json_has(payload, key)) return def;
@@ -467,8 +520,6 @@ class EngineHandler final : public clevis::plugin::Plugin {
     const long long cfg_threads = json_int(cfg, "threads", 0);
     bool cfg_gpu = true;
     if (json_has(cfg, "gpu")) cfg_gpu = json_bool(cfg, "gpu", true);
-    std::string configured_plugin = json_string(cfg, "model_plugin", "");
-
     std::string model_dir = json_string(payload, "model_dir", "");
     if (model_dir.empty()) model_dir = cfg_model;
     if (model_dir.empty()) {
@@ -544,9 +595,7 @@ class EngineHandler final : public clevis::plugin::Plugin {
     }
 
     try {
-      const std::string plugin_path =
-          resolve_model_plugin_path(configured_plugin);
-      model_api_.load(plugin_path);
+      ensure_model_lib();
       char err[512] = {0};
       const int rc = model_api_.create(
           use_gpu ? static_cast<void *>(runtime_.get()) : nullptr,

@@ -58,9 +58,8 @@ std::string MtpGpuAdapter::statsJson() const {
 }
 bool MtpGpuAdapter::sessionValid() const { return st_ && st_->session_valid; }
 
-std::vector<std::pair<int, std::vector<float>>> MtpGpuAdapter::take_replay_inputs() {
-    return st_ ? st_->take_inputs()
-               : std::vector<std::pair<int, std::vector<float>>>{};
+std::vector<MtpReplayInput> MtpGpuAdapter::take_replay_inputs() {
+    return st_ ? st_->take_inputs() : std::vector<MtpReplayInput>{};
 }
 
 // ---------------------------------------------------------------------------

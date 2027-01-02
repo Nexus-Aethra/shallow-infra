@@ -114,6 +114,8 @@ struct MtpVerifyScratch {
 
     float * b_head_logits = nullptr;
     int32_t * b_argmax = nullptr;
+    float * b_qsa_part = nullptr;
+    size_t b_qsa_part_bytes = 0;
 
     float * map_emb_host = nullptr;
     float * map_emb_dev = nullptr;
@@ -159,6 +161,8 @@ struct MtpVerifyScratch {
         q_sel = q_pcnt = q_cells = q_ccnt = nullptr;
         b_head_logits = nullptr;
         b_argmax = nullptr;
+        b_qsa_part = nullptr;
+        b_qsa_part_bytes = 0;
         if (map_emb_host) {
             (void)gpu_host_free_mapped(map_emb_host);
             map_emb_host = map_emb_dev = nullptr;
