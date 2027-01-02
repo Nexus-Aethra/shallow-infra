@@ -1,7 +1,9 @@
 #include "core/qwen4_impl.hpp"
 #include "mtp/qwen4_mtp_gpu.hpp"
+#include "runtime/timeline_trace_c.h"
 
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -223,7 +225,7 @@ static std::string mtp_gpu_mode() {
                          "rebuilding CPU cache from %llu recorded step(s)\n",
                          ex.what(), (unsigned long long)committed);
             // Snapshot the committed inputs before destroying the adapter.
-            std::vector<std::pair<int, std::vector<float>>> replay;
+            std::vector<MtpReplayInput> replay;
             if (mtp_gpu) replay = mtp_gpu->take_replay_inputs();
             delete mtp_gpu;
             mtp_gpu = nullptr;
@@ -235,7 +237,7 @@ static std::string mtp_gpu_mode() {
             mtp_qsa = QsaState{};
             mtp_pos = 0;
             for (auto & step : replay)
-                mtp_run_cpu(step.first, step.second);
+                mtp_run_cpu(step.token, step.take());
             return mtp_run_cpu(token_id, h_in);
         }
     }
@@ -294,7 +296,7 @@ static std::string mtp_gpu_mode() {
                                  "[mtp-gpu] step failed (%s); disabling GPU MTP and "
                                  "rebuilding CPU cache from %llu recorded step(s)\n",
                                  ex.what(), (unsigned long long)committed);
-                    std::vector<std::pair<int, std::vector<float>>> replay;
+                    std::vector<MtpReplayInput> replay;
                     if (mtp_gpu) replay = mtp_gpu->take_replay_inputs();
                     delete mtp_gpu;
                     mtp_gpu = nullptr;
@@ -302,7 +304,7 @@ static std::string mtp_gpu_mode() {
                     mtp_qsa = QsaState{};
                     mtp_pos = 0;
                     for (auto & step : replay)
-                        mtp_run_cpu(step.first, step.second);
+                        mtp_run_cpu(step.token, step.take());
                 }
             }
         }
@@ -344,14 +346,14 @@ static std::string mtp_gpu_mode() {
         mtp_gpu = adapter;
     }
 
-    int Qwen4Engine::Impl::mtp_fast_seed_batch(int max_n) {
+    bool Qwen4Engine::Impl::mtp_ensure_gpu_adapter() {
         const std::string mode = mtp_gpu_mode();
         const bool gpu_available = use_gpu && gpu && runtime_ && chain && mtp.ok;
         const bool want_gpu = mode == "1" || mode == "gpu" || mode == "auto" ||
                               mode == "ab";
         const bool strict = mode == "1" || mode == "gpu";
         const bool ab = mode == "ab";
-        if (ab || mtp_gpu_disabled || !want_gpu || !gpu_available) return 0;
+        if (ab || mtp_gpu_disabled || !want_gpu || !gpu_available) return false;
         if (!mtp_gpu) {
             auto * adapter = new MtpGpuAdapter(*this);
             std::string err;
@@ -373,14 +375,75 @@ static std::string mtp_gpu_mode() {
                 std::fprintf(stderr,
                              "[mtp-gpu] init failed (%s); using CPU reference\n",
                              err.c_str());
-                return 0;
+                return false;
             }
             mtp_gpu = adapter;
         }
-        if (!mtp_gpu || !mtp_gpu->fastReady()) return 0;
+        return mtp_gpu && mtp_gpu->fastReady();
+    }
+
+    bool Qwen4Engine::Impl::mtp_prepare_seed_gpu() {
+        return mtp_ensure_gpu_adapter();
+    }
+
+    int Qwen4Engine::Impl::mtp_prefill_seed_chunk(const float * h_res_dev,
+                                                  int chunk_start, int count) {
+        if (!mtp_gpu || count <= 0) return 0;
+        int total = 0;
+        while (total < count) {
+            int n = count - total;
+            if (n > 256) n = 256;
+            int got = 0;
+            try {
+                got = h_res_dev
+                    ? mtp_gpu->fast_seed_batch_dev(
+                          history, trunk_res_hist,
+                          h_res_dev + (size_t)total * (size_t)hc_dim,
+                          chunk_start + total, n)
+                    : mtp_gpu->fast_seed_batch(history, trunk_res_hist,
+                                               chunk_start + total, n);
+            } catch (const std::exception & ex) {
+                std::fprintf(stderr, "[mtp-seed-dev] chunk failed: %s\n", ex.what());
+                return total;
+            }
+            if (got <= 0) break;
+            total += got;
+            if (got < n) break;
+        }
+        return total;
+    }
+
+    void Qwen4Engine::Impl::mtp_prefill_seed_warm(int warm) {
+        if (prefill_mtp_seed_limit <= 0 || !mtp_gpu) return;
+        const int want = std::min(warm, prefill_mtp_seed_limit);
+        if (want <= 0) return;
+        const int seeded = mtp_prefill_seed_chunk(nullptr, 0, want);
+        if (seeded < want) prefill_mtp_seed_limit = 0;
+    }
+
+    void Qwen4Engine::Impl::mtp_prefill_seed_after_chunk(const float * b_res,
+                                                         int position, int m) {
+        if (prefill_mtp_seed_limit <= 0 || !mtp_gpu) return;
+        const int seed_end = std::min(position + m, prefill_mtp_seed_limit);
+        if (seed_end <= position) {
+            prefill_mtp_seed_limit = 0;
+            return;
+        }
+        const int want = seed_end - position;
+        const int seeded = mtp_prefill_seed_chunk(b_res, position, want);
+        if (seeded < want) prefill_mtp_seed_limit = 0;
+    }
+
+    int Qwen4Engine::Impl::mtp_fast_seed_batch(int max_n) {
+        if (!mtp_ensure_gpu_adapter()) return 0;
         try {
-            return mtp_gpu->fast_seed_batch(history, trunk_res_hist, mtp_pos, max_n);
+            return mtp_gpu->fast_seed_batch(history, trunk_res_hist,
+                                            mtp_pos, max_n);
         } catch (const std::exception & ex) {
+            const bool strict = [&] {
+                const std::string mode = mtp_gpu_mode();
+                return mode == "1" || mode == "gpu";
+            }();
             if (strict) {
                 mtp_gpu_disabled = true;
                 throw;
@@ -390,7 +453,7 @@ static std::string mtp_gpu_mode() {
                          "[mtp-gpu] batch seed failed (%s); disabling GPU MTP and "
                          "rebuilding CPU cache from %llu recorded step(s)\n",
                          ex.what(), (unsigned long long)committed);
-            std::vector<std::pair<int, std::vector<float>>> replay;
+            std::vector<MtpReplayInput> replay;
             if (mtp_gpu) replay = mtp_gpu->take_replay_inputs();
             delete mtp_gpu;
             mtp_gpu = nullptr;
@@ -398,7 +461,7 @@ static std::string mtp_gpu_mode() {
             mtp_qsa = QsaState{};
             mtp_pos = 0;
             for (auto & step : replay)
-                mtp_run_cpu(step.first, step.second);
+                mtp_run_cpu(step.token, step.take());
             return 0;
         }
     }
@@ -434,10 +497,17 @@ static std::string mtp_gpu_mode() {
         // a private PM at the old position (no-op when already in lockstep).
         if (mtp_gpu) mtp_gpu->reconcile(mtp_pos);
         if (mtp_pos > target_len) {
-            mtp_qsa.k_cache.resize((size_t)target_len * kv_dim);
-            mtp_qsa.v_cache.resize((size_t)target_len * kv_dim);
-            mtp_qsa.idx_raw.resize((size_t)target_len * idim);
-            mtp_qsa.idx_pools.resize((size_t)(target_len / kp) * idim);
+            // The host cache mirrors are only consumed by the CPU reference
+            // path; with the GPU adapter active, resizing them here would
+            // allocate/zero hundreds of MiB that are never read.
+            const bool cpu_authoritative =
+                !mtp_gpu || mtp_gpu_mode() == "ab";
+            if (cpu_authoritative) {
+                mtp_qsa.k_cache.resize((size_t)target_len * kv_dim);
+                mtp_qsa.v_cache.resize((size_t)target_len * kv_dim);
+                mtp_qsa.idx_raw.resize((size_t)target_len * idim);
+                mtp_qsa.idx_pools.resize((size_t)(target_len / kp) * idim);
+            }
             mtp_pos = target_len;
             // Mirror the host cache truncation on the adapter's private W4 PM.
             if (mtp_gpu) mtp_gpu->truncate_to(target_len);
@@ -484,6 +554,7 @@ static std::string mtp_gpu_mode() {
         D = std::max(1, D);
         uint64_t mtp_fwd = 0, tgt_fwd = 0, seed_fwd = 0;
         double mtp_ms = 0.0, tgt_ms = 0.0;
+        double seed_acc_ms = 0.0, draft_acc_ms = 0.0;
         uint64_t proposed = 0, accepted = 0;
         int rounds = 0;
 
@@ -500,13 +571,24 @@ static std::string mtp_gpu_mode() {
         if (prompt_ids.size() >= 64) {
             const bool prev_capture = prefill_capture_residuals;
             prefill_capture_residuals = true;
+            // Seed MTP directly from device residuals while chunked prefill is
+            // still producing them (skips host pack + PCIe eh transfer).  If
+            // the adapter or device path is unavailable the normal host seed
+            // in mtp_seed_to() covers the remaining prefix.
+            if (mtp_gpu || !mtp_gpu_disabled) {
+                if (mtp_prepare_seed_gpu())
+                    prefill_mtp_seed_limit =
+                        static_cast<int>(prompt_ids.size()) - 1;
+            }
             try {
                 prefill_done = prefill_batch_run(
                     prompt_ids, static_cast<int>(prompt_ids.size()));
             } catch (...) {
+                prefill_mtp_seed_limit = 0;
                 prefill_capture_residuals = prev_capture;
                 throw;
             }
+            prefill_mtp_seed_limit = 0;
             prefill_capture_residuals = prev_capture;
         }
         for (int i = prefill_done; i < static_cast<int>(prompt_ids.size()); ++i)
@@ -518,6 +600,7 @@ static std::string mtp_gpu_mode() {
         int pending_y0 = -1;
         while ((int)out.size() < max_tokens) {
             ++rounds;
+            si_timeline_token_tick(pos);
             const int y0 = pending_y0 >= 0 ? pending_y0 : argmax_vec(logits);
             pending_y0 = -1;
 
@@ -526,7 +609,9 @@ static std::string mtp_gpu_mode() {
             {
                 const double a = now_ms();
                 seed_fwd += mtp_seed_to(pos - 1);
-                mtp_ms += now_ms() - a;
+                const double dt = now_ms() - a;
+                mtp_ms += dt;
+                seed_acc_ms += dt;
             }
 
             // Boundary call: last processed token + its trunk residual -> m0.
@@ -534,7 +619,9 @@ static std::string mtp_gpu_mode() {
                 const double a = now_ms();
                 mtp_advance(history[(size_t)(pos - 1)], trunk_res_hist[(size_t)(pos - 1)]);
                 ++mtp_fwd;
-                mtp_ms += now_ms() - a;
+                const double dt = now_ms() - a;
+                mtp_ms += dt;
+                draft_acc_ms += dt;
             }
 
             // Autoregressive draft chain: feed y0 then each draft, feeding back
@@ -547,7 +634,9 @@ static std::string mtp_gpu_mode() {
                 const double a = now_ms();
                 const int d = mtp_argmax(feed, mtp_h);
                 ++mtp_fwd;
-                mtp_ms += now_ms() - a;
+                const double dt = now_ms() - a;
+                mtp_ms += dt;
+                draft_acc_ms += dt;
                 drafts.push_back(d);
                 feed = d;
             }
@@ -561,15 +650,11 @@ static std::string mtp_gpu_mode() {
                 return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "legacy") == 0 ||
                          std::strcmp(v, "off") == 0);
             }();
-            static const bool force_batch = [] {
-                const char * v = std::getenv("SI_MTP_VERIFY_BATCH_FORCE");
-                return v && v[0] && std::strcmp(v, "0") != 0;
-            }();
-            // Sparse QSA pool selection is discontinuous as well: only allow
-            // the batched M>1 verify when the QSA prefix is dense (or forced).
+            // Sparse-QSA long-context batch verify is exact after the indexer
+            // projection fix (ids match sequential verify), so batch verify is
+            // the default for both dense and sparse QSA prefixes.
             const bool dense_verify = pos + D + 1 <= cfg.indexer_top_k;
-            if (verify_batch_on && (dense_verify || force_batch) &&
-                mtp_verify_batch_supported()) {
+            if (verify_batch_on && mtp_verify_batch_supported()) {
                 std::vector<int> feed;
                 feed.reserve((size_t)D + 1);
                 feed.push_back(y0);
@@ -646,7 +731,7 @@ static std::string mtp_gpu_mode() {
 
             mtp_verify_mode_a_flush_pending();
             int a = 0;
-            if (dense_verify && !force_batch) {
+            if (dense_verify) {
                 // Dense short-context path: retain the transactional candidate
                 // verify semantics (tentative COW begin/commit/rollback).
                 std::vector<int> outs;
@@ -753,6 +838,14 @@ static std::string mtp_gpu_mode() {
             st->gpu_forwards = mtp_gpu ? mtp_gpu->steps() : 0;
             st->gpu_shadow_forwards = mtp_gpu ? mtp_gpu->shadowSteps() : 0;
             st->gpu_committed_forwards = mtp_gpu ? mtp_gpu->committedSteps() : 0;
+        }
+        if (std::getenv("SI_MTP_TIMING")) {
+            std::fprintf(stderr,
+                         "[mtp-timing] seed_ms=%.1f draft_ms=%.1f rounds=%d "
+                         "seed_fwd=%llu mtp_fwd=%llu\n",
+                         seed_acc_ms, draft_acc_ms, rounds,
+                         (unsigned long long)seed_fwd,
+                         (unsigned long long)mtp_fwd);
         }
         return out;
     }

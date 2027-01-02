@@ -137,7 +137,7 @@ int gpu_qsa_attention(GpuHandle * h, const QsaAttentionArgs & a) {
             a.page_stride_elems, a.cells_stride, a.dense ? 1 : 0,
             a.has_gate ? 1 : 0, scale);
     }
-    if (!fast_off && qsaFastEnvOn() && shape_ok) {
+    if (!fast_off && (qsaFastEnvOn() || a.prefer_fast_f32) && shape_ok) {
         return si_hip_gfx906_qsa_attn_fast_f32(
             stream_of(h), a.q, a.k_pool, a.v_pool, a.block_table, a.cells,
             a.cells_count, a.out, a.err_dev, a.M, a.pos0, a.n_heads, a.n_kv_heads,

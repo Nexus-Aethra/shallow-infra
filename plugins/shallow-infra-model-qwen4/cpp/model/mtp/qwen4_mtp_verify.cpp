@@ -7,6 +7,7 @@
 // SessionManager tentative COW snapshot plus PageManager COW are opened before
 // run() and either committed/rolled back afterwards by TargetTxn.
 #include "core/qwen4_impl.hpp"
+#include "core/qwen4_tuning.hpp"
 #include "runtime/qwen4_graph.hpp"
 #include "prefill/qwen4_prefill_util.hpp"
 #include "mtp/qwen4_mtp_verify_internal.hpp"
@@ -97,6 +98,19 @@ void Qwen4Engine::Impl::mtp_verify_run_batch(
     MtpVerifyScratch & s = *mtp_verify_scratch;
     if (std::getenv("SI_MTP_VERIFY_LOG"))
         std::fprintf(stderr, "[mtp-verify] run m=%d pos0=%d\n", m, pos0);
+    // One-time eager warmup so backend small-M kernel scratch pointers are
+    // resolved outside HIP graph capture (hipGetSymbolAddress during capture
+    // can poison the captured verify plan).
+    static bool sdot_warm_done = false;
+    if (!sdot_warm_done && !qwen4_graph_body_active() && gpu && m <= s.cap_m) {
+        sdot_warm_done = true;
+        const LayerW & L0 = layers[0];
+        const Tensor * w0 = L0.hc_attn.down_inject ? L0.hc_attn.down_inject
+                                                   : L0.hc_attn.head_down;
+        if (w0 && (int)w0->type == 8 && s.b_xn && s.b_li)
+            (void)gpu_matmul(gpu, device_tensor(*w0), 8, (int)w0->rows(),
+                             (int)w0->ne0(), m, s.b_xn, s.b_li);
+    }
     if (!qwen4_graph_body_active()) {
         if (qwen4_graph_try_verify(*this, batch, pos0, out_ids,
                                    out_last_logits, out_residuals,
@@ -298,9 +312,9 @@ void Qwen4Engine::Impl::mtp_verify_run_batch(
                 const Tensor & ikw = *L.qsa.idx_k;
                 const Tensor & iqw = *L.qsa.idx_q;
                 if (!gpu_matmul(g, device_tensor(ikw), (int)ikw.type, (int)ikw.rows(),
-                                (int)ikw.ne0(), m, s.b_cur, s.q_ik) ||
+                                (int)ikw.ne0(), m, cur, s.q_ik) ||
                     !gpu_matmul(g, device_tensor(iqw), (int)iqw.type, (int)iqw.rows(),
-                                (int)iqw.ne0(), m, s.b_cur, s.q_iq))
+                                (int)iqw.ne0(), m, cur, s.q_iq))
                     throw std::runtime_error("MTP verify: indexer projection failed");
                 void * w4_pools = sessions->qsaIndexerPoolsDev(sid, il);
                 if (!w4_pools) throw std::runtime_error("MTP verify: idx pools missing");
@@ -340,7 +354,73 @@ void Qwen4Engine::Impl::mtp_verify_run_batch(
                     if (gpu_qsa_indexer_forward_projected(g, ia) != QSA_OK)
                         throw std::runtime_error("MTP verify: indexer forward failed");
                 };
-                if (qd.raw_rows > 0 && m > qd.raw_rows - kp) {
+                const bool reuse_cells =
+                    qwen4_tuning_get().verify_cell_reuse != 0;
+                const bool sparse = pos0 + m > cfg.indexer_top_k;
+                const bool ring_ok = qd.raw_rows <= 0 || m <= qd.raw_rows - kp;
+                if (reuse_cells && m > 1 && sparse && ring_ok) {
+                    void * pools = w4_pools;
+                    const float * nkw = static_cast<const float *>(
+                        chain->constant(L.qsa.idx_k_norm, (size_t)idim * 4));
+                    const float * nqw = static_cast<const float *>(
+                        chain->constant(L.qsa.idx_q_norm, (size_t)idim * 4));
+                    QsaIdxAppendArgs ap;
+                    ap.raw_new = s.q_ik;
+                    ap.raw_cache = static_cast<float *>(qd.raw_cache);
+                    ap.raw_rows = qd.raw_rows;
+                    ap.pools = static_cast<float *>(pools);
+                    ap.M = m;
+                    ap.pos0 = pos0;
+                    ap.cap_cells = cap_cells;
+                    ap.cap_pools = cap_pools;
+                    ap.idx_dim = idim;
+                    ap.kpool = kp;
+                    ap.norm_w = nkw;
+                    ap.rope_dim = cfg.rope_dim;
+                    ap.rope_base = cfg.rope_base;
+                    ap.eps = cfg.rms_eps;
+                    if (gpu_qsa_idx_append_pool(g, ap) != QSA_OK)
+                        throw std::runtime_error("MTP verify: reuse append failed");
+                    QsaIdxPrepareQArgs pq;
+                    pq.q_in = s.q_iq;
+                    pq.q_out = s.q_iq;
+                    pq.M = 1;
+                    pq.pos0 = pos0;
+                    pq.n_heads = inh;
+                    pq.idx_dim = idim;
+                    pq.norm_w = nqw;
+                    pq.rope_dim = cfg.rope_dim;
+                    pq.rope_base = cfg.rope_base;
+                    pq.eps = cfg.rms_eps;
+                    if (gpu_qsa_idx_prepare_q(g, pq) != QSA_OK)
+                        throw std::runtime_error("MTP verify: reuse prepare_q failed");
+                    QsaIdxSelectArgs sel;
+                    sel.q = s.q_iq;
+                    sel.pools = static_cast<const float *>(pools);
+                    sel.scores = s.q_scores;
+                    sel.sel_pools = s.q_sel;
+                    sel.pools_count = s.q_pcnt;
+                    sel.cells = s.q_cells;
+                    sel.cells_count = s.q_ccnt;
+                    sel.stats = static_cast<int64_t *>(qd.stats);
+                    sel.err_dev = static_cast<int32_t *>(qd.err);
+                    sel.M = 1;
+                    sel.pos0 = pos0;
+                    sel.n_heads = inh;
+                    sel.idx_dim = idim;
+                    sel.kpool = kp;
+                    sel.top_k_cells = cfg.indexer_top_k;
+                    sel.n_pool_stride = s.max_qsa_cap_pools;
+                    sel.pools_stride = s.max_qsa_cap_pools;
+                    sel.cells_stride = s.max_qsa_cells_stride;
+                    sel.dense = false;
+                    sel.scale = 1.0f / std::sqrt(float(idim));
+                    if (gpu_qsa_idx_select(g, sel) != QSA_OK)
+                        throw std::runtime_error("MTP verify: reuse select failed");
+                    if (gpu_qsa_idx_broadcast_cells(
+                            g, s.q_cells, s.q_ccnt, s.max_qsa_cells_stride, m) != QSA_OK)
+                        throw std::runtime_error("MTP verify: cell broadcast failed");
+                } else if (qd.raw_rows > 0 && m > qd.raw_rows - kp) {
                     const int max_call = std::max(1, qd.raw_rows - kp);
                     const int parts = (m + max_call - 1) / max_call;
                     const int step = (m + parts - 1) / parts;
@@ -403,8 +483,8 @@ void Qwen4Engine::Impl::mtp_verify_run_batch(
             aa.out = s.q_attn;
             aa.err_dev = static_cast<int32_t *>(qd.err);
             aa.kv_elem_bytes = pm->config().kv_elem_bytes;
-            aa.part_scratch = qd.part_scratch;
-            aa.part_scratch_bytes = qd.part_scratch_bytes;
+            aa.part_scratch = s.b_qsa_part;
+            aa.part_scratch_bytes = s.b_qsa_part_bytes;
             aa.M = m;
             aa.pos0 = pos0;
             aa.n_heads = nq;
@@ -463,6 +543,11 @@ void Qwen4Engine::Impl::mtp_verify_run_batch(
                     g, s.b_router_logits, router_probs, map_dev, s.b_tok_e,
                     s.b_tok_w, m, n_exp, topk, renorm_floor, true))
                 throw std::runtime_error("MTP verify: router pool topk failed");
+            const bool share_experts =
+                qwen4_tuning_get().verify_share_experts != 0;
+            if (share_experts && m > 1 &&
+                !gpu_moe_route_broadcast(g, s.b_tok_e, s.b_tok_w, topk, m))
+                throw std::runtime_error("MTP verify: route broadcast failed");
             tok_exp = s.b_tok_e;
             tok_w = s.b_tok_w;
         } else {

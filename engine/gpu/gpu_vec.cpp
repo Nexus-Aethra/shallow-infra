@@ -5,7 +5,17 @@
 #include "gemm/gfx906_vec_abi.h"
 #include "gemm/gfx906_hc_abi.h"
 #include "gemm/gfx906_prefill_gemm_opt.h"
+#include "gemm/gfx906_prefill_f16_direct.h"
 #include "core/gfx906_mtp_fast_abi.h"
+
+extern "C" int si_hip_gfx906_moe_route_broadcast(
+    void * stream, int32_t * token_experts, float * token_weights,
+    int topk, int M);
+extern "C" int si_hip_gfx906_vec_argmax_f32_chunked(
+    void * stream, const float * x, int32_t * out_idx, int rows, int n);
+extern "C" int si_hip_gfx906_vec_mtp_pack_eh_batch_f32(
+    void * stream, const float * en, const float * hn, float * eh, int n,
+    int hc, int hidden);
 
 namespace si {
 
@@ -66,6 +76,10 @@ bool gpu_fill_zero_f32(GpuHandle * h, float * x, int n) {
 bool gpu_argmax_f32(GpuHandle * h, const float * x, int32_t * out_idx,
                     int rows, int n) {
     if (!h) return false;
+    if (n >= 8192 && rows * 64 <= 524288 &&
+        si_hip_gfx906_vec_argmax_f32_chunked(
+            gpu_compute_stream(h), x, out_idx, rows, n) == 0)
+        return true;
     return ok(si_hip_gfx906_vec_argmax_f32(
         gpu_compute_stream(h), x, out_idx, rows, n));
 }
@@ -80,6 +94,15 @@ bool gpu_mtp_pack_eh_f32(GpuHandle * h, const float * e_norm,
     if (!h || !e_norm || !h_norm || !eh || hc <= 0 || hidden <= 0) return false;
     return ok(si_hip_gfx906_vec_mtp_pack_eh_f32(
         gpu_compute_stream(h), e_norm, h_norm, eh, hc, hidden));
+}
+
+bool gpu_mtp_pack_eh_batch_f32(GpuHandle * h, const float * en,
+                               const float * hn, float * eh, int n, int hc,
+                               int hidden) {
+    if (!h || !en || !hn || !eh || n <= 0 || hc <= 0 || hidden <= 0)
+        return false;
+    return ok(si_hip_gfx906_vec_mtp_pack_eh_batch_f32(
+        gpu_compute_stream(h), en, hn, eh, n, hc, hidden));
 }
 
 bool gpu_hc_norm_f32(GpuHandle * h, const float * res, const float * norm_w,
@@ -248,6 +271,24 @@ bool gpu_prefill_gemm_q8(GpuHandle * h, const void * w_dev, const float * x,
     return ok(si_hip_gfx906_prefill_gemm_ws_on_stream(
         gpu_compute_stream(h), w_dev, x, y, ws, ws_floats, rows, cols, m,
         static_cast<size_t>(cols / 32) * 34));
+}
+
+bool gpu_seed_f16_gemm(GpuHandle * h, const void * w_f16_dev, const float * x,
+                       float * y, int rows, int cols, int m) {
+    if (!h || !w_f16_dev || !x || !y || rows <= 0 || cols <= 0 || m <= 0 ||
+        (cols & 31) != 0)
+        return false;
+    return ok(si_hip_gfx906_prefill_f16_direct_gemm_on_stream(
+        gpu_compute_stream(h), w_f16_dev, x, y, rows, cols, m,
+        static_cast<size_t>(cols) * 2));
+}
+
+bool gpu_moe_route_broadcast(GpuHandle * h, int32_t * token_experts,
+                             float * token_weights, int topk, int m) {
+    if (!h || !token_experts || !token_weights || topk <= 0 || m < 2)
+        return false;
+    return si_hip_gfx906_moe_route_broadcast(
+               gpu_compute_stream(h), token_experts, token_weights, topk, m) == 0;
 }
 
 }  // namespace si

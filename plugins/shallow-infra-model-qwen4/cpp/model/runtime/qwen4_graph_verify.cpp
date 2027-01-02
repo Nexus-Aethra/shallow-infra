@@ -6,6 +6,7 @@
 // Mode A pool updates, PageManager COW/appends/block tables) runs in the
 // prepass/postpass around replay.
 #include "runtime/qwen4_graph_internal.hpp"
+#include "core/qwen4_tuning.hpp"
 
 #include "gpu/gpu_graph.hpp"
 #include "gpu/gpu_moe_ops.hpp"
@@ -88,9 +89,12 @@ bool qwen4_graph_try_verify(
     int first_kp = -1;
     int n_qsa = 0;
     int expected_b_first = 0;
+    const Qwen4TuningConfig tcfg = qwen4_tuning_get();
     uint64_t key = qgraph_mix(0x5e11f1edULL, static_cast<uint64_t>(2));
     key = qgraph_mix(key, static_cast<uint64_t>(m));
     key = qgraph_mix(key, static_cast<uint64_t>(cfg.indexer_top_k));
+    key = qgraph_mix(key, static_cast<uint64_t>(tcfg.verify_share_experts ? 1 : 0));
+    key = qgraph_mix(key, static_cast<uint64_t>(tcfg.verify_cell_reuse ? 1 : 0));
     for (int il = 0; il < nl; ++il) {
         const auto & L = e.layers[static_cast<size_t>(il)];
         if (L.recr) continue;

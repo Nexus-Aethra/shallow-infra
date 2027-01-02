@@ -58,7 +58,13 @@ SI_MI50_CARD_INDEX=1 "$TMP_BIN" env-probe "$BACKEND_SO"
 # Backend driver contract export (kernel/driver boundary): backend plugin must
 # export the required pure-C driver table and validate/probe/open card.
 TMP_DRV="$(mktemp /tmp/si-driver-contract.XXXXXX)"
-trap 'rm -f "$TMP_BIN" "$TMP_DRV"' EXIT
+TMP_CFG="$(mktemp /tmp/si-config-rpc.XXXXXX)"
+trap 'rm -f "$TMP_BIN" "$TMP_DRV" "$TMP_CFG"' EXIT
 g++ -O2 -std=c++17 -Wall -Wextra -I"$REPO/memory/include" \
   "$REPO/engine/tests/test_backend_driver_export.cpp" -ldl -o "$TMP_DRV"
 "$TMP_DRV" "$BACKEND_SO"
+
+# Engine config/set_config RPC + model tuning config C ABI (CPU-only).
+g++ -O2 -std=c++17 -Wall -Wextra -pthread \
+  "$ROOT/tests/test_engine_config_rpc.cpp" -ldl -o "$TMP_CFG"
+"$TMP_CFG" "$ENGINE_SO" "$MODEL_SO"

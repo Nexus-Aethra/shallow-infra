@@ -292,6 +292,15 @@ extern "C" int si_hip_gfx906_prefill_bf16_gemm_on_stream(
     if (row_bytes < static_cast<size_t>(cols) * 2) return -1002;
     hipStream_t stream = reinterpret_cast<hipStream_t>(stream_handle);
     const uint8_t * wb = static_cast<const uint8_t *>(w_dev);
+    static const bool fast_smallm_on = [] {
+        const char * e = std::getenv("SI_BF16_SMALLM_FAST");
+        return !(e && e[0] == '0');
+    }();
+    if (fast_smallm_on && m >= 2 && m <= 4 && rows <= 1024 &&
+        (cols & 31) == 0 &&
+        si_hip_gfx906_prefill_bf16_smallm_fast_on_stream(
+            stream_handle, w_dev, x_dev, y_dev, rows, cols, m, row_bytes) == 0)
+        return 0;
     // The naive small-M kernel is slower than the tiled path for m=2..4 on
     // gfx906 (about 3 ms/verify round in MTP), so keep it opt-in.
     static const bool smallm_on = [] {

@@ -125,7 +125,7 @@ size_t mtpScratchEstimateBytes(const ModelSpec & spec, const ModelLayout & layou
     vf += cap_m * vocab;                   // b_head_logits
 
     // --- fast draft persistent scratch (init_device_chain allocation list) ---
-    const size_t seed_cap = 64;
+    const size_t seed_cap = 256;
     const size_t seed_ws = 4ull * 1024 * 1024;
     size_t ff_fast = 0;
     // dv_* base buffers
@@ -142,6 +142,10 @@ size_t mtpScratchEstimateBytes(const ModelSpec & spec, const ModelLayout & layou
     ff_fast += seed_cap * (hc * 2 * H + 3 * hc_dim + (hc_lr + hc) +
                            hc_lr + hc + H + 2 * kv_dim + idim);
     ff_fast += seed_ws;                    // dv_seed_ws
+    // Optional BF16 seed-weight copies (eh_proj, hc_attn down/up, QSA wk/wv).
+    const size_t seed_bf16_bytes =
+        2u * (2u * H * H + hc_dim * (hc_lr + hc) + hc_lr * hc_dim +
+              2u * H * kv_dim);
 
     // --- MTP QSA device temporaries (ensure_qsa_device_temps) ---
     const size_t q_bytes = nq * (spec.attention.output_gate ? 2 * hd : hd) * sizeof(float);
@@ -154,7 +158,7 @@ size_t mtpScratchEstimateBytes(const ModelSpec & spec, const ModelLayout & layou
         cap_cells * sizeof(int32_t) + 3 * sizeof(int64_t) + sizeof(int32_t) +
         16 * nq * (hd + 4) * sizeof(float) + 256;
 
-    size_t total = (vf + ff_fast) * sizeof(float) + qsa_bytes;
+    size_t total = (vf + ff_fast) * sizeof(float) + qsa_bytes + seed_bf16_bytes;
     // 256 B lease alignment per allocation + 20% headroom.
     total += 64ull * 1024ull;
     total += total / 5;

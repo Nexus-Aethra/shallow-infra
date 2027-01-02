@@ -359,6 +359,10 @@ bool qsa_dump_on () const ;
     // residuals to trunk_res_hist so MTP draft seeding can consume a batched
     // prefill result instead of a token-by-token forward loop.
     bool prefill_capture_residuals = false;
+    // When >0, chunked prefill seeds the MTP cache directly from the device
+    // residual buffer for prompt positions [0, limit) and clears the limit if
+    // the device path cannot continue.
+    int prefill_mtp_seed_limit = 0;
 
     // Chunk-staged prefill Mode A pool alignment.  During prompt prefill the
     // canonical per-token path and the batched chunk path advance the expert
@@ -811,6 +815,17 @@ bool mtp_fast_step (int token_id, const std::vector<float> & h_in, int kind,
                     int * out_id) ;
 
 int mtp_fast_seed_batch (int max_n) ;
+
+bool mtp_ensure_gpu_adapter () ;
+
+bool mtp_prepare_seed_gpu () ;
+
+int mtp_prefill_seed_chunk (const float * h_res_dev, int chunk_start,
+                            int count) ;
+
+void mtp_prefill_seed_warm (int warm) ;
+
+void mtp_prefill_seed_after_chunk (const float * b_res, int position, int m) ;
 
 void mtp_preinit_gpu () ;
 

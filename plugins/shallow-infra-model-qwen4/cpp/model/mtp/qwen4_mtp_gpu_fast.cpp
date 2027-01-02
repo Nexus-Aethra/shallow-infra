@@ -13,11 +13,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <numeric>
 #include <new>
 #include <stdexcept>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace si {
 
@@ -28,7 +32,13 @@ void MtpGpuAdapter::fast_seed(int token_id, const std::vector<float> & h_in) {
 int MtpGpuAdapter::fast_seed_batch(const std::vector<int> & history,
                                    const std::vector<std::vector<float>> & h_hist,
                                    int start, int max_n) {
-    return st_->fast_seed_batch(history, h_hist, start, max_n);
+    return st_->fast_seed_batch(history, h_hist, nullptr, start, max_n);
+}
+int MtpGpuAdapter::fast_seed_batch_dev(
+        const std::vector<int> & history,
+        const std::vector<std::vector<float>> & h_hist,
+        const float * h_res_dev, int start, int max_n) {
+    return st_->fast_seed_batch(history, h_hist, h_res_dev, start, max_n);
 }
 void MtpGpuAdapter::fast_advance(int token_id, const std::vector<float> & h_in) {
     st_->run_fast_kind(token_id, h_in, 1);
@@ -141,9 +151,12 @@ bool MtpGpuState::init_device_chain(std::string * err) {
             map_tok_host = static_cast<int32_t *>(hp);
             map_tok_dev = static_cast<int32_t *>(dp);
         }
-        for (int k = 0; k < 2; ++k)
+        for (int k = 0; k < 2; ++k) {
             alloc_map_f(seed_eh_map_host[k], seed_eh_map_dev[k],
                         (size_t)kSeedCap * (size_t)hc * 2 * (size_t)H * sizeof(float));
+            alloc_map_f(seed_en_map_host[k], seed_en_map_dev[k],
+                        (size_t)kSeedCap * (size_t)H * sizeof(float));
+        }
         {
             const int max_logical = pm ? pm->config().max_logical_pages : 0;
             if (max_logical <= 0) throw std::bad_alloc();
@@ -160,6 +173,7 @@ bool MtpGpuState::init_device_chain(std::string * err) {
     } catch (...) {
         return fail("mapped host scratch allocation failed");
     }
+    ensure_seed_weights();
     dev_ready = true;
     return true;
 }
@@ -199,6 +213,11 @@ void MtpGpuState::release_device_chain() {
             seed_eh_map_host[k] = nullptr;
             seed_eh_map_dev[k] = nullptr;
         }
+        if (seed_en_map_host[k]) {
+            (void)gpu_host_free_mapped(seed_en_map_host[k]);
+            seed_en_map_host[k] = nullptr;
+            seed_en_map_dev[k] = nullptr;
+        }
     }
     if (map_e_norm_host) {
         (void)gpu_host_free_mapped(map_e_norm_host);
@@ -225,6 +244,7 @@ void MtpGpuState::release_device_chain() {
         map_bt_dev = nullptr;
     }
     map_bt_cap = 0;
+    release_seed_weights();
     dev_res_valid = false;
     hnext_cur = 0;
     hnext_prev = -1;
@@ -359,7 +379,11 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
         throw std::runtime_error("mtp-fast: PageManager appendTokens failed");
     if (!page_mgr->waitCopies())
         throw std::runtime_error("mtp-fast: PageManager waitCopies failed");
-    const int32_t * bt = refresh_mtp_block_table();
+    const uint64_t bt_ev = page_mgr->flushBlockTableAsync(sid, true);
+    if (bt_ev && !gpu_event_wait_compute(g, bt_ev))
+        throw std::runtime_error("mtp-fast: block table wait failed");
+    const int32_t * bt = page_mgr->blockTableDevice(sid);
+    if (!bt) throw std::runtime_error("mtp-fast: block table is null");
     const W4SplitKvView view = chain->bindSplitKv(page_mgr);
     if (!view.k_pool || !view.v_pool || view.physical_pages <= 0)
         throw std::runtime_error("mtp-fast: KV view invalid");
@@ -531,6 +555,10 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
         aa.dense = !indexer_enabled;
         aa.has_gate = true;
         aa.scale = 1.0f / std::sqrt(float(hd));
+        aa.kv_elem_bytes = 4;
+        aa.prefer_fast_f32 = true;
+        aa.part_scratch = qd.part_scratch;
+        aa.part_scratch_bytes = qd.part_scratch_bytes;
         if (gpu_qsa_attention(g, aa) != QSA_OK)
             throw std::runtime_error("mtp-fast: attention launch failed");
         ++chain->counters().w2_attention;
@@ -642,179 +670,6 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
     ++committed_steps;
     ++steps;
     return out_id;
-}
-
-int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
-                                 const std::vector<std::vector<float>> & h_hist,
-                                 int start, int max_n) {
-    if (max_n <= 0) return 0;
-    if (!dev_ready) throw std::runtime_error("mtp-gpu device chain unavailable");
-    if (fault_mode != 0 || max_n < 8) {
-        int done = 0;
-        for (; done < max_n; ++done)
-            run_fast_kind(history[(size_t)(start + done)],
-                          h_hist[(size_t)(start + done)], 0);
-        return done;
-    }
-    if (!ensure_session())
-        throw std::runtime_error("mtp-gpu session invalidated: " + session_dead_reason);
-    const int H = hidden;
-    const int HC = e.hc_dim;
-    const int hc = e.cfg.hc;
-    const int hc_lr = e.cfg.hc_lr;
-    const float eps = e.cfg.rms_eps;
-    const int n = std::min(max_n, kSeedCap);
-    if (dev_pos != start)
-        throw std::runtime_error("mtp-seed-batch: device position mismatch");
-    if (static_cast<int>(history.size()) < start + n ||
-        static_cast<int>(h_hist.size()) < start + n)
-        throw std::runtime_error("mtp-seed-batch: history shorter than chunk");
-    if (!dv_seed_eh || !seed_eh_map_host[0])
-        throw std::runtime_error("mtp-seed-batch: scratch missing");
-    const int slot = seed_eh_slot;
-    if (seed_eh_ev[slot]) {
-        if (!gpu_event_ready(g, seed_eh_ev[slot]) &&
-            !gpu_event_sync(g, seed_eh_ev[slot]))
-            throw std::runtime_error("mtp-seed-batch: slot event sync failed");
-        gpu_event_release(g, seed_eh_ev[slot]);
-        seed_eh_ev[slot] = 0;
-    }
-    float * eh_host = seed_eh_map_host[slot];
-    std::vector<float> emb((size_t)H), en((size_t)H), hn((size_t)HC);
-    for (int i = 0; i < n; ++i) {
-        const int tok = history[(size_t)(start + i)];
-        const std::vector<float> & hi = h_hist[(size_t)(start + i)];
-        if (static_cast<int>(hi.size()) != HC)
-            throw std::runtime_error("mtp-seed-batch: h_in size mismatch");
-        dequantize_row(e.tok_embd->row_ptr((uint64_t)tok), e.tok_embd->type,
-                       (size_t)H, emb.data());
-        rmsnorm(emb.data(), e.mtp.enorm, H, eps, en.data());
-        rmsnorm(hi.data(), e.mtp.hnorm, HC, eps, hn.data());
-        float * base = eh_host + (size_t)i * (size_t)hc * 2 * (size_t)H;
-        for (int c = 0; c < hc; ++c) {
-            std::memcpy(base + (size_t)c * 2 * H, en.data(), (size_t)H * 4);
-            std::memcpy(base + (size_t)c * 2 * H + H, hn.data() + (size_t)c * H,
-                        (size_t)H * 4);
-        }
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    const int eh_floats = n * hc * 2 * H;
-    if (!gpu_copy_f32(g, seed_eh_map_dev[slot], dv_seed_eh, eh_floats))
-        throw std::runtime_error("mtp-seed-batch: eh copy failed");
-    {
-        const uint64_t ev = gpu_compute_marker(g);
-        if (!ev) throw std::runtime_error("mtp-seed-batch: marker failed");
-        seed_eh_ev[slot] = ev;
-        seed_eh_slot = slot ^ 1;
-    }
-    auto gemm = [&](const Tensor * w, const float * x, float * y, int mm) -> bool {
-        const int rows = static_cast<int>(w->rows());
-        const int cols = static_cast<int>(w->ne0());
-        const void * wdev = e.device_tensor(*w);
-        if ((int)w->type == 8 &&
-            gpu_prefill_gemm_q8(g, wdev, x, y, dv_seed_ws, kSeedWsFloats,
-                                rows, cols, mm))
-            return true;
-        return gpu_matmul(g, wdev, (int)w->type, rows, cols, mm, x, y);
-    };
-    const auto & L = e.mtp.layer;
-    const Tensor & ehp = *e.mtp.eh_proj;
-    if (!gemm(&ehp, dv_seed_eh, dv_seed_res, n * hc))
-        throw std::runtime_error("mtp-seed-batch: eh_proj failed");
-    auto mix_batch = [&](const auto & w, const float * res_in, float * mixed_out) {
-        const Tensor & down = w.down_inject ? *w.down_inject : *w.head_down;
-        const Tensor & up = *w.up;
-        const float * norm_dev = static_cast<const float *>(
-            e.device_host_ptr(w.norm, (size_t)HC * 4));
-        bool ok = norm_dev &&
-            gpu_prefill_hc_norm_batch_f32(g, res_in, norm_dev, dv_seed_xn, n, hc, H, eps) &&
-            gemm(&down, dv_seed_xn, dv_seed_li, n) &&
-            gpu_prefill_hc_prepare_batch_f32(g, dv_seed_li, dv_seed_lo, dv_seed_inj,
-                                             n, hc_lr, hc, w.down_inject != nullptr) &&
-            gemm(&up, dv_seed_lo, dv_seed_gate, n) &&
-            gpu_prefill_hc_mix_batch_f32(g, dv_seed_xn, dv_seed_gate, mixed_out,
-                                         n, hc, H);
-        if (!ok) throw std::runtime_error("mtp-seed-batch: HC mix failed");
-    };
-    mix_batch(L.hc_attn, dv_seed_res, dv_seed_mixed);
-    const int position = dev_pos;
-    const Tensor & kw = *L.qsa.wk;
-    const Tensor & vw = *L.qsa.wv;
-    if (!gemm(&kw, dv_seed_mixed, dv_seed_k, n) ||
-        !gemm(&vw, dv_seed_mixed, dv_seed_v, n))
-        throw std::runtime_error("mtp-seed-batch: KV projection failed");
-    const bool indexer_enabled = L.qsa.idx_q && L.qsa.idx_k &&
-                                 std::getenv("SI_QSA_DENSE") == nullptr && idim > 0;
-    if (indexer_enabled) {
-        const Tensor & ikw = *L.qsa.idx_k;
-        if (!gemm(&ikw, dv_seed_mixed, dv_seed_ik, n))
-            throw std::runtime_error("mtp-seed-batch: indexer K projection failed");
-        if (!pools_dev) throw std::runtime_error("mtp-seed-batch: pools missing");
-        QsaIdxAppendArgs ap;
-        ap.raw_new = dv_seed_ik;
-        ap.raw_cache = static_cast<float *>(qd.raw_cache);
-        ap.raw_rows = qd.raw_rows;
-        ap.pools = static_cast<float *>(pools_dev);
-        ap.M = n;
-        ap.pos0 = position;
-        ap.cap_cells = cap_cells;
-        ap.cap_pools = cap_pools;
-        ap.idx_dim = idim;
-        ap.kpool = kp;
-        ap.norm_w = static_cast<const float *>(
-            e.device_host_ptr(L.qsa.idx_k_norm, (size_t)idim * 4));
-        ap.rope_dim = e.cfg.rope_dim;
-        ap.rope_base = e.cfg.rope_base;
-        ap.eps = eps;
-        if (gpu_qsa_idx_append_pool(g, ap) != QSA_OK)
-            throw std::runtime_error("mtp-seed-batch: indexer append failed");
-        ++chain->counters().w2_indexer_chunks;
-    }
-    if (gpu_qsa_k_preprocess_f32(
-            g, dv_seed_k,
-            static_cast<const float *>(
-                e.device_host_ptr(L.qsa.k_norm, (size_t)hd * 4)),
-            n, position, nkv, hd, e.cfg.rope_dim, e.cfg.rope_base, eps) != QSA_OK)
-        throw std::runtime_error("mtp-seed-batch: k_preprocess failed");
-    ++chain->counters().w2_qk_preprocess;
-    auto * page_mgr = pm.get();
-    const int end_pos = position + n;
-    page_mgr->cowTouchPage(sid, position / page_tokens);
-    if (page_mgr->appendTokens(sid, end_pos) < 0)
-        throw std::runtime_error("mtp-seed-batch: PageManager appendTokens failed");
-    if (!page_mgr->waitCopies())
-        throw std::runtime_error("mtp-seed-batch: PageManager waitCopies failed");
-    const int32_t * bt = refresh_mtp_block_table();
-    const W4SplitKvView view = chain->bindSplitKv(page_mgr);
-    if (!view.k_pool || !view.v_pool || view.physical_pages <= 0)
-        throw std::runtime_error("mtp-seed-batch: KV view invalid");
-    const int max_logical = page_mgr->config().max_logical_pages;
-    QsaKvAppendArgs ka;
-    ka.k_new = dv_seed_k;
-    ka.v_new = dv_seed_v;
-    ka.k_pool = static_cast<float *>(view.k_pool);
-    ka.v_pool = static_cast<float *>(view.v_pool);
-    ka.block_table = bt;
-    ka.M = n;
-    ka.pos0 = position;
-    ka.page_tokens = view.page_tokens;
-    ka.kv_dim = kv_dim;
-    ka.n_phys_pages = view.physical_pages;
-    ka.n_logical_pages = max_logical;
-    ka.page_stride_elems = view.page_stride_elems;
-    ka.err_dev = static_cast<int32_t *>(qd.err);
-    if (gpu_qsa_kv_append(g, ka) != QSA_OK)
-        throw std::runtime_error("mtp-seed-batch: kv_append failed");
-    ++chain->counters().w2_kv_append;
-    dev_pos += n;
-    e.mtp_pos = dev_pos;
-    dev_res_valid = false;
-    for (int i = 0; i < n; ++i)
-        primary_inputs.emplace_back(history[(size_t)(start + i)],
-                                    h_hist[(size_t)(start + i)]);
-    committed_steps += (uint64_t)n;
-    steps += (uint64_t)n;
-    return n;
 }
 
 }  // namespace si

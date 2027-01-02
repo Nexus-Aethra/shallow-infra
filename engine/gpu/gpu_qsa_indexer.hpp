@@ -105,6 +105,8 @@ int gpu_qsa_idx_select(GpuHandle * h, const QsaIdxSelectArgs & a);
 int gpu_qsa_idx_dense_cells(GpuHandle * h, int32_t * cells, int32_t * cells_count,
                             int64_t * stats, int M, int pos0,
                             int cells_stride, int cap_cells);
+int gpu_qsa_idx_broadcast_cells(GpuHandle * h, int32_t * cells,
+                                int32_t * cells_count, int cells_stride, int M);
 
 // Async zero of the int64[3] stats buffer on the compute stream.
 int gpu_qsa_idx_stats_zero(GpuHandle * h, int64_t * stats);

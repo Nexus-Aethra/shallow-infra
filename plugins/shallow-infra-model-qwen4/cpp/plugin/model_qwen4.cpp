@@ -4,10 +4,12 @@
 #include "runtime/engine_runtime.hpp"
 #include "model/gguf.hpp"
 #include "core/qwen4.hpp"
+#include "core/qwen4_tuning.hpp"
 #include "model/tokenizer.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -353,6 +355,84 @@ extern "C" int si_model_qwen4_generate_mtp(
     set_err(err, err_cap, "unknown exception in si_model_qwen4_generate_mtp");
     return -1;
   }
+}
+
+namespace {
+
+void write_config_struct(si_model_qwen4_config_t * out,
+                         const si::Qwen4TuningConfig & t) {
+  std::memset(out, 0, sizeof(*out));
+  out->struct_size = static_cast<uint32_t>(sizeof(*out));
+  out->version = SI_MODEL_QWEN4_CONFIG_VERSION;
+  out->mtp_verify_share_experts = t.verify_share_experts;
+  out->mtp_verify_cell_reuse = t.verify_cell_reuse;
+  out->mtp_seed_f16 = t.seed_f16;
+  out->mtp_seed_bf16 = t.seed_bf16;
+  out->mtp_seed_threads = t.seed_threads;
+}
+
+}  // namespace
+
+extern "C" int si_model_qwen4_config_defaults(si_model_qwen4_config_t * out) {
+  if (!out) return -1;
+  try {
+    write_config_struct(out, si::qwen4_tuning_defaults());
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+extern "C" int si_model_qwen4_config_get(si_model_qwen4_config_t * out) {
+  if (!out) return -1;
+  try {
+    write_config_struct(out, si::qwen4_tuning_get());
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+extern "C" int si_model_qwen4_config_set(
+    const si_model_qwen4_config_t * cfg, char * err, size_t err_cap) {
+  if (!cfg) {
+    set_err(err, err_cap, "config is null");
+    return -1;
+  }
+  const uint32_t struct_size =
+      cfg->struct_size ? cfg->struct_size
+                       : static_cast<uint32_t>(sizeof(*cfg));
+  const uint32_t base_size = static_cast<uint32_t>(
+      offsetof(si_model_qwen4_config_t, reserved));
+  if (struct_size < base_size) {
+    set_err(err, err_cap, "config struct_size too small");
+    return -1;
+  }
+  if (cfg->version != 0 && cfg->version != SI_MODEL_QWEN4_CONFIG_VERSION) {
+    set_err(err, err_cap, "unsupported config version");
+    return -1;
+  }
+  const int32_t flags[] = {cfg->mtp_verify_share_experts,
+                           cfg->mtp_verify_cell_reuse, cfg->mtp_seed_f16,
+                           cfg->mtp_seed_bf16};
+  for (int32_t v : flags) {
+    if (v != 0 && v != 1) {
+      set_err(err, err_cap, "boolean config fields must be 0 or 1");
+      return -1;
+    }
+  }
+  if (cfg->mtp_seed_threads < 0 || cfg->mtp_seed_threads > 64) {
+    set_err(err, err_cap, "mtp_seed_threads must be in 0..64");
+    return -1;
+  }
+  si::Qwen4TuningConfig t;
+  t.verify_share_experts = cfg->mtp_verify_share_experts;
+  t.verify_cell_reuse = cfg->mtp_verify_cell_reuse;
+  t.seed_f16 = cfg->mtp_seed_f16;
+  t.seed_bf16 = cfg->mtp_seed_bf16;
+  t.seed_threads = cfg->mtp_seed_threads == 0 ? 8 : cfg->mtp_seed_threads;
+  si::qwen4_tuning_set(t);
+  return 0;
 }
 
 extern "C" int si_model_qwen4_stats_json(

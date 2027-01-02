@@ -10,6 +10,7 @@
 //   * merges S partials with a tiny deterministic reduce kernel (or writes
 //     directly when S == 1).
 #include "qsa/gfx906_qsa_attention_abi.h"
+#include "qsa/gfx906_qsa_attention_group_split.hpp"
 #include "core/gfx906_graph_abi.h"
 #include "qsa/gfx906_qsa_attention_q2.h"
 #include "qsa/gfx906_qsa_attention_q3.h"
@@ -610,7 +611,7 @@ template <int DPL>
 __global__ void __launch_bounds__(64) qsa_reduce_splits_kernel(
     const float * __restrict__ part_out, const float * __restrict__ part_ml,
     const float * __restrict__ q, float * __restrict__ out,
-    int n_heads, int hd, int has_gate, int num_splits) {
+    int n_mh, int hd, int has_gate, int num_splits) {
     constexpr int HD = DPL * 64;
     const int h = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -618,7 +619,7 @@ __global__ void __launch_bounds__(64) qsa_reduce_splits_kernel(
 
     float mg = -INFINITY;
     for (int s = 0; s < num_splits; ++s) {
-        const float m = part_ml[(static_cast<size_t>(s) * n_heads + h) * 2];
+        const float m = part_ml[(static_cast<size_t>(s) * n_mh + h) * 2];
         mg = fmaxf(mg, m);
     }
     float lg = 0.0f;
@@ -626,7 +627,7 @@ __global__ void __launch_bounds__(64) qsa_reduce_splits_kernel(
 #pragma unroll
     for (int k = 0; k < DPL; ++k) o[k] = 0.0f;
     for (int s = 0; s < num_splits; ++s) {
-        const size_t idx = static_cast<size_t>(s) * n_heads + h;
+        const size_t idx = static_cast<size_t>(s) * n_mh + h;
         const float beta = expf(part_ml[idx * 2] - mg);
         if (beta == 0.0f) continue;
         lg += part_ml[idx * 2 + 1] * beta;
@@ -732,7 +733,7 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
         return qerr == hipSuccess ? SI_QSA_ATTN_OK : SI_QSA_ATTN_ERR_LAUNCH - static_cast<int>(qerr);
     }
     int gh = 0;
-    if (M > 1 && num_splits == 1 && group >= 2) {
+    if (M > 1 && group >= 2) {
         int want = 0;
         const char * e = std::getenv("SI_QSA_ATTN_GROUP");
         if (e && e[0]) want = std::atoi(e);
@@ -741,6 +742,20 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
             if (group % want == 0) gh = want;
             else if (want != 2 && (group % 2) == 0) gh = 2;
         }
+    }
+    if (gh > 0 && num_splits > 1) {
+        const int rc = si_hip_gfx906_qsa_attn_prefill_group_split(
+            stream, sizeof(T) == 2 ? 1 : 0, DPL, gh, q,
+            static_cast<const void *>(k_pool), static_cast<const void *>(v_pool),
+            block_table, cells, cells_count, out, err_code, part_out, part_ml,
+            M, pos0, n_heads, n_kv_heads, hd, page_tokens, page_shift,
+            n_phys_pages, n_logical_pages, page_stride_elems, cells_stride,
+            dense ? 1 : 0, has_gate ? 1 : 0, scale, num_splits);
+        if (rc != SI_QSA_ATTN_OK) return rc;
+        qsa_reduce_splits_kernel<DPL><<<M * n_heads, 64, 0, s>>>(
+            part_out, part_ml, q, out, M * n_heads, hd, has_gate ? 1 : 0, num_splits);
+        const hipError_t rerr = hipGetLastError();
+        return rerr == hipSuccess ? SI_QSA_ATTN_OK : SI_QSA_ATTN_ERR_LAUNCH - static_cast<int>(rerr);
     }
     if (gh > 0) {
         const int grid = M * n_heads / gh;
@@ -776,7 +791,7 @@ int launch_fast_typed(void * stream, const float * q, const T * k_pool, const T 
         num_splits);
     if (num_splits > 1) {
         qsa_reduce_splits_kernel<DPL><<<M * n_heads, 64, 0, s>>>(
-            part_out, part_ml, q, out, n_heads, hd, has_gate, num_splits);
+            part_out, part_ml, q, out, M * n_heads, hd, has_gate, num_splits);
     }
     const hipError_t err = hipGetLastError();
     return err == hipSuccess ? SI_QSA_ATTN_OK : SI_QSA_ATTN_ERR_LAUNCH - static_cast<int>(err);
@@ -810,6 +825,26 @@ static int run_fast(void * stream, const float * q, const T * k_pool, const T * 
         int target = std::max(1, 64 / n_heads);
         int by_len = nvis_max / 32;
         num_splits = std::min(kMaxSplits, std::min(target, std::max(1, by_len)));
+    } else if (M >= 2 && M <= 4) {
+        const int group = n_heads / n_kv_heads;
+        int gh = 0;
+        if (group >= 2) {
+            const char * e = std::getenv("SI_QSA_ATTN_GROUP");
+            int want = (e && e[0]) ? std::atoi(e) : ((group % 4 == 0) ? 4 : 2);
+            if (want == 2 || want == 4 || want == 8) {
+                if (group % want == 0) gh = want;
+                else if (want != 2 && (group % 2) == 0) gh = 2;
+            }
+        }
+        if (gh > 0) {
+            static const int target_blocks = [] {
+                const char * e = std::getenv("SI_QSA_ATTN_M_GROUP_BLOCKS");
+                int v = (e && e[0]) ? std::atoi(e) : 128;
+                return std::max(1, v);
+            }();
+            const int base_blocks = M * n_heads / gh;
+            num_splits = std::min(kMaxSplits, std::max(1, (target_blocks + base_blocks - 1) / base_blocks));
+        }
     }
     float * po = static_cast<float *>(part_scratch);
     float * pm = nullptr;

@@ -93,6 +93,35 @@ SI_MODEL_QWEN4_API int si_model_qwen4_generate_mtp(
 SI_MODEL_QWEN4_API int si_model_qwen4_stats_json(
     si_model_qwen4_handle_t h, char * out, size_t cap);
 
+// ---- Process-wide MTP tuning config -------------------------------------
+//
+// get/set operate on the model plugin instance loaded by the engine (one per
+// process) and can be called without a model handle, before or after create.
+// Changes take effect at the next verify/seed step; seed weight format changes
+// rebuild the cached seed weights automatically.  Fields default to the exact
+// path except mtp_seed_bf16 (BF16 seed weight cache, enabled by default).
+#define SI_MODEL_QWEN4_CONFIG_VERSION 1u
+
+typedef struct si_model_qwen4_config_s {
+  uint32_t struct_size;         // in/out: sizeof(si_model_qwen4_config_t); 0 = current
+  uint32_t version;             // in/out: SI_MODEL_QWEN4_CONFIG_VERSION; 0 = current
+  int32_t mtp_verify_share_experts;  // 0=exact (default), 1=approx broadcast row-0 MoE route
+  int32_t mtp_verify_cell_reuse;     // 0=exact (default), 1=approx reuse QSA indexer cells
+  int32_t mtp_seed_f16;              // 0=BF16 seed cache (default), 1=FP16 seed cache
+  int32_t mtp_seed_bf16;             // 1=BF16 seed weight cache (default), 0=disabled
+  int32_t mtp_seed_threads;          // 1..64 host seed-pack threads; 0 = default 8
+  int32_t reserved[4];               // must be 0 (reserved for forward compatibility)
+} si_model_qwen4_config_t;
+
+// Fill *out with factory defaults (legacy env vars applied at plugin load).
+SI_MODEL_QWEN4_API int si_model_qwen4_config_defaults(si_model_qwen4_config_t * out);
+// Read the current effective config.
+SI_MODEL_QWEN4_API int si_model_qwen4_config_get(si_model_qwen4_config_t * out);
+// Validate/apply config; returns 0 on success or <0 with err.  The struct is
+// validated (flags 0/1, threads 0..64); reserved fields are ignored.
+SI_MODEL_QWEN4_API int si_model_qwen4_config_set(
+    const si_model_qwen4_config_t * cfg, char * err, size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

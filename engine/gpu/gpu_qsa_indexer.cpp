@@ -3,6 +3,10 @@
 
 #include <algorithm>
 
+extern "C" int si_hip_gfx906_qsa_idx_broadcast_cells(
+    void * stream, int32_t * cells, int32_t * cells_count,
+    int cells_stride, int M);
+
 namespace si {
 
 namespace {
@@ -60,6 +64,14 @@ int gpu_qsa_idx_dense_cells(GpuHandle * h, int32_t * cells, int32_t * cells_coun
     if (!h) return QSA_ERR_ARG;
     return si_hip_gfx906_qsa_idx_dense_cells(
         stream_of(h), cells, cells_count, stats, M, pos0, cells_stride, cap_cells);
+}
+
+int gpu_qsa_idx_broadcast_cells(GpuHandle * h, int32_t * cells,
+                                int32_t * cells_count, int cells_stride, int M) {
+    if (!h || !cells || !cells_count || cells_stride <= 0 || M < 2)
+        return QSA_ERR_ARG;
+    return si_hip_gfx906_qsa_idx_broadcast_cells(
+        stream_of(h), cells, cells_count, cells_stride, M);
 }
 
 int gpu_qsa_idx_stats_zero(GpuHandle * h, int64_t * stats) {

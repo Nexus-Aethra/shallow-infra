@@ -62,6 +62,11 @@ bool gpu_copy_f32(GpuHandle * h, const float * src, float * dst, int n);
 bool gpu_mtp_pack_eh_f32(GpuHandle * h, const float * e_norm,
                          const float * h_norm, float * eh, int hc, int hidden);
 
+// Batched MTP seed pack: eh[(i*hc+c)*2*hidden..] = [en[i], hn[i*hc+c]].
+bool gpu_mtp_pack_eh_batch_f32(GpuHandle * h, const float * en,
+                               const float * hn, float * eh, int n, int hc,
+                               int hidden);
+
 // ---------------------------------------------------------------------------
 // HC stages
 // ---------------------------------------------------------------------------
@@ -146,6 +151,10 @@ bool gpu_prefill_shared_down_f32(GpuHandle * h, const void * down_w,
 bool gpu_prefill_gemm_q8(GpuHandle * h, const void * w_dev, const float * x,
                          float * y, float * ws, size_t ws_floats,
                          int rows, int cols, int m);
+bool gpu_seed_f16_gemm(GpuHandle * h, const void * w_f16_dev, const float * x,
+                       float * y, int rows, int cols, int m);
+bool gpu_moe_route_broadcast(GpuHandle * h, int32_t * token_experts,
+                             float * token_weights, int topk, int m);
 
 }  // namespace si
 

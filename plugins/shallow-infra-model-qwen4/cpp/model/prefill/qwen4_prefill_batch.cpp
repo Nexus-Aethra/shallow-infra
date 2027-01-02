@@ -214,6 +214,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
     auto t_start = tn(), hp_t = t_start;
     prefill_total_ms = 0.0;
     for (int i = 0; i < warm; ++i) forward(prompt_ids[(size_t)i]);
+    mtp_prefill_seed_warm(warm);
     static const bool hprof = std::getenv("SI_PREFILL_HOST_PROF") != nullptr;
     double hp_warm = std::chrono::duration<double, std::milli>(tn() - hp_t).count(); hp_t = tn();
 
@@ -864,6 +865,7 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
 
         history.insert(history.end(), prompt_ids.begin() + position,
                        prompt_ids.begin() + position + m);
+        mtp_prefill_seed_after_chunk(b_res, position, m);
         pos = position + m;
         cur_pos += m;
         prefill_batch_tokens += (uint64_t)m;
