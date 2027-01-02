@@ -3,7 +3,9 @@
 `shallow-infra-export` 是 Shallow Infra 的独立导出插件，在**不拥有**模型/显存/运行时的前提下，
 通过 Clevis `invoke_raw` 调用唯一的 `/shallow-infra/engine` 插件，对外暴露三种接口：
 
-1. **OpenAI 兼容 HTTP/SSE**：`/v1/chat/completions`、`/v1/completions`、`/v1/models`
+1. **OpenAI 兼容 HTTP/SSE**：`/v1/chat/completions`、`/v1/completions`、`/v1/models`，另提供
+   DeepInfra 风格的 `/v1/openai/...`（及 `/openai/v1/...`）路径别名；支持 tool calling、
+   `stop`、`response_format`、`stream_options.include_usage`
 2. **Anthropic Messages 兼容 HTTP/SSE**：`/v1/messages`（别名 `/messages`）
 3. **原生透传**：`/v1/engine/<method>`、`/v1/engine`，以及 Clevis RPC `engine`
 
@@ -41,7 +43,8 @@ plugins/shallow-infra-export/
 # 构建（输出 plugins/shallow-infra-export/build/clevis-plugin/libclevis_shallow_infra_export.so）
 bash plugins/shallow-infra-export/build_clevis_plugin.sh
 
-# CPU-only 测试（会重新构建、用 clevis sdk generate 校验 manifest、再跑 dlopen/HTTP 测试）
+# CPU-only 测试（会重新构建、用 clevis sdk generate 校验 manifest、再跑 dlopen/HTTP 测试；
+# 包含 test_export_plugin 与 test_export_tools 两个测试二进制）
 bash plugins/shallow-infra-export/tests/run_tests.sh
 ```
 
@@ -122,14 +125,31 @@ engine 错误映射、`listen:"off"`、以及 `api.destroy()` 后端口关闭。
 ### `POST /v1/chat/completions`
 
 请求字段：`model`（可选）、`messages`（必填，role 支持 system/user/assistant/developer/tool；
-`content` 可为字符串或 `[{"type":"text","text":"..."}]` 数组）、`max_tokens`（默认 16，
-clamp 到 1..512；缺省时也接受 OpenAI 新字段 `max_completion_tokens` 作为别名）、`stream`
-（bool）、`temperature`（校验为数字但 greedy 忽略）、可选 `mtp`/`draft_d`（数字，>0 时透传给
-engine `step`，engine 走 `generate_mtp`）、思考字段 `enable_thinking`（bool）、
-`reasoning_effort`（`xhigh`/`high`/`low`/`off`，兼容 `none` → `off`、`minimal` → `low`、
-`medium` → `high`）、`preserve_thinking`（bool）；也接受 `chat_template_kwargs` 对象内的同名字段
-（顶层字段优先）。assistant 历史消息可带 `reasoning_content`（或 `reasoning`）字符串，会被渲染
-进 assistant 消息的 `thinking` 标签，受 `preserve_thinking` 控制。
+`content` 可为字符串或 `[{"type":"text","text":"..."}]` 数组；assistant 带 `tool_calls` 时
+`content` 可为 null/省略）、`max_tokens`（默认 16，clamp 到 1..8192；缺省时也接受 OpenAI 新字段
+`max_completion_tokens` 作为别名）、`stream`（bool）、`temperature`/`top_p`/`top_k`/`seed`/
+`presence_penalty`/`frequency_penalty`/`repetition_penalty`（校验类型/范围，greedy 下不生效）、
+`n`（仅支持 1；`n>1` 返回 400）、`stop`（字符串或字符串数组，命中后截断文本，`finish_reason=stop`）、
+`stream_options.include_usage`（bool，流式末尾追加 usage chunk）、`response_format`
+（`text`/`json_object`/`json_schema`；通过附加 system 指令做 best-effort 约束，不是语法级 guided
+decoding）、可选 `mtp`/`draft_d`（数字，>0 时透传给 engine `step`，engine 走 `generate_mtp`）、
+思考字段 `enable_thinking`（bool）、`reasoning_effort`（`xhigh`/`high`/`low`/`off`，兼容
+`none` → `off`、`minimal` → `low`、`medium` → `high`）、`preserve_thinking`（bool）；也接受
+`chat_template_kwargs` 对象内的同名字段（顶层字段优先）。assistant 历史消息可带
+`reasoning_content`（或 `reasoning`）字符串，会被渲染进 assistant 消息的 `thinking` 标签，受
+`preserve_thinking` 控制。
+
+Tool calling 字段：`tools`（OpenAI `[{"type":"function","function":{name,description,parameters}}]`，
+也兼容 legacy `functions`）、`tool_choice`（`auto`/`none`/`required`/`{"type":"function",
+"function":{"name":"..."}}`；兼容 legacy `function_call`）、`parallel_tool_calls`（false 时输出
+裁剪为 1 个 tool call）。工具定义按 Qwen4 GGUF 模板渲染到首个 system 消息的 `# Tools` 区块；
+assistant 历史 `tool_calls` 渲染为 Qwen 的 `<tool_call>/<function=...>/<parameter=...>` 特殊
+token 格式；`role:"tool"` 消息按前一条 assistant `tool_calls[].id` 顺序重排（使用
+`tool_call_id`）。模型输出中的 `<tool_call>` 区块会被解析为 OpenAI `message.tool_calls`（`id`
+为 `call_...`、`type:"function"`、`function.arguments` 为 JSON 对象字符串，参数值尝试 JSON
+类型推断，否则保留字符串），并从 `content` 中剥离；`finish_reason` 为 `tool_calls`。SSE 流在
+内容/reasoning delta 之后发送 `delta.tool_calls` chunk。未提供 `tool_choice` 且无 tools 时
+不影响既有行为。
 
 按模型 GGUF 内建 Qwen4 chat template（文本子集）渲染，始终先注入 effort system 消息：
 
@@ -151,6 +171,16 @@ engine `step`，engine 走 `generate_mtp`）、思考字段 `enable_thinking`（
 {"id":"chatcmpl-...","object":"chat.completion","created":1798800000,"model":"qwen4-35b-a3b",
  "choices":[{"index":0,"message":{"role":"assistant","content":"..."},"finish_reason":"stop"}],
  "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+```
+
+`finish_reason` 取值：`stop`（正常/EOS/命中 stop 序列）、`length`（达到 `max_tokens`）、
+`tool_calls`（解析到工具调用）。tool call 响应示例：
+
+```json
+{"id":"chatcmpl-...","object":"chat.completion","choices":[{"index":0,
+ "message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_...",
+ "type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+ "finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":12,"total_tokens":32}}
 ```
 
 `stream:true` 返回 `Content-Type: text/event-stream`（`Cache-Control: no-cache`），每块为
@@ -180,8 +210,10 @@ curl -N http://127.0.0.1:18080/v1/chat/completions \
 
 ### `POST /v1/completions`
 
-请求字段：`prompt`（必填字符串，**原样**作为 engine `prompt`，不套 ChatML）、`model`、
-`max_tokens`（默认 16，clamp 1..512）、`stream`、`temperature`、`mtp`/`draft_d`。
+请求字段：`prompt`（必填，字符串或字符串数组，**原样**作为 engine `prompt`，不套 ChatML；数组
+时按 `choices[i].index` 返回多个结果）、`model`、`max_tokens`（默认 16，clamp 1..8192）、
+`stream`、`stop`、`stream_options.include_usage`、`temperature` 等采样参数（校验后 greedy 忽略）、
+`mtp`/`draft_d`。
 非流式返回 `text_completion`，流式返回 `text_completion` SSE chunk 并以 `data: [DONE]` 结束：
 
 ```
@@ -196,11 +228,12 @@ data: [DONE]
 
 ### `POST /v1/messages`（别名 `POST /messages`）
 
-请求字段：`model`、`max_tokens`（默认 16，clamp 1..512）、`messages`（role 仅支持 `user`/
+请求字段：`model`、`max_tokens`（默认 16，clamp 1..8192）、`messages`（role 仅支持 `user`/
 `assistant`，content 为字符串或 text block 数组；assistant 历史还可含 `thinking` block）、
 `system`（字符串或 text block 数组，若存在且非空则在 effort system 消息之后加一条
-`<|im_start|>system\n...<|im_end|>\n`）、`stream`、`stop_sequences`（校验为字符串数组，engine
-不支持时忽略）、`temperature`（忽略）、`thinking`（`{"type":"enabled"|"disabled",
+`<|im_start|>system\n...<|im_end|>\n`）、`stream`、`stop_sequences`（字符串数组，命中后截断
+输出并返回 `stop_reason:"stop_sequence"` 与命中的 `stop_sequence`）、`temperature`（忽略）、
+`thinking`（`{"type":"enabled"|"disabled",
 "budget_tokens":N?}`；enabled 等价于开启思考，disabled 等价于 `off`；也可传 `reasoning_effort`
 覆盖强度）。`anthropic-version` 请求头可接受并忽略。
 
@@ -319,17 +352,29 @@ string service, string method, bytes payload`）调 `/shallow-infra/engine`，�
 ## 限制与已知行为
 
 - engine `step` 当前一次性返回完整生成文本（非增量 token 流）。因此 `stream:true` 的 SSE 在
-  engine 返回后按 SSE 协议格式发送（一个内容 delta），格式与事件顺序兼容 OpenAI/Anthropic
-  客户端，但不是逐 token 实时流；如需真实增量流需 engine 提供流式 `step`/token 回调。
-- 采样固定 greedy；`temperature` 仅做类型校验后忽略；`stop_sequences` 仅做类型校验，engine
-  不支持时忽略。
-- `max_tokens` 被 clamp 到 `1..512`（engine 自身上限）；请求 `mtp`/`draft_d` > 0 透传，engine
-  会 clamp 到 0..16 并在 >0 时走 `generate_mtp`。
-- Chat/Anthropic 接口按 Qwen4 GGUF 内建 chat template 的文本子集渲染（effort system 消息、
-  `<think>`/`</think>`、assistant `thinking`/`reasoning_content`、`preserve_thinking`）；不解析
-  `tools`/`tool_calls` 模板分支，不支持多模态内容块（非 text/thinking 内容块返回 400）。engine
-  tokenizer 已把 GGUF `token_type=CONTROL/USER_DEFINED` 特殊 token（含 `<think>`/`</think>`）
-  按单 token 编码。
+  engine 返回后按 SSE 协议格式发送（reasoning/content/tool_calls chunk 集中在生成完成后），
+  格式与事件顺序兼容 OpenAI/Anthropic 客户端，但不是逐 token 实时流；如需真实增量流需
+  engine 提供流式 `step`/token 回调。
+- 采样固定 greedy；`temperature`/`top_p`/`top_k`/`seed`/penalty 仅做类型/范围校验后忽略；
+  `n>1` 明确返回 400；`logprobs` 返回 `null`（不具备 logits logprob 导出）。
+- `response_format` 通过 system 指令做 best-effort 约束，不是语法级 guided decoding（不保证
+  100% 合法 JSON）；`stop` / Anthropic `stop_sequences` 在生成文本上做字符串级截断。
+- Tool calling：支持 Qwen4 GGUF 模板的 `<tool_call>/<function=...>/<parameter=...>` 一组特殊
+  token（含零宽空格）格式；`tool_choice:"required"` / 指定函数通过附加 system 指令与裁剪工具
+  列表近似约束；`parallel_tool_calls:false` 在解析后裁剪为 1 个 call；不支持自定义/非 Qwen
+  工具格式，Anthropic `/v1/messages` 的 `tools` 字段暂未实现；不支持多模态内容块（非
+  text/thinking 内容块返回 400）。
+- `max_tokens` 被 clamp 到 `1..8192`（export/engine/model 三处上限一致；超过时按上限截断，
+  `finish_reason=length`）；请求 `mtp`/`draft_d` > 0 透传，engine 会 clamp 到 0..16 并在 >0
+  时走 `generate_mtp`。
+- 长上下文：Qwen4 GGUF 元数据 `context_length=1,048,576`；运行时容量由
+  `SI_W5_POSITIONS`（默认 64，**服务启动必须显式调大**，如 131072 覆盖 100k 以内）与
+  `SI_KV_PAGES_PER_LAYER`（每层物理 KV 页数，页大小由 `page_tokens=16` 决定；131072 positions
+  对应 8192 逻辑页，建议显式设置 8192 避免默认 2× 逻辑页占满 HBM 挤压 expert cache）控制。
+  100k 上下文 prefill 额外需要 `SI_PREFILL_CHUNK_TOKENS=256`（512 在 compat scratch 512 MiB
+  下与 MoE 临时区合计会超出池容量；分发版把 compat 池默认提升到可用 room 的 3/4、上限
+  512 MiB）。长上下文会提高 `w4_control`（`assign_cap = max_positions`）与 indexer/MTP KV
+  显存占用，自动 expert 槽数会相应下降；建议启动前核对显存预算日志。
 - HTTP server 仅支持 `Content-Length` 请求体（拒绝 `Transfer-Encoding: chunked`，400），响应
   统一 `Connection: close`，请求体上限 16 MiB；不支持 HTTPS/TLS。
 - `listen:"off"` 时仅提供 Clevis RPC（含 SSE 文本 body 返回），无 HTTP 端口/线程。

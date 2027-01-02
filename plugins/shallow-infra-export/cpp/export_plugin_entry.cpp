@@ -68,6 +68,14 @@ bool parse_bool_text(const std::string& raw, bool& out) {
   return false;
 }
 
+std::string normalize_api_path(const std::string& path) {
+  const std::string p1 = "/v1/openai/";
+  if (path.compare(0, p1.size(), p1) == 0) return "/v1/" + path.substr(p1.size());
+  const std::string p2 = "/openai/v1/";
+  if (path.compare(0, p2.size(), p2) == 0) return "/v1/" + path.substr(p2.size());
+  return path;
+}
+
 bool listen_disabled(const std::string& listen) {
   const std::string v = to_lower(trim_ws(listen));
   return v == "off" || v == "disabled" || v == "none" || v == "false";
@@ -148,6 +156,12 @@ sx::Config parse_config(const std::vector<std::uint8_t>& raw) {
   if (string_field("model_dir", value) && !value.empty()) {
     cfg.has_model_dir = true;
     cfg.model_dir = value;
+  } else {
+    const std::string env = env_string("SI_EXPORT_MODEL_DIR");
+    if (!env.empty()) {
+      cfg.has_model_dir = true;
+      cfg.model_dir = env;
+    }
   }
   if (has("gpu")) {
     const Json* v = cj->find("gpu");
@@ -158,11 +172,26 @@ sx::Config parse_config(const std::vector<std::uint8_t>& raw) {
       cfg.has_gpu = true;
       cfg.gpu = v->as_int(0) != 0;
     }
+  } else {
+    bool parsed = false;
+    if (parse_bool_text(env_string("SI_EXPORT_GPU"), parsed)) {
+      cfg.has_gpu = true;
+      cfg.gpu = parsed;
+    }
   }
   if (has("threads")) {
     const Json* v = cj->find("threads");
     if (v->is_number()) {
       const long long threads = v->as_int(0);
+      if (threads > 0) {
+        cfg.has_threads = true;
+        cfg.threads = static_cast<int>(threads);
+      }
+    }
+  } else {
+    const std::string env = env_string("SI_EXPORT_THREADS");
+    if (!env.empty()) {
+      const long threads = std::strtol(env.c_str(), nullptr, 10);
       if (threads > 0) {
         cfg.has_threads = true;
         cfg.threads = static_cast<int>(threads);
@@ -175,6 +204,16 @@ sx::Config parse_config(const std::vector<std::uint8_t>& raw) {
     if (v->is_number()) {
       cfg.has_mtp = true;
       cfg.mtp = static_cast<int>(v->as_int(0));
+    }
+  } else {
+    std::string env = env_string("SI_EXPORT_MTP");
+    if (env.empty()) env = env_string("SI_EXPORT_DRAFT_D");
+    if (!env.empty()) {
+      const long mtp = std::strtol(env.c_str(), nullptr, 10);
+      if (mtp >= 0) {
+        cfg.has_mtp = true;
+        cfg.mtp = static_cast<int>(mtp);
+      }
     }
   }
   if (has("enable_thinking")) {
@@ -532,6 +571,7 @@ class ExportHandler final : public cp::Plugin {
     endpoints.set("messages", std::move(messages));
     endpoints.set("engine", Json::string("/v1/engine/<method>"));
     endpoints.set("engine_call", Json::string("/v1/engine"));
+    endpoints.set("openai_base", Json::string("/v1/openai"));
     Json rpc_methods = Json::array();
     for (const char* m : {"info", "health", "models", "chat_completions",
                           "completions", "messages", "engine"}) {
@@ -559,7 +599,7 @@ class ExportHandler final : public cp::Plugin {
   }
 
   sx::HttpResponse handle_http(const sx::HttpRequest& req) {
-    const std::string& path = req.path;
+    const std::string path = normalize_api_path(req.path);
     const std::string& method = req.method;
     const bool anthropic = (path == "/v1/messages" || path == "/messages");
     try {

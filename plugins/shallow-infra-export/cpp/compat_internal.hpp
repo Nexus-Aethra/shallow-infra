@@ -15,7 +15,7 @@ namespace detail {
 
 constexpr int kDefaultMaxTokens = 16;
 constexpr int kMinMaxTokens = 1;
-constexpr int kMaxMaxTokens = 512;
+constexpr int kMaxMaxTokens = 8192;
 
 [[noreturn]] void fail(int status, const std::string& type,
                        const std::string& message);
@@ -48,16 +48,62 @@ void read_thinking_fields(const Json& obj, ThinkingFields& f,
                           const std::string& where);
 ThinkingSettings resolve_thinking(const ThinkingFields& tf, const Config& cfg);
 
+struct ToolCall {
+  std::string id;
+  std::string name;
+  std::string arguments;  // canonical JSON object string
+};
+
+struct ToolOptions {
+  std::vector<std::string> definitions;  // normalized {"type":"function","function":{...}}
+  std::vector<std::string> names;
+  bool tools_present = false;
+  bool enabled = false;
+  bool require_call = false;
+  std::string forced_name;
+  bool parallel_tool_calls = true;
+};
+
 struct Message {
   std::string role;
   std::string content;
   std::string reasoning;
+  bool content_null = false;
+  std::string tool_call_id;
+  std::vector<ToolCall> tool_calls;
+};
+
+struct ParsedAssistantOutput {
+  std::string content;
+  std::vector<ToolCall> tool_calls;
 };
 
 std::vector<Message> parse_messages(const Json& req, bool anthropic);
 std::string build_qwen4_prompt(const ThinkingSettings& th,
                                const std::string& system_text,
-                               const std::vector<Message>& messages);
+                               const std::vector<Message>& messages,
+                               const ToolOptions* tools = nullptr,
+                               const std::string& extra_system = "");
+std::string trim_ws_copy(const std::string& s);
+
+// ---- OpenAI tool calling / request option helpers (compat_tools.cpp) ----
+void validate_sampling_params(const Json& req);
+std::vector<std::string> parse_stop_sequences(const Json& req,
+                                              const char* key);
+bool parse_stream_include_usage(const Json& req);
+std::string parse_response_format_instruction(const Json& req);
+ToolOptions parse_tool_options(const Json& req);
+std::string render_tools_prompt_block(const ToolOptions& tools);
+std::string render_tool_calls_prompt(const std::vector<ToolCall>& calls);
+void parse_tool_calls_field(const Json& item, std::vector<ToolCall>& out,
+                            const std::string& at);
+void reorder_tool_messages(std::vector<Message>& messages);
+ParsedAssistantOutput parse_assistant_tool_calls(const std::string& content);
+bool truncate_at_stop(std::string& text,
+                      const std::vector<std::string>& stops,
+                      std::string* matched);
+std::string tool_calls_json(const std::vector<ToolCall>& calls);
+std::string tool_calls_delta_json(const std::vector<ToolCall>& calls);
 
 struct AssistantOutput {
   std::string reasoning;
@@ -91,7 +137,8 @@ std::string chat_chunk_json(const std::string& id, long long created,
 std::string text_completion_chunk_json(const std::string& id, long long created,
                                        const std::string& model,
                                        const std::string& text,
-                                       const char* finish_reason_json);
+                                       const char* finish_reason_json,
+                                       int index = 0);
 ThinkingFields parse_thinking_request(const Json& req, bool anthropic);
 
 }  // namespace detail

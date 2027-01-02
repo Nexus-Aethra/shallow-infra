@@ -14,7 +14,7 @@ namespace shallow_infra_export {
 inline constexpr const char* PLUGIN_ID = "shallow-infra-export";
 inline constexpr const char* PLUGIN_VERSION = "0.1.0";
 inline constexpr const char* PLUGIN_DESCRIPTION = "Shallow Infra export plugin: OpenAI-compatible HTTP/SSE, Anthropic Messages-compatible HTTP/SSE and native /shallow-infra/engine RPC passthrough";
-inline constexpr ::std::uint64_t INTERFACE_HASH = 0xa649e63f08c6e2abULL;
+inline constexpr ::std::uint64_t INTERFACE_HASH = 0x79a18577e2ab0d26ULL;
 inline constexpr ::std::uint32_t STATE_SCHEMA = 1u;
 inline constexpr const char* PACKAGE_NAME = "shallow_infra_export";
 

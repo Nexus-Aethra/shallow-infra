@@ -23,9 +23,11 @@ if [[ -z "$CLEVIS_CLI" ]]; then
 fi
 TMP_SDK=""
 TMP_BIN=""
+TMP_TOOLS_BIN=""
 cleanup() {
   [[ -n "$TMP_SDK" ]] && rm -rf "$TMP_SDK"
   [[ -n "$TMP_BIN" ]] && rm -f "$TMP_BIN"
+  [[ -n "$TMP_TOOLS_BIN" ]] && rm -f "$TMP_TOOLS_BIN"
 }
 trap cleanup EXIT
 if [[ -n "$CLEVIS_CLI" && -x "$CLEVIS_CLI" ]]; then
@@ -33,7 +35,11 @@ if [[ -n "$CLEVIS_CLI" && -x "$CLEVIS_CLI" ]]; then
   "$CLEVIS_CLI" sdk generate "$ROOT" --lang cpp --mode server --out "$TMP_SDK" >/dev/null
 fi
 TMP_BIN="$(mktemp /tmp/si-export-test.XXXXXX)"
+TMP_TOOLS_BIN="$(mktemp /tmp/si-export-tools-test.XXXXXX)"
 
 g++ -O2 -std=c++17 -Wall -Wextra -pthread -I"$ROOT/cpp" \
   "$ROOT/tests/test_export_plugin.cpp" -ldl -o "$TMP_BIN"
 "$TMP_BIN" "$SO"
+g++ -O2 -std=c++17 -Wall -Wextra -pthread -I"$ROOT/cpp" \
+  "$ROOT/tests/test_export_tools.cpp" -ldl -o "$TMP_TOOLS_BIN"
+"$TMP_TOOLS_BIN" "$SO"
