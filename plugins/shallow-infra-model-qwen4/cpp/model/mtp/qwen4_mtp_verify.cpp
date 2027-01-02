@@ -268,7 +268,8 @@ void Qwen4Engine::Impl::mtp_verify_run_batch(
             if (!gbody) {
                 const int last_lp = (pos0 + m - 1) / page_tokens;
                 for (int lp = pos0 / page_tokens; lp <= last_lp; ++lp)
-                    pm->cowTouchPage(sid, lp);
+                    if (pm->cowTouchPage(sid, lp) == -1)
+                        throw std::runtime_error("MTP verify: QSA cowTouchPage failed");
                 if (pm->appendTokens(sid, pos0 + m) < 0)
                     throw std::runtime_error("MTP verify: QSA appendTokens failed");
                 if (!pm->drainCopiesOnComputeStream())

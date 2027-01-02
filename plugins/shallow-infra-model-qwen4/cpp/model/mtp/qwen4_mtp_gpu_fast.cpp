@@ -374,7 +374,8 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
     // ---- QSA (paged private KV + indexer) ----
     const int position = dev_pos;
     auto * page_mgr = pm.get();
-    page_mgr->cowTouchPage(sid, position / page_tokens);
+    if (page_mgr->cowTouchPage(sid, position / page_tokens) == -1)
+        throw std::runtime_error("mtp-fast: PageManager cowTouchPage failed");
     if (page_mgr->appendTokens(sid, position + 1) < 0)
         throw std::runtime_error("mtp-fast: PageManager appendTokens failed");
     if (!page_mgr->waitCopies())

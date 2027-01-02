@@ -350,6 +350,8 @@ void test_tentative_cow_on_shared_pages() {
     const int p0 = pm.physicalPage(0, 0);
     W4_CHECK(pm.createBranch(11, 0, 16));
     W4_CHECK_EQ(pm.physicalPageRefCount(p0), 2);
+    // Unmapped logical pages need no COW before appendTokens().
+    W4_CHECK_EQ(pm.cowTouchPage(0, 2), -2);
 
     // ---- rollback path on a shared page ----
     W4_CHECK(pm.beginTentative(0));

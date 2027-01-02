@@ -480,7 +480,8 @@ int Qwen4Engine::Impl::prefill_batch_run(const std::vector<int> & prompt_ids,
                 const int page_tokens = pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
                 const int last_lp = (position + m - 1) / page_tokens;
                 for (int lp = position / page_tokens; lp <= last_lp; ++lp)
-                    pm->cowTouchPage(sid, lp);
+                    if (pm->cowTouchPage(sid, lp) == -1)
+                        throw std::runtime_error("prefill batch QSA cowTouchPage failed");
                 if (pm->appendTokens(sid, position + m) < 0)
                     throw std::runtime_error("prefill batch QSA appendTokens failed");
                 if (!pm->drainCopiesOnComputeStream())

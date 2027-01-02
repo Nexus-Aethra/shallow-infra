@@ -12,7 +12,8 @@ std::vector<float> MtpGpuState::qsa_gpu() {
 
     // Outside the trunk target-verify transaction this is a cheap no-op; the
     // private MTP PM is never attached to SessionManager tentative COW.
-    page_mgr->cowTouchPage(sid, position / page_tokens);
+    if (page_mgr->cowTouchPage(sid, position / page_tokens) == -1)
+        throw std::runtime_error("mtp PageManager cowTouchPage failed");
     if (page_mgr->appendTokens(sid, position + 1) < 0)
         throw std::runtime_error("mtp PageManager appendTokens failed");
     if (!page_mgr->waitCopies())

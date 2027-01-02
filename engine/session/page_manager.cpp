@@ -73,7 +73,10 @@ void PageManager::init() {
 }
 
 PageManager::~PageManager() {
-    for (auto & kv : tables_) destroyTableResources(*kv.second);
+    for (auto & kv : tables_) {
+        if (kv.second->cow_active) rollbackTentative(kv.first);
+        destroyTableResources(*kv.second);
+    }
     tables_.clear();
     for (auto & kv : branches_) {
         BranchTable & b = *kv.second;
@@ -688,7 +691,9 @@ std::vector<PageCopyOp> PageManager::prefetchPlan(int session_id,
             ops.push_back(std::move(op));
             continue;
         }
-        cold_index_.erase(ci);
+        // allocPhysical() may complete an eviction and insert into cold_index_,
+        // rehashing and invalidating `ci`; erase by key instead.
+        cold_index_.erase(coldKey(session_id, lp));
         t->phys[lp] = np;
         t->bt_dirty = true;
         PhysPage & pp = phys_[np];

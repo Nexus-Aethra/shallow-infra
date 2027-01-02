@@ -247,7 +247,8 @@ bool qwen4_graph_try_verify(
             pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
         const int last_lp = (pos0 + m - 1) / page_tokens;
         for (int lp = pos0 / page_tokens; lp <= last_lp; ++lp)
-            pm->cowTouchPage(sid, lp);
+            if (pm->cowTouchPage(sid, lp) == -1)
+                throw std::runtime_error("MTP verify graph: cowTouchPage failed");
         if (pm->appendTokens(sid, pos0 + m) < 0)
             throw std::runtime_error("MTP verify graph: appendTokens failed");
         if (!pm->drainCopiesOnComputeStream())

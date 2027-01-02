@@ -231,7 +231,8 @@ int MtpGpuState::fast_seed_batch(const std::vector<int> & history,
     ++chain->counters().w2_qk_preprocess;
     auto * page_mgr = pm.get();
     const int end_pos = position + n;
-    page_mgr->cowTouchPage(sid, position / page_tokens);
+    if (page_mgr->cowTouchPage(sid, position / page_tokens) == -1)
+        throw std::runtime_error("mtp-seed-batch: PageManager cowTouchPage failed");
     if (page_mgr->appendTokens(sid, end_pos) < 0)
         throw std::runtime_error("mtp-seed-batch: PageManager appendTokens failed");
     if (!page_mgr->waitCopies())

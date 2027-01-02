@@ -740,7 +740,8 @@ bool qwen4_graph_decode_forward(Qwen4Engine::Impl & e, int token_id) {
             if (!pm) throw std::runtime_error("graph decode: PageManager missing");
             const int page_tokens =
                 pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
-            pm->cowTouchPage(sid, e.pos / page_tokens);
+            if (pm->cowTouchPage(sid, e.pos / page_tokens) == -1)
+                throw std::runtime_error("graph decode: cowTouchPage failed");
             if (pm->appendTokens(sid, e.pos + 1) < 0)
                 throw std::runtime_error("graph decode: appendTokens failed");
             if (!pm->drainCopiesOnComputeStream())

@@ -30,7 +30,9 @@ int PageManager::cowTouchPage(int session_id, int logical_page) {
     if (!t || logical_page < 0 || logical_page >= t->max_logical_pages)
         return -1;
     const int old_p = t->phys[logical_page];
-    if (old_p < 0) return -1;
+    // -2: logical page not mapped yet (caller will appendTokens()); -1 is
+    // reserved for an actual COW allocation/copy failure.
+    if (old_p < 0) return -2;
     const bool in_tx = t->cow_active;
     if (!in_tx) {
         // Outside a tentative transaction only shared/branch-pinned pages

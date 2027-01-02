@@ -243,8 +243,11 @@ public:
     bool commitTentative(int session_id);
     bool rollbackTentative(int session_id);
     // Before W2 writes a pre-existing mapped page inside a tentative
-    // transaction: COW-copy it to a fresh physical page and remap.  No-op
-    // outside a transaction.  Returns the physical page now backing it.
+    // transaction (and for shared/branch-pinned pages outside a transaction):
+    // COW-copy it to a fresh physical page and remap.  Exclusive pages outside
+    // a transaction are a no-op.  Returns the backing physical page (>= 0),
+    // -2 when the logical page is not mapped yet (safe before appendTokens),
+    // or -1 on COW allocation/copy failure (caller must not write the page).
     int cowTouchPage(int session_id, int logical_page);
 
     // ---- host cold tier access (tests / W5 host tier) ----
