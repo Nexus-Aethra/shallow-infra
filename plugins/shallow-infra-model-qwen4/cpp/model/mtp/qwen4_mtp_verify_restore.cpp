@@ -196,7 +196,8 @@ void Qwen4Engine::Impl::mtp_verify_restore_prefix(
             pm->config().page_tokens > 0 ? pm->config().page_tokens : 1;
         const int last_lp = (pos0 + k - 1) / page_tokens;
         for (int lp = pos0 / page_tokens; lp <= last_lp; ++lp)
-            pm->cowTouchPage(sid, lp);
+            if (pm->cowTouchPage(sid, lp) == -1)
+                throw std::runtime_error("MTP restore: QSA cowTouchPage failed");
         if (pm->appendTokens(sid, pos0 + k) < 0)
             throw std::runtime_error("MTP restore: QSA appendTokens failed");
         if (!pm->drainCopiesOnComputeStream())

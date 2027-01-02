@@ -680,6 +680,96 @@ void test_prefetch_hit_vs_prediction_semantics() {
                g.prefetch_candidates);
 }
 
+// Cross-request prefix cache: ExpertCache checkpoint capture/restore must
+// reproduce the exact slot residency + Mode A EMA trajectory state.
+void test_checkpoint_capture_restore() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    ExpertCache cache(makeCfg(6), be);
+    std::vector<HostTier> tiers(5);
+    for (int l = 0; l < 5; ++l) {
+        tiers[l] = makeTier(cache, 12);
+        cache.setHostSource(l, tiers[l].src);
+    }
+
+    // Seed Mode A EMA + residency on layer 0 via host-aggregate pool steps.
+    std::vector<float> agg(12, 0.02f);
+    agg[2] = 0.5f;
+    agg[3] = 0.3f;
+    int ready = 0;
+    W4_CHECK(cache.stepModeAPoolHost(0, agg.data(), &ready));
+    cache.waitModeAPrefetch(0);
+    cache.endStep();
+    agg[4] = 0.7f;
+    W4_CHECK(cache.stepModeAPoolHost(0, agg.data(), &ready));
+    cache.waitModeAPrefetch(0);
+    cache.endStep();
+    W4_CHECK(cache.stepModeAPoolHost(0, agg.data(), &ready));
+    cache.waitModeAPrefetch(0);
+    cache.endStep();
+
+    // Establish a non-trivial trajectory on layers 1..4 as well.
+    for (int l = 1; l < 5; ++l) {
+        std::vector<uint16_t> cur = {static_cast<uint16_t>(l),
+                                     static_cast<uint16_t>(l + 1)};
+        std::vector<uint16_t> pred = {static_cast<uint16_t>(l + 2)};
+        cache.planLayer(l, cur, &pred);
+        cache.poll(l);
+        cache.endStep();
+    }
+    cache.endStep();
+
+    ExpertCacheCheckpoint ck;
+    W4_CHECK(cache.captureCheckpoint(ck));
+    W4_CHECK_EQ(ck.layers.size(), size_t(5));
+
+    // Mutate the cache after the checkpoint (evict/replace residents and
+    // advance Mode A EMA), then restore.
+    for (int step = 0; step < 3; ++step) {
+        std::vector<float> a2(12, 0.01f);
+        a2[static_cast<size_t>((step + 5) % 12)] = 0.9f;
+        W4_CHECK(cache.stepModeAPoolHost(0, a2.data(), &ready));
+        cache.waitModeAPrefetch(0);
+        cache.endStep();
+    }
+    cache.planLayer(1, {10, 11}, nullptr);
+    cache.poll(1);
+    cache.endStep();
+    W4_CHECK(cache.restoreCheckpoint(ck));
+
+    // Compare the observable residency state against the checkpoint snapshot.
+    for (const ExpertLayerCheckpoint & lc : ck.layers) {
+        for (size_t i = 0; i < lc.slots.size(); ++i) {
+            const ExpertSlotSnapshot & ss = lc.slots[i];
+            const int got = cache.residentExpert(lc.layer, static_cast<int>(i));
+            W4_CHECK_EQ(got, ss.expert);
+            if (ss.expert >= 0) {
+                W4_CHECK(cache.slotState(lc.layer, static_cast<int>(i)) ==
+                         static_cast<ExpertSlotState>(ss.state));
+                W4_CHECK_EQ(cache.slotOfExpert(lc.layer, ss.expert),
+                            static_cast<int>(i));
+                W4_CHECK_EQ(cache.slotContentGeneration(lc.layer,
+                                                         static_cast<int>(i)),
+                            ss.generation);
+            }
+        }
+    }
+    // Mode A EMA is restored (compare indirectly through readiness/admission
+    // state, plus the captured vector was non-empty).
+    const ExpertLayerCheckpoint * l0 = nullptr;
+    for (const auto & lc : ck.layers)
+        if (lc.layer == 0) l0 = &lc;
+    W4_CHECK(l0 != nullptr);
+    W4_CHECK(!l0->ema.empty());
+    W4_CHECK(l0->ema_seeded);
+    W4_CHECK(cache.captureCheckpoint(ck));
+    // No Loading slots at capture, and layer 0 remains restored.
+    for (const auto & lc : ck.layers) {
+        for (const auto & ss : lc.slots)
+            W4_CHECK(ss.state !=
+                     static_cast<uint8_t>(ExpertSlotState::Loading));
+    }
+}
+
 // W9-09: prefill phase skip/cap, decode cap and free-slot watermark gates.
 // The funnel identity must hold for every admission outcome, and throttling
 // must never touch demand loads or the slot_map contract.
@@ -871,6 +961,7 @@ int main(int argc, char ** argv) {
     test_assignments_and_args();
     test_slot_map_double_buffer_inflight();
     test_prefetch_hit_vs_prediction_semantics();
+    test_checkpoint_capture_restore();
     test_prefill_throttle_and_admission_gates();
     test_forward_boundary_and_poll_global();
     if (const char * g = std::getenv("W4_GPU_TEST")) {

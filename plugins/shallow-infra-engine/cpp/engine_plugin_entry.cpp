@@ -774,7 +774,7 @@ class EngineHandler final : public clevis::plugin::Plugin {
       throw rpc_fail("BAD_REQUEST", "empty prompt after tokenization");
     long long max_tokens = json_int(payload, "max_tokens", 16);
     if (max_tokens <= 0) max_tokens = 16;
-    if (max_tokens > 512) max_tokens = 512;
+    if (max_tokens > 8192) max_tokens = 8192;
     long long draft_d = json_int(payload, "mtp", 0);
     if (draft_d <= 0) draft_d = json_int(payload, "draft_d", 0);
     if (draft_d < 0) draft_d = 0;

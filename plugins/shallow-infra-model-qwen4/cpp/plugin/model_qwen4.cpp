@@ -259,13 +259,13 @@ extern "C" int si_model_qwen4_generate(
     return -1;
   }
   if (max_tokens > out_cap) max_tokens = out_cap;
-  if (max_tokens > 512) max_tokens = 512;
+  if (max_tokens > 8192) max_tokens = 8192;
   try {
     auto * ctx = static_cast<ModelCtx *>(h);
     const auto t0 = std::chrono::steady_clock::now();
-    ctx->engine->reset();
-    const std::vector<float> * last_logits = nullptr;
     std::vector<int> prompt(prompt_ids, prompt_ids + n_prompt);
+    ctx->engine->prepare_request(prompt, /*for_mtp=*/false);
+    const std::vector<float> * last_logits = nullptr;
     const int prefill_done = ctx->engine->prefill_batch(prompt);
     for (int i = prefill_done; i < n_prompt; ++i)
       last_logits = &ctx->engine->forward(prompt_ids[i]);
@@ -314,13 +314,13 @@ extern "C" int si_model_qwen4_generate_mtp(
     return -1;
   }
   if (max_tokens > out_cap) max_tokens = out_cap;
-  if (max_tokens > 512) max_tokens = 512;
+  if (max_tokens > 8192) max_tokens = 8192;
   if (draft_d > 16) draft_d = 16;
   try {
     auto * ctx = static_cast<ModelCtx *>(h);
     const auto t0 = std::chrono::steady_clock::now();
-    ctx->engine->reset();
     std::vector<int> prompt(prompt_ids, prompt_ids + n_prompt);
+    ctx->engine->prepare_request(prompt, /*for_mtp=*/true);
     si::MtpStats st{};
     std::vector<int> generated =
         ctx->engine->generate_greedy_mtp(prompt, max_tokens, draft_d, &st);

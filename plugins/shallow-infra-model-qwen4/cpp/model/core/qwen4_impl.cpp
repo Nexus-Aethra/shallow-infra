@@ -57,6 +57,9 @@ namespace si {
                 perf_moe_route_ms, perf_moe_routed_ms, perf_moe_shared_ms,
                 perf_ple_ms, perf_head_ms);
         }
+        // Release cached prefix branch tables before the runtime page
+        // managers are destroyed (idempotent with PageManager teardown).
+        prefix_cache_clear();
         // Destroy captured graphs and graph plan buffers while the GPU handle
         // is still valid.
         qwen4_graph_shutdown(*this);

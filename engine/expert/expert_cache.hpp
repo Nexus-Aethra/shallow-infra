@@ -253,6 +253,47 @@ struct ExpertLayerStats {
     size_t slots_free = 0, slots_loading = 0, slots_ready = 0, slots_in_use = 0;
 };
 
+// Host-side checkpoint of the residency/placement state (not the expert weight
+// bytes).  Used by cross-request prefix reuse to restore the exact Mode A
+// residency/EMA trajectory before continuing prefill from a cached token
+// prefix.  Restore reloads resident expert slices from the registered host
+// source, so the checkpoint itself is small (per-slot metadata + EMA).
+struct ExpertSlotSnapshot {
+    int expert = -1;
+    uint8_t state = 0;          // ExpertSlotState
+    uint32_t pins = 0;
+    uint64_t generation = 0;
+    uint64_t last_used_step = 0;
+    uint8_t demand = 0;
+};
+
+struct ExpertLayerCheckpoint {
+    int layer = 0;
+    std::vector<ExpertSlotSnapshot> slots;
+    bool ma_initialized = false;
+    bool ema_seeded = false;
+    float alpha = 0.0f;
+    float beta = 0.0f;
+    int loads_per_layer = 0;
+    int d2h_every = 0;
+    uint64_t prob_tick = 0;
+    uint64_t next_ring_seq = 1;
+    uint64_t steps = 0;
+    uint64_t h2d_loads = 0;
+    uint64_t evictions = 0;
+    uint64_t d2h_skips = 0;
+    std::vector<float> ema;
+};
+
+struct ExpertCacheCheckpoint {
+    uint64_t step = 0;
+    uint64_t forward_boundaries = 0;
+    uint8_t prefill_mode = 0;
+    uint8_t phase_explicit = 0;
+    uint8_t global_poll_done = 0;
+    std::vector<ExpertLayerCheckpoint> layers;
+};
+
 class ExpertCache {
 public:
     // gpu == nullptr -> mock host-memory backend.  vram == nullptr -> mock
@@ -432,6 +473,13 @@ public:
     // lease/event and reset Mode A residency/EMA/map state so a new generation
     // starts from the same cold cache state as a fresh process.
     void resetForNewGeneration();
+    // Cross-request prefix checkpoints.  Capture returns false when a slot is
+    // mid-load (not a quiescent chunk boundary) so the caller can skip caching
+    // that position.  Restore resets residency and synchronously reloads the
+    // snapshot's resident expert slices from host, then restores Mode A EMA /
+    // map state so subsequent prefill reproduces the full-prefill trajectory.
+    bool captureCheckpoint(ExpertCacheCheckpoint & out);
+    bool restoreCheckpoint(const ExpertCacheCheckpoint & in);
     ExpertLayerStats layerStats(int layer) const;
     struct GlobalStats {
         uint64_t demand_hits = 0, demand_loads = 0;

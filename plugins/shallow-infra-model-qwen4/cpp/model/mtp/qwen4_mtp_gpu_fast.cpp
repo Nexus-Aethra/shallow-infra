@@ -30,13 +30,13 @@ void MtpGpuAdapter::fast_seed(int token_id, const std::vector<float> & h_in) {
     st_->run_fast_kind(token_id, h_in, 0);
 }
 int MtpGpuAdapter::fast_seed_batch(const std::vector<int> & history,
-                                   const std::vector<std::vector<float>> & h_hist,
+                                   const std::vector<ResidualRow> & h_hist,
                                    int start, int max_n) {
     return st_->fast_seed_batch(history, h_hist, nullptr, start, max_n);
 }
 int MtpGpuAdapter::fast_seed_batch_dev(
         const std::vector<int> & history,
-        const std::vector<std::vector<float>> & h_hist,
+        const std::vector<ResidualRow> & h_hist,
         const float * h_res_dev, int start, int max_n) {
     return st_->fast_seed_batch(history, h_hist, h_res_dev, start, max_n);
 }
@@ -374,7 +374,8 @@ int MtpGpuState::run_fast_kind(int token_id, const std::vector<float> & h_in, in
     // ---- QSA (paged private KV + indexer) ----
     const int position = dev_pos;
     auto * page_mgr = pm.get();
-    page_mgr->cowTouchPage(sid, position / page_tokens);
+    if (page_mgr->cowTouchPage(sid, position / page_tokens) == -1)
+        throw std::runtime_error("mtp-fast: PageManager cowTouchPage failed");
     if (page_mgr->appendTokens(sid, position + 1) < 0)
         throw std::runtime_error("mtp-fast: PageManager appendTokens failed");
     if (!page_mgr->waitCopies())

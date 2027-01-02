@@ -25,6 +25,10 @@ std::string trim(const char * raw) {
 int parse_card_index(const char * config, bool & explicit_cfg) {
     explicit_cfg = false;
     std::string s = trim(config);
+    // Clevis host passes "{}" for plugins with no persisted config; treat
+    // empty JSON objects/null as an unspecified card so the default/env
+    // binding path applies.
+    if (s == "{}" || s == "[]" || s == "null") s.clear();
     if (s.empty()) {
         const char * env = std::getenv("SI_MI50_CARD_INDEX");
         if (env && *env) {

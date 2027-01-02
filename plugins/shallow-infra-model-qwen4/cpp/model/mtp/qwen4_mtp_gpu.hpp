@@ -81,10 +81,10 @@ public:
     bool fastReady() const;
     void fast_seed(int token_id, const std::vector<float> & h_in);
     int fast_seed_batch(const std::vector<int> & history,
-                        const std::vector<std::vector<float>> & h_hist,
+                        const std::vector<ResidualRow> & h_hist,
                         int start, int max_n);
     int fast_seed_batch_dev(const std::vector<int> & history,
-                            const std::vector<std::vector<float>> & h_hist,
+                            const std::vector<ResidualRow> & h_hist,
                             const float * h_res_dev, int start, int max_n);
     void fast_advance(int token_id, const std::vector<float> & h_in);
     int fast_argmax(int token_id, const std::vector<float> & h_in);

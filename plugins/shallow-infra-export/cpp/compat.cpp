@@ -285,13 +285,37 @@ std::vector<Message> parse_messages(const Json& req, bool anthropic) {
       fail(400, "invalid_request_error",
            at + ".role is not supported: " + role->string_value);
     }
-    const Json* content = item.find("content");
-    if (!content) {
-      fail(400, "invalid_request_error", at + " requires a 'content' field");
-    }
     Message message;
     message.role = role->string_value;
-    if (anthropic && message.role == "assistant" && content->is_array()) {
+    if (!anthropic && message.role == "assistant") {
+      parse_tool_calls_field(item, message.tool_calls, at);
+    }
+    if (!anthropic && message.role == "tool") {
+      const Json* cid = item.find("tool_call_id");
+      if (cid && !cid->is_null()) {
+        if (!cid->is_string()) {
+          fail(400, "invalid_request_error",
+               at + ".tool_call_id must be a string");
+        }
+        message.tool_call_id = cid->string_value;
+      }
+    }
+    const Json* content = item.find("content");
+    const bool assistant_can_omit =
+        !anthropic && message.role == "assistant" &&
+        !message.tool_calls.empty();
+    if (!content) {
+      if (!assistant_can_omit) {
+        fail(400, "invalid_request_error", at + " requires a 'content' field");
+      }
+      message.content_null = true;
+    } else if (content->is_null()) {
+      if (!assistant_can_omit) {
+        fail(400, "invalid_request_error",
+             at + ".content must be a string or an array of text content blocks");
+      }
+      message.content_null = true;
+    } else if (anthropic && message.role == "assistant" && content->is_array()) {
       for (size_t j = 0; j < content->array_value.size(); ++j) {
         const Json& part = content->array_value[j];
         const std::string pat = at + ".content[" + std::to_string(j) + "]";
@@ -345,17 +369,26 @@ std::vector<Message> parse_messages(const Json& req, bool anthropic) {
     }
     out.push_back(std::move(message));
   }
+  if (!anthropic) reorder_tool_messages(out);
   return out;
 }
 
 std::string build_qwen4_prompt(const ThinkingSettings& th,
                                const std::string& system_text,
-                               const std::vector<Message>& messages) {
+                               const std::vector<Message>& messages,
+                               const ToolOptions* tools,
+                               const std::string& extra_system) {
   std::string prompt;
-  prompt += "<|im_start|>system\nReasoning effort is set to " + th.effort +
-            ".<|im_end|>\n";
+  prompt += "<|im_start|>system\nReasoning effort is set to " + th.effort + ".";
+  if (tools && tools->enabled) {
+    prompt += "\n\n" + render_tools_prompt_block(*tools);
+  }
+  prompt += "<|im_end|>\n";
   if (!system_text.empty()) {
     prompt += "<|im_start|>system\n" + system_text + "<|im_end|>\n";
+  }
+  if (!extra_system.empty()) {
+    prompt += "<|im_start|>system\n" + extra_system + "<|im_end|>\n";
   }
   int last_user = -1;
   if (!th.preserve_thinking) {
@@ -375,7 +408,11 @@ std::string build_qwen4_prompt(const ThinkingSettings& th,
               : trim_ws_copy(m.reasoning);
       std::string content = trim_ws_copy(m.content);
       prompt += "<|im_start|>assistant\n<think>" + reasoning + "</think>" +
-                content + "<|im_end|>\n";
+                content;
+      if (!m.tool_calls.empty()) {
+        prompt += render_tool_calls_prompt(m.tool_calls);
+      }
+      prompt += "<|im_end|>\n";
     } else if (role == "tool") {
       prompt += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
     } else {
@@ -549,12 +586,14 @@ std::string chat_chunk_json(const std::string& id, long long created,
 std::string text_completion_chunk_json(const std::string& id, long long created,
                                        const std::string& model,
                                        const std::string& text,
-                                       const char* finish_reason_json) {
+                                       const char* finish_reason_json,
+                                       int index) {
   return "{\"id\":\"" + json_escape(id) +
          "\",\"object\":\"text_completion\",\"created\":" +
          std::to_string(created) + ",\"model\":\"" + json_escape(model) +
          "\",\"choices\":[{\"text\":\"" + json_escape(text) +
-         "\",\"index\":0,\"logprobs\":null,\"finish_reason\":" +
+         "\",\"index\":" + std::to_string(index) +
+         ",\"logprobs\":null,\"finish_reason\":" +
          finish_reason_json + "}]}";
 }
 

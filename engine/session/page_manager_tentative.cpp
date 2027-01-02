@@ -27,12 +27,22 @@ bool PageManager::beginTentative(int session_id) {
 
 int PageManager::cowTouchPage(int session_id, int logical_page) {
     PageTable * t = requireTable(session_id);
-    if (!t || !t->cow_active || logical_page < 0 || logical_page >= t->max_logical_pages)
+    if (!t || logical_page < 0 || logical_page >= t->max_logical_pages)
         return -1;
     const int old_p = t->phys[logical_page];
-    if (old_p < 0) return -1;
-    for (int q : t->cow_new_phys)
-        if (q == old_p) return old_p; // already COW-copied this transaction
+    // -2: logical page not mapped yet (caller will appendTokens()); -1 is
+    // reserved for an actual COW allocation/copy failure.
+    if (old_p < 0) return -2;
+    const bool in_tx = t->cow_active;
+    if (!in_tx) {
+        // Outside a tentative transaction only shared/branch-pinned pages
+        // need COW; an exclusive page is already writable in place.
+        const PhysPage & op = phys_[old_p];
+        if (op.refcount <= 1 && op.branch_refs == 0) return old_p;
+    } else {
+        for (int q : t->cow_new_phys)
+            if (q == old_p) return old_p; // already COW-copied this transaction
+    }
 
     const int new_p = allocPhysical(session_id, logical_page);
     if (new_p < 0) return -1;
@@ -41,9 +51,7 @@ int PageManager::cowTouchPage(int session_id, int logical_page) {
 
     // Stream ordering without a per-page host sync: the copy stream must wait
     // for prior compute-stream writes to the old page, and the compute stream
-    // must wait for the COW D2D before W2 writes the new page.  The event is
-    // tracked on the new PhysPage and released by pollCopies() at the
-    // verify-block boundary (waitCopies() drains it when needed).
+    // must wait for the COW D2D before W2 writes the new page.
     const uint64_t marker = be_->computeMarker();
     if (marker) be_->eventWaitCopy(marker);
     uint64_t ev = be_->d2dAsync(static_cast<uint8_t *>(pool_dev_) + off_new,
@@ -51,6 +59,7 @@ int PageManager::cowTouchPage(int session_id, int logical_page) {
                                  page_bytes_);
     if (!ev) {
         if (marker) be_->eventRelease(marker);
+        dropPageRef(new_p, false, false);
         return -1;
     }
     be_->eventWaitCompute(ev);
@@ -62,21 +71,27 @@ int PageManager::cowTouchPage(int session_id, int logical_page) {
         np.copy_to_host = false;
     }
 
-    // The original page stays intact as a shadow for rollback; it is removed
-    // from the owner mapping and hidden from allocation / eviction.
-    PhysPage & old_pp = phys_[old_p];
-    old_pp.owner_session = -2;
-    old_pp.logical_page = -1;
-    t->cow_shadow_phys.push_back(old_p);
+    if (in_tx) {
+        // The old page stays intact as a shadow for rollback.  Its refcount is
+        // left unchanged: the table reference is conceptually transferred to
+        // the shadow reference (branch/other-table references remain counted).
+        PhysPage & old_pp = phys_[old_p];
+        old_pp.owner_session = -2;
+        old_pp.logical_page = -1;
+        t->cow_shadow_phys.push_back(old_p);
+    } else {
+        // Shared page outside a transaction: drop only this table's reference;
+        // other tables/branch snapshots keep the original bytes alive.
+        dropPageRef(old_p, false, false);
+        stats_.shared_cow_pages++;
+    }
 
     t->phys[logical_page] = new_p;
     t->bt_dirty = true;
-    t->cow_new_phys.push_back(new_p);
+    if (in_tx) t->cow_new_phys.push_back(new_p);
     // State stays Loading until pollCopies() observes the D2D event and flips
     // it to Active (stream ordering already protects the compute stream).
     if (broker_.vram() && phys_[new_p].lease_id != 0) {
-        // Tentative COW page: tagged and dirty; commit/rollback drives the
-        // speculative generation lifecycle.
         broker_.tag(phys_[new_p].lease_id,
                     static_cast<uint32_t>(std::max(0, cfg_.layer_id)),
                     logical_page, -1);
@@ -97,10 +112,16 @@ bool PageManager::commitTentative(int session_id) {
         if (p >= 0 && broker_.vram() && phys_[p].lease_id != 0)
             broker_.commitSpeculative(phys_[p].lease_id);
     }
-    // COW originals are no longer referenced; recycle them.
+    // COW originals lose their shadow reference; pages still referenced by
+    // branch snapshots or another table stay alive.
+    bool dropped = false;
     for (int p : t->cow_shadow_phys) {
-        if (p >= 0 && phys_[p].owner_session == -2) releasePhysical(p);
+        if (p >= 0 && phys_[p].owner_session == -2) {
+            dropPageRef(p, false, true);
+            dropped = true;
+        }
     }
+    if (dropped) reapRetired();
     t->cow_shadow_phys.clear();
     t->cow_new_phys.clear();
     t->cow_snapshot_phys.clear();
@@ -124,6 +145,8 @@ bool PageManager::rollbackTentative(int session_id) {
             host_store_.freeSlot(pp.host_slot);
             pp.host_slot = -1;
         }
+        pp.refcount = 0;
+        pp.branch_refs = 0;
         if (broker_.vram() && pp.lease_id != 0) {
             broker_.rollbackSpeculative(pp.lease_id, 0);
             pp.state = PhysState::Retiring;

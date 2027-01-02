@@ -212,6 +212,186 @@ void test_cow_rollback_and_commit() {
     W4_CHECK(pm.pollBlockTable(0));
 }
 
+bool checkPhysLpPattern(PageManager & pm, int phys, int lp, uint8_t tag) {
+    if (phys < 0) return false;
+    const auto * base = static_cast<const uint8_t *>(pm.poolDevicePtr()) +
+                        static_cast<size_t>(phys) * pm.pageBytes();
+    for (size_t i = 0; i < pm.pageBytes(); ++i)
+        if (base[i] != static_cast<uint8_t>((lp * 7 + i * 13 + tag) & 0xFF))
+            return false;
+    return true;
+}
+
+void test_branch_refcount_and_shared_cow() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    PageManager pm(makeCfg(8, 16), be);
+    pm.createTable(0);
+    W4_CHECK_EQ(pm.appendTokens(0, 24), 3);
+    for (int lp = 0; lp < 3; ++lp) fillPagePattern(pm, 0, lp, static_cast<uint8_t>(lp + 1));
+    const int p0 = pm.physicalPage(0, 0);
+    const int p1 = pm.physicalPage(0, 1);
+    const int p2 = pm.physicalPage(0, 2);
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 1);
+    W4_CHECK(!pm.logicalPageShared(0, 0));
+
+    // Branch snapshot pins all 3 pages: refcount 2 (active + branch).
+    W4_CHECK(pm.createBranch(100, 0, 24));
+    W4_CHECK(pm.branchExists(100));
+    W4_CHECK_EQ(pm.branchCount(), size_t(1));
+    W4_CHECK_EQ(pm.branchTokensValid(100), 24);
+    W4_CHECK_EQ(pm.branchLogicalPages(100), 3);
+    for (int lp = 0; lp < 3; ++lp) {
+        const int p = pm.physicalPage(0, lp);
+        W4_CHECK_EQ(pm.physicalPageRefCount(p), 2);
+        W4_CHECK_EQ(pm.physicalPageBranchRefCount(p), 1);
+        W4_CHECK_EQ(pm.branchPhysicalPage(100, lp), p);
+        W4_CHECK(pm.logicalPageShared(0, lp));
+    }
+
+    // Exclusive page outside a tentative transaction is writable in place.
+    // (Temporarily release page 2's branch pin via a smaller branch is not
+    // possible; check via a fresh table/page below.)
+
+    // Writing a shared prefix page must COW: branch keeps original bytes,
+    // active table maps a fresh physical page with refcount 1.
+    const int cow = pm.cowTouchPage(0, 0);
+    W4_CHECK(cow >= 0 && cow != p0);
+    W4_CHECK_EQ(pm.physicalPage(0, 0), cow);
+    W4_CHECK_EQ(pm.branchPhysicalPage(100, 0), p0);
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 1);       // branch only
+    W4_CHECK_EQ(pm.physicalPageBranchRefCount(p0), 1);
+    W4_CHECK_EQ(pm.physicalPageRefCount(cow), 1);
+    W4_CHECK(!pm.logicalPageShared(0, 0)); // active mapping is now exclusive
+    W4_CHECK(checkPhysLpPattern(pm, p0, 0, 1));
+    W4_CHECK(pm.stats().shared_cow_pages >= 1);
+    // Overwrite COW page and verify branch original unchanged.
+    auto * cow_base = static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                      static_cast<size_t>(cow) * pm.pageBytes();
+    std::memset(cow_base, 0x5A, pm.pageBytes());
+    W4_CHECK(checkPhysLpPattern(pm, p0, 0, 1));
+
+    // Restore branch: active remaps original prefix pages and increments refs
+    // before dropping old mappings.
+    W4_CHECK(pm.restoreBranch(0, 100));
+    W4_CHECK_EQ(pm.physicalPage(0, 0), p0);
+    W4_CHECK_EQ(pm.physicalPage(0, 1), p1);
+    W4_CHECK_EQ(pm.physicalPage(0, 2), p2);
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 2);
+    W4_CHECK_EQ(pm.physicalPageRefCount(cow), 0);
+    W4_CHECK(checkPhysLpPattern(pm, p0, 0, 1));
+    W4_CHECK(checkPhysLpPattern(pm, p1, 1, 2));
+
+    // Destroy branch releases branch pins; active still holds ref1 each.
+    W4_CHECK(pm.destroyBranch(100));
+    W4_CHECK(!pm.branchExists(100));
+    W4_CHECK_EQ(pm.branchCount(), size_t(0));
+    for (int lp = 0; lp < 3; ++lp) {
+        const int p = pm.physicalPage(0, lp);
+        W4_CHECK_EQ(pm.physicalPageRefCount(p), 1);
+        W4_CHECK_EQ(pm.physicalPageBranchRefCount(p), 0);
+        W4_CHECK(!pm.logicalPageShared(0, lp));
+    }
+    // Exclusive page now COW no-op (returns same physical).
+    W4_CHECK_EQ(pm.cowTouchPage(0, 1), p1);
+    W4_CHECK_EQ(pm.physicalPage(0, 1), p1);
+}
+
+void test_shared_pages_pinned_and_eviction_skip() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    PageManager pm(makeCfg(4, 0), be); // 4 physical pages, no cold tier
+    pm.createTable(0);
+    pm.createTable(1);
+    pm.createTable(2);
+    W4_CHECK_EQ(pm.appendTokens(0, 16), 2);
+    fillPagePattern(pm, 0, 0, 1);
+    fillPagePattern(pm, 0, 1, 1);
+    W4_CHECK(pm.createBranch(7, 0, 16));
+    // Restore same branch into session 1: pages 0,1 shared (session0 +
+    // session1 + branch7).  Session 2 maps the other two physical pages and a
+    // second branch pins them.
+    W4_CHECK(pm.restoreBranch(1, 7));
+    W4_CHECK_EQ(pm.appendTokens(2, 16), 2);
+    fillPagePattern(pm, 2, 0, 2);
+    fillPagePattern(pm, 2, 1, 2);
+    W4_CHECK(pm.createBranch(8, 2, 16));
+    const int s00 = pm.physicalPage(0, 0);
+    const int s10 = pm.physicalPage(1, 0);
+    W4_CHECK_EQ(s00, s10);
+    W4_CHECK_EQ(pm.physicalPageRefCount(s00), 3);
+    // No free physical page can be allocated, and all resident pages are
+    // shared/pinned -> eviction must skip them and allocation fail cleanly.
+    W4_CHECK_EQ(pm.appendTokens(1, 24), -1);
+    W4_CHECK_EQ(pm.physicalPage(0, 0), s00);
+    W4_CHECK(checkPhysLpPattern(pm, s00, 0, 1));
+    W4_CHECK(pm.branchExists(7));
+
+    // A shared page written by one table COWs only that table; with no free
+    // page and all pages pinned the allocation fails without corrupting data.
+    W4_CHECK_EQ(pm.cowTouchPage(1, 0), -1);
+    W4_CHECK_EQ(pm.physicalPage(1, 0), s00);
+    W4_CHECK(checkPhysLpPattern(pm, s00, 0, 1));
+
+    // Drop session 1 and branch7; pages remain shared by session 0 and branch
+    // until both release.
+    W4_CHECK(pm.destroyTable(1));
+    W4_CHECK_EQ(pm.physicalPageRefCount(s00), 2);
+    W4_CHECK(pm.destroyBranch(7));
+    W4_CHECK_EQ(pm.physicalPageRefCount(s00), 1);
+    W4_CHECK(!pm.logicalPageShared(0, 0));
+    W4_CHECK(pm.destroyBranch(8));
+}
+
+void test_tentative_cow_on_shared_pages() {
+    std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
+    PageManager pm(makeCfg(8, 16), be);
+    pm.createTable(0);
+    W4_CHECK_EQ(pm.appendTokens(0, 16), 2);
+    fillPagePattern(pm, 0, 0, 3);
+    const int p0 = pm.physicalPage(0, 0);
+    W4_CHECK(pm.createBranch(11, 0, 16));
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 2);
+    // Unmapped logical pages need no COW before appendTokens().
+    W4_CHECK_EQ(pm.cowTouchPage(0, 2), -2);
+
+    // ---- rollback path on a shared page ----
+    W4_CHECK(pm.beginTentative(0));
+    const int cow = pm.cowTouchPage(0, 0);
+    W4_CHECK(cow >= 0 && cow != p0);
+    W4_CHECK_EQ(pm.physicalPage(0, 0), cow);
+    W4_CHECK_EQ(pm.branchPhysicalPage(11, 0), p0);
+    // old page still counted for branch + tentative shadow
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 2);
+    auto * cow_base = static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                      static_cast<size_t>(cow) * pm.pageBytes();
+    std::memset(cow_base, 0xAB, pm.pageBytes());
+    W4_CHECK_EQ(pm.ensureTokens(0, 24), 3);
+    W4_CHECK(pm.rollbackTentative(0));
+    W4_CHECK_EQ(pm.physicalPage(0, 0), p0);
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 2);
+    W4_CHECK(pm.table(0)->logical_pages == 2);
+    W4_CHECK(checkPhysLpPattern(pm, p0, 0, 3));
+    W4_CHECK_EQ(pm.physicalPageRefCount(cow), 0);
+
+    // ---- commit path on a shared page ----
+    W4_CHECK(pm.beginTentative(0));
+    const int cow2 = pm.cowTouchPage(0, 0);
+    W4_CHECK(cow2 >= 0 && cow2 != p0);
+    auto * cow2_base = static_cast<uint8_t *>(pm.poolDevicePtr()) +
+                       static_cast<size_t>(cow2) * pm.pageBytes();
+    std::memset(cow2_base, 0xCD, pm.pageBytes());
+    W4_CHECK(pm.commitTentative(0));
+    W4_CHECK_EQ(pm.physicalPage(0, 0), cow2);
+    W4_CHECK_EQ(pm.physicalPageRefCount(cow2), 1);
+    // Branch still owns the original page and its bytes.
+    W4_CHECK_EQ(pm.branchPhysicalPage(11, 0), p0);
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 1);
+    W4_CHECK_EQ(pm.physicalPageBranchRefCount(p0), 1);
+    W4_CHECK(checkPhysLpPattern(pm, p0, 0, 3));
+    W4_CHECK(pm.destroyBranch(11));
+    W4_CHECK_EQ(pm.physicalPageRefCount(p0), 0);
+    W4_CHECK_EQ(pm.physicalPage(0, 0), cow2);
+}
+
 void test_prefetch_miss_when_no_cold_tier() {
     // host_cold_pages=0: evicted pages are dropped, so prefetch is MISS.
     std::shared_ptr<ICopyBackend> be = make_mock_copy_backend();
@@ -351,6 +531,9 @@ int main(int argc, char ** argv) {
     test_geometry_and_isolation();
     test_evict_prefetch_roundtrip();
     test_cow_rollback_and_commit();
+    test_branch_refcount_and_shared_cow();
+    test_shared_pages_pinned_and_eviction_skip();
+    test_tentative_cow_on_shared_pages();
     test_prefetch_miss_when_no_cold_tier();
     test_block_table_only_dirty();
     test_drain_copies_on_compute_stream_nonblocking();

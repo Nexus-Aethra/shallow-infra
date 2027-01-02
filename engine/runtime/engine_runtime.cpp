@@ -415,13 +415,14 @@ bool EngineRuntime::initialize(const ModelSpec & spec,
                                ? static_cast<size_t>(mb) * 1024ULL * 1024ULL
                                : 0;
         } else {
-            // The compatibility arena only holds transient activation slots
-            // (measured < 200 MiB live).  MTP private scratch/experts/KV and
-            // dense weights live in dedicated VramBudgetPlan pools now, so keep
-            // the 512 MiB default with 2.5x headroom and let
-            // SI_W5_COMPAT_WORKSPACE_MB grow it.
+            // The compatibility arena holds transient activation slots plus
+            // the batched-prefill scratch (which grows with max_positions via
+            // the QSA pool score/select buffers).  Keep the 512 MiB default
+            // whenever the remaining plan headroom allows it so long-context
+            // (e.g. 100k/131072 positions) prefill chunks fit; fall back to
+            // 3/4 of the room when tighter.
             compat_bytes = std::min<size_t>(512ULL * 1024ULL * 1024ULL,
-                                            room * 5 / 10);
+                                            room * 3 / 4);
         }
     }
     const size_t compat_headroom = 256ULL * 1024ULL * 1024ULL;

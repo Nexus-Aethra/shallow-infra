@@ -73,8 +73,20 @@ void PageManager::init() {
 }
 
 PageManager::~PageManager() {
-    for (auto & kv : tables_) destroyTableResources(*kv.second);
+    for (auto & kv : tables_) {
+        if (kv.second->cow_active) rollbackTentative(kv.first);
+        destroyTableResources(*kv.second);
+    }
     tables_.clear();
+    for (auto & kv : branches_) {
+        BranchTable & b = *kv.second;
+        for (int lp = 0; lp < static_cast<int>(b.phys.size()); ++lp) {
+            const int p = b.phys[static_cast<size_t>(lp)];
+            if (p >= 0) dropPageRef(p, true, true);
+        }
+    }
+    branches_.clear();
+    reapRetired();
     // VRAM pool is owned by VramManager (freed at shutdown); only the mock
     // slab is released through the copy backend.
     if (!broker_.vram() && pool_dev_) be_->free_buf(pool_dev_, pool_bytes_);
@@ -161,27 +173,21 @@ void PageManager::destroyTableResources(PageTable & t) {
         t.bt_ring_pin = nullptr;
     }
     t.bt_cur_dev = nullptr;
-    // Release every physical page still owned by this session.
-    for (int p = 0; p < cfg_.active_pool_pages; ++p) {
-        PhysPage & pp = phys_[p];
-        if (pp.owner_session == t.session_id) {
-            if (pp.host_slot >= 0) {
-                host_store_.freeSlot(pp.host_slot);
-                pp.host_slot = -1;
-            }
-            releasePhysical(p);
+    // Release every physical page mapping still held by this table.  Pages
+    // shared with branch tables / other sessions stay alive via refcount until
+    // their last mapping is dropped.
+    bool dropped = false;
+    for (size_t lp = 0; lp < t.phys.size(); ++lp) {
+        const int p = t.phys[lp];
+        if (p >= 0) {
+            dropPageRef(p, false, true);
+            t.phys[lp] = kInvalidPage;
+            dropped = true;
         }
     }
-    reapRetired();
+    if (dropped) reapRetired();
     // Release cold-tier slots indexed for this session.
-    for (auto it = cold_index_.begin(); it != cold_index_.end();) {
-        if (static_cast<int>(it->first >> 32) == t.session_id) {
-            host_store_.freeSlot(it->second);
-            it = cold_index_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    freeSessionCold(t.session_id);
     tentative_sessions_.erase(t.session_id);
 }
 
@@ -237,6 +243,8 @@ uint64_t PageManager::physicalLeaseId(int phys) const {
 void PageManager::releasePhysical(int phys, uint64_t fence_event) {
     if (phys < 0 || phys >= cfg_.active_pool_pages) return;
     PhysPage & p = phys_[phys];
+    p.refcount = 0;
+    p.branch_refs = 0;
     if (p.state == PhysState::Loading && p.event) {
         be_->eventSync(p.event);
         be_->eventRelease(p.event);
@@ -253,19 +261,77 @@ void PageManager::releasePhysical(int phys, uint64_t fence_event) {
     free_list_.push_back(phys);
 }
 
+void PageManager::dropPageRef(int phys, bool branch, bool defer_reap) {
+    if (phys < 0 || phys >= cfg_.active_pool_pages) return;
+    PhysPage & p = phys_[phys];
+    if (branch && p.branch_refs > 0) --p.branch_refs;
+    if (p.refcount > 0) --p.refcount;
+    if (p.refcount > 0) return;
+    if (p.branch_refs > 0) p.branch_refs = 0;
+    if (p.state == PhysState::Free) return;
+    if (p.state == PhysState::Loading && p.event) {
+        be_->eventSync(p.event);
+        be_->eventRelease(p.event);
+        p.event = 0;
+    }
+    if (p.host_slot >= 0) {
+        host_store_.freeSlot(p.host_slot);
+        p.host_slot = -1;
+    }
+    if (broker_.vram() && p.lease_id != 0) {
+        broker_.deactivate(p.lease_id);
+        broker_.releaseSlot(p.lease_id, 0);
+        p.state = PhysState::Retiring;
+        if (!defer_reap) reapRetired();
+        return;
+    }
+    p = PhysPage{};
+    free_list_.push_back(phys);
+}
+
+void PageManager::freeSessionCold(int session_id) {
+    for (auto it = cold_index_.begin(); it != cold_index_.end();) {
+        if (static_cast<int>(it->first >> 32) == session_id) {
+            host_store_.freeSlot(it->second);
+            it = cold_index_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+PageTable * PageManager::findTableMapping(int phys, int * logical_out) const {
+    if (phys < 0 || phys >= cfg_.active_pool_pages) return nullptr;
+    for (const auto & kv : tables_) {
+        const PageTable * t = kv.second.get();
+        for (size_t lp = 0; lp < t->phys.size(); ++lp) {
+            if (t->phys[lp] == phys) {
+                if (logical_out) *logical_out = static_cast<int>(lp);
+                return const_cast<PageTable *>(t);
+            }
+        }
+    }
+    return nullptr;
+}
+
 int PageManager::evictVictim(int protected_session) {
     int best = -1;
     uint64_t best_key = UINT64_MAX;
     for (int p = 0; p < cfg_.active_pool_pages; ++p) {
         PhysPage & pp = phys_[p];
-        if (pp.state != PhysState::Active || pp.owner_session < 0) continue;
-        if (pp.owner_session == protected_session &&
+        if (pp.state != PhysState::Active) continue;
+        // Shared pages / branch-pinned pages are never evicted: another table
+        // still relies on their bytes.
+        if (pp.refcount != 1 || pp.branch_refs != 0) continue;
+        int logical = -1;
+        PageTable * owner_t = findTableMapping(p, &logical);
+        if (!owner_t || logical < 0) continue;
+        if (owner_t->session_id == protected_session &&
             tentative_sessions_.count(protected_session))
             continue; // pages of a tentative transaction are protected
-        const PageTable * t = table(pp.owner_session);
-        if (t && t->pin_tail_pages > 0 && pp.logical_page >= 0) {
-            const int tail_start = t->logical_pages - t->pin_tail_pages;
-            if (pp.logical_page >= tail_start) continue;
+        if (owner_t->pin_tail_pages > 0) {
+            const int tail_start = owner_t->logical_pages - owner_t->pin_tail_pages;
+            if (logical >= tail_start) continue;
         }
         const uint64_t key = pp.lru_step;
         if (key < best_key || (key == best_key && (best < 0 || p < best))) {
@@ -276,9 +342,12 @@ int PageManager::evictVictim(int protected_session) {
     if (best < 0) return -1;
 
     PhysPage & vp = phys_[best];
-    PageTable * vt = requireTable(vp.owner_session);
-    const int owner = vp.owner_session;
-    const int logical = vp.logical_page;
+    int logical = -1;
+    PageTable * vt = findTableMapping(best, &logical);
+    if (!vt || logical < 0) return -1;
+    const int owner = vt->session_id;
+    vp.owner_session = owner;
+    vp.logical_page = logical;
 
     int host_slot = host_store_.allocSlot();
     if (host_slot >= 0) {
@@ -311,24 +380,20 @@ int PageManager::evictVictim(int protected_session) {
         stats_.d2h_bytes += page_bytes_;
         // Logical mapping is cleared immediately; cold_index is inserted when
         // the D2H copy completes (host bytes are only valid then).
-        if (vt && logical >= 0 && logical < vt->max_logical_pages) {
-            vt->phys[logical] = kInvalidPage;
-            vt->bt_dirty = true;
-        }
-        (void)owner;
+        vt->phys[static_cast<size_t>(logical)] = kInvalidPage;
+        vt->bt_dirty = true;
+        vp.refcount = 0;
+        vp.branch_refs = 0;
         return best; // caller must not reuse until pollCopies() completes
     }
 
     // No host tier / full: drop the page and recycle immediately.
-    if (vt && logical >= 0 && logical < vt->max_logical_pages) {
-        vt->phys[logical] = kInvalidPage;
-        vt->bt_dirty = true;
-    }
+    vt->phys[static_cast<size_t>(logical)] = kInvalidPage;
+    vt->bt_dirty = true;
     stats_.evictions_dropped++;
     releasePhysical(best);
     return best;
 }
-
 int PageManager::allocPhysical(int session_id, int logical_page) {
     if (!free_list_.empty()) {
         const int p = free_list_.back();
@@ -339,6 +404,8 @@ int PageManager::allocPhysical(int session_id, int logical_page) {
         pp.owner_session = session_id;
         pp.logical_page = logical_page;
         pp.lru_step = lru_clock_++;
+        pp.refcount = 1;
+        pp.branch_refs = 0;
         acquirePageLease(p, session_id, logical_page);
         return p;
     }
@@ -372,10 +439,13 @@ int PageManager::allocPhysical(int session_id, int logical_page) {
     if (it != free_list_.end()) free_list_.erase(it);
     const int p = victim;
     PhysPage & pp = phys_[p];
+    pp = PhysPage{};
     pp.state = PhysState::Active;
     pp.owner_session = session_id;
     pp.logical_page = logical_page;
     pp.lru_step = lru_clock_++;
+    pp.refcount = 1;
+    pp.branch_refs = 0;
     acquirePageLease(p, session_id, logical_page);
     return p;
 }
@@ -419,9 +489,13 @@ bool PageManager::truncate(int session_id, int n_tokens) {
     waitCopies();
     int keep = (n_tokens + cfg_.page_tokens - 1) / cfg_.page_tokens;
     keep = std::clamp(keep, 0, t->max_logical_pages);
+    bool dropped = false;
     for (int lp = keep; lp < t->logical_pages; ++lp) {
         const int p = t->phys[lp];
-        if (p >= 0) releasePhysical(p);
+        if (p >= 0) {
+            dropPageRef(p, false, true);
+            dropped = true;
+        }
         t->phys[lp] = kInvalidPage;
         auto ci = cold_index_.find(coldKey(session_id, lp));
         if (ci != cold_index_.end()) {
@@ -429,6 +503,7 @@ bool PageManager::truncate(int session_id, int n_tokens) {
             cold_index_.erase(ci);
         }
     }
+    if (dropped) reapRetired();
     t->logical_pages = keep;
     t->tokens_valid = std::min(t->tokens_valid, n_tokens);
     t->bt_dirty = true;
@@ -616,6 +691,9 @@ std::vector<PageCopyOp> PageManager::prefetchPlan(int session_id,
             ops.push_back(std::move(op));
             continue;
         }
+        // allocPhysical() may complete an eviction and insert into cold_index_,
+        // rehashing and invalidating `ci`; erase by key instead.
+        cold_index_.erase(coldKey(session_id, lp));
         t->phys[lp] = np;
         t->bt_dirty = true;
         PhysPage & pp = phys_[np];

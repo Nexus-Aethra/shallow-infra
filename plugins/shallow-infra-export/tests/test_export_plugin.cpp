@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
   check(chat_clamp.status == 200, "chat max_tokens clamp request ok");
   snap = engine_snapshot();
   step_j = parse_json(snap.payload, "clamp payload");
-  check(step_j.get_int("max_tokens", 0) == 512, "max_tokens clamped to 512");
+  check(step_j.get_int("max_tokens", 0) == 8192, "max_tokens clamped to 8192");
   check(step_j.get_int("mtp", -1) == 3, "config mtp default merged");
   HttpReply chat_default = http_request(
       port, "POST", "/v1/chat/completions",

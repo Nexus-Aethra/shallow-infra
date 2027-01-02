@@ -132,6 +132,25 @@ struct ModeAProbHost {
                    ? prev2.data() + (size_t)layer * (size_t)n_exp : nullptr;
     }
 
+    // Seed prev2/prev1 from a restored prefix checkpoint (same-chunk-grid
+    // continuation matches the uninterrupted prefill exactly).
+    void seed_from_prefix(bool host_path, bool &pending,
+                          const PrefixRestoreSeed &seed, int n_layer, int n_exp_) {
+        if (!host_path) return;
+        if (!pending) return;
+        if (seed.valid && seed.n_layer == n_layer && seed.n_exp == n_exp_ &&
+            seed.prev2.size() == prev2.size() &&
+            seed.prev1.size() == prev1.size() &&
+            seed.has2.size() == has2.size() &&
+            seed.has1.size() == has1.size()) {
+            prev2 = seed.prev2;
+            prev1 = seed.prev1;
+            has2 = seed.has2;
+            has1 = seed.has1;
+        }
+        pending = false;
+    }
+
 };
 
 

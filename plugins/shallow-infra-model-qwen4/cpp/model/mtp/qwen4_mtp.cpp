@@ -522,7 +522,7 @@ static std::string mtp_gpu_mode() {
                 }
             }
             const int i = mtp_pos;
-            mtp_seed_step(history[(size_t)i], trunk_res_hist[(size_t)i]);
+            mtp_seed_step(history[(size_t)i], *trunk_res_hist[(size_t)i]);
             ++seeded;
         }
         return seeded;
@@ -617,7 +617,7 @@ static std::string mtp_gpu_mode() {
             // Boundary call: last processed token + its trunk residual -> m0.
             {
                 const double a = now_ms();
-                mtp_advance(history[(size_t)(pos - 1)], trunk_res_hist[(size_t)(pos - 1)]);
+                mtp_advance(history[(size_t)(pos - 1)], *trunk_res_hist[(size_t)(pos - 1)]);
                 ++mtp_fwd;
                 const double dt = now_ms() - a;
                 mtp_ms += dt;
@@ -697,8 +697,9 @@ static std::string mtp_gpu_mode() {
                     }
                     mtp_verify_mode_a_prepare(k);
                     history.insert(history.end(), feed.begin(), feed.begin() + k);
-                    trunk_res_hist.insert(trunk_res_hist.end(),
-                                          res_rows.begin(), res_rows.end());
+                    for (auto & row : res_rows)
+                        trunk_res_hist.push_back(
+                            std::make_shared<std::vector<float>>(std::move(row)));
                     pending_y0 = tgt_ids[(size_t)(k - 1)];
                     pos += k;
                     moe_mode_a_seq += (uint64_t)k;

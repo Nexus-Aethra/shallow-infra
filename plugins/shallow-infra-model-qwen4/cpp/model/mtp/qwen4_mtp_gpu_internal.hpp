@@ -271,7 +271,7 @@ struct MtpGpuState {
     // residuals for tokens [start, start+max_n) and the eh_proj input is
     // built on device (rmsnorm + pack) instead of host-mapped memory.
     int fast_seed_batch(const std::vector<int> & history,
-                        const std::vector<std::vector<float>> & h_hist,
+                        const std::vector<ResidualRow> & h_hist,
                         const float * h_res_dev, int start, int max_n);
     // Build/free the optional BF16 seed-weight copies; lookup returns the
     // dequantized device pointer for a cached Tensor or nullptr.

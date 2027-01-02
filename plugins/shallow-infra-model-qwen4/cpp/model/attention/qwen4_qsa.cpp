@@ -110,7 +110,8 @@ void Qwen4Engine::Impl::ensure_qsa_device_temps(const QsaAttentionDims & ad, int
         const int32_t * bt = nullptr;
         W4SplitKvView view;
         if (!gbody) {
-            pm->cowTouchPage(sid, position / page_tokens);
+            if (pm->cowTouchPage(sid, position / page_tokens) == -1)
+                throw std::runtime_error("W4 PageManager cowTouchPage failed");
             if (pm->appendTokens(sid, position + 1) < 0)
                 throw std::runtime_error("W4 PageManager appendTokens failed");
             if (!pm->drainCopiesOnComputeStream())
